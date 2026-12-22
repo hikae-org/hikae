@@ -8,5 +8,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+crypto.workspace = true
+fastcdc.workspace = true
+wire.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+stats_alloc.workspace = true
+
 [lints]
 workspace = true
