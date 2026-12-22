@@ -250,6 +250,29 @@
       "content_id": "08a14723ff4a9602e03454274e9654e8546c62770e5ed8b6af7d73473db81aab"
     },
     {
+      "name": "match one byte too early for the hash",
+      "data": [
+        { "byte": 0, "len": 244920 },
+        { "random": 22, "len": 117270 }
+      ],
+      "chunks": [
+        { "id": "b699b3f754e8c29981ec99f020b0169b31cca597ba5f143c9c4ac14fee20a87f", "len": 362190 }
+      ],
+      "content_id": "5a9a70a25f521dae784328ab99baa01aacce754a0734dbead120cbd46394607b"
+    },
+    {
+      "name": "match in the first bytes after the minimum",
+      "data": [
+        { "byte": 0, "len": 244917 },
+        { "random": 22, "len": 117270 }
+      ],
+      "chunks": [
+        { "id": "097c842b020599a8ed7ebd9042f7e2eea7b72beecee73ae4693f67f6f4b47487", "len": 262187 },
+        { "id": "08763f433b9bc7101141c4433013190c3ca6d16beab8839b0e067b206bf9f192", "len": 100000 }
+      ],
+      "content_id": "6c43a339c28d6bb1da703a0bbd6afdebd64c2c6178611a852446ad849511161c"
+    },
+    {
       "name": "loose match just below the average",
       "data": [
         { "byte": 0, "len": 959874 },

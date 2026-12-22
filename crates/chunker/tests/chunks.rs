@@ -193,3 +193,24 @@ fn sink_errors_stop_the_reading() {
         assert_eq!(calls, 2);
     }
 }
+
+#[test]
+fn reading_stops_at_the_first_end() {
+    // A file can grow while it is read. Bytes that appear after the end must
+    // not follow a short chunk.
+    struct Growing(Vec<&'static [u8]>);
+    impl Read for Growing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(part) = self.0.first_mut() else {
+                return Ok(0);
+            };
+            let len = part.read(buf)?;
+            if part.is_empty() {
+                self.0.remove(0);
+            }
+            Ok(len)
+        }
+    }
+    let file = Growing(vec![&[1; 1000], &[], &[2; 1000]]);
+    assert_eq!(lens(&chunks(file)), [1000]);
+}
