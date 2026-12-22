@@ -16,8 +16,10 @@ allow = [
 ]
 unused-allowed-license = "allow"
 unused-license-exception = "allow"
+# NCSA is accepted only for the fuzzer, which is not part of the program.
 # MPL-2.0 is accepted only for the mobile bindings generator.
 exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
     { crate = "uniffi", allow = ["MPL-2.0"] },
     { crate = "uniffi_bindgen", allow = ["MPL-2.0"] },
     { crate = "uniffi_build", allow = ["MPL-2.0"] },

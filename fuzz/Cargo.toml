@@ -1,0 +1,48 @@
+[package]
+name = "hikae-fuzz"
+description = "Fuzz targets for the parsers of data from other devices"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the root workspace, and a workspace of its own.
+[workspace]
+
+[dependencies]
+crypto = { package = "hikae-crypto", path = "../crates/crypto" }
+libfuzzer-sys = "0.4.13"
+stats_alloc = "0.1.10"
+wire = { package = "hikae-wire", path = "../crates/wire" }
+
+[dev-dependencies]
+serde_json = "1"
+zeroize = "1.9"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[[bin]]
+name = "decode_raw"
+path = "fuzz_targets/decode_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_body"
+path = "fuzz_targets/decode_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chain_accept"
+path = "fuzz_targets/chain_accept.rs"
+test = false
+doc = false
+bench = false

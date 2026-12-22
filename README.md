@@ -67,6 +67,18 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check
 ```
 
+### Fuzzing
+
+The readers of log entries and the check of the hash chain have fuzz targets in `fuzz/`: `decode_raw`, `decode_body` and `chain_accept`. They run every night. To run one on Linux or macOS, install a nightly compiler and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), then give the target and the number of seconds:
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --version 0.13.2 --locked
+fuzz/run.sh decode_raw 600
+```
+
+The script makes the seed inputs from `testdata/vectors/` first. An input that fails is saved in `fuzz/artifacts/`, and `cargo +nightly fuzz run <target> <file>` runs it again. `fuzz/` is a separate workspace, so after changing it, run `cargo fmt`, `cargo clippy` and `cargo test` with `--manifest-path fuzz/Cargo.toml`.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md), not in public issues. Public documentation lives in [docs/](docs/README.md).
