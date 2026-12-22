@@ -4,6 +4,7 @@
 //! the caller, except in [`DeviceSecret::sign`].
 
 mod aead;
+mod check;
 mod device;
 mod hash;
 mod kdf;

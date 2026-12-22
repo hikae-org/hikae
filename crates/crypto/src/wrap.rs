@@ -10,17 +10,15 @@
 //! 3. XChaCha20-Poly1305 seals the epoch secret with that key, a random nonce and
 //!    the associated data of the caller.
 
-use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
 use aws_lc_rs::hkdf::{HKDF_SHA256, Salt};
 use x_wing::{
-    DecapsulationKeyRejectNonContrib, Decapsulator, Encapsulate, EncapsulationKey, KeyExport,
-    TryDecapsulate,
+    DecapsulationKeyRejectNonContrib, Decapsulator, Encapsulate, KeyExport, TryDecapsulate,
 };
 use zeroize::Zeroizing;
 
 use crate::device::{DevicePublic, DeviceSecret};
 use crate::suite::{EpochSecret, SUITE_V1, WRAP_KEY};
-use crate::{CryptoError, CryptoRng, aead};
+use crate::{CryptoError, CryptoRng, aead, check};
 
 /// An epoch secret encrypted for one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +33,8 @@ pub struct WrappedKey {
 ///
 /// Anyone who knows the public key can make such an envelope, so it does not
 /// prove who sent the secret. That takes a signature over the envelope.
+///
+/// Fails if the X-Wing key of `to` is damaged or weak.
 pub fn wrap_key(
     to: &DevicePublic,
     aad: &[u8],
@@ -77,22 +77,8 @@ fn encapsulate(
     to: &[u8; 1216],
     rng: &mut impl CryptoRng,
 ) -> Result<([u8; 1120], SharedSecret), CryptoError> {
-    // Rejects ML-KEM coefficients that are not below the modulus.
-    let key = EncapsulationKey::try_from(&to[..]).map_err(|_| CryptoError::BadPublicKey)?;
-    reject_weak_point(&to[1184..])?;
-    let (kem_ct, shared) = key.encapsulate_with_rng(rng);
+    let (kem_ct, shared) = check::xwing_key(to)?.encapsulate_with_rng(rng);
     Ok((kem_ct.into(), Zeroizing::new(shared.into())))
-}
-
-/// Fails for a public key that turns every X25519 secret into zero. The hybrid
-/// would then rest on ML-KEM alone, and `x_wing` checks this only on the side of
-/// the recipient.
-fn reject_weak_point(point: &[u8]) -> Result<(), CryptoError> {
-    // The private key can be any: X25519 makes each a multiple of 8, which sends
-    // exactly the points of small order to zero, and the library refuses zero.
-    let any = PrivateKey::from_private_key(&X25519, &[1; 32]).expect("any 32 bytes are a key");
-    let point = UnparsedPublicKey::new(&X25519, point);
-    agreement::agree(&any, point, CryptoError::BadPublicKey, |_| Ok(()))
 }
 
 fn decapsulate(
@@ -322,22 +308,36 @@ mod tests {
             pk.xwing[1184..].copy_from_slice(&point);
             bad.push(pk);
         }
+        let mut without_t = good.clone();
+        without_t.xwing[..1152].fill(0);
+        bad.push(without_t);
+        // The owner of a key could not open an envelope made for another spelling
+        // of it: the ignored top bit, p + 2 and 2^255 - 1.
+        let mut top_bit = good.clone();
+        top_bit.xwing[1215] |= 0x80;
+        bad.push(top_bit);
+        for low in [0xef, 0xff] {
+            let mut pk = good.clone();
+            pk.xwing[1184..].fill(0xff);
+            pk.xwing[1184] = low;
+            pk.xwing[1215] = 0x7f;
+            bad.push(pk);
+        }
         for (i, pk) in bad.iter().enumerate() {
             assert_eq!(wrap(pk), Err(CryptoError::BadPublicKey), "key {i}");
+            assert_eq!(pk.check(), Err(CryptoError::BadPublicKey), "key {i}");
         }
     }
 
     #[test]
     fn changed_public_key_cannot_be_opened() {
         let to = device(1);
-        // The last bit is ignored by X25519 itself.
-        for (byte, bit) in [(0, 0), (1183, 0), (1184, 0), (1215, 0), (1215, 7)] {
+        for byte in [0, 1183, 1184, 1215] {
             let mut pk = to.public();
-            pk.xwing[byte] ^= 1 << bit;
-            if let Ok(wrapped) = wrap(&pk) {
-                let result = to.unwrap_key(&wrapped, AAD).err();
-                assert_eq!(result, Some(CryptoError::Open), "byte {byte} bit {bit}");
-            }
+            pk.xwing[byte] ^= 1;
+            let wrapped = wrap(&pk).unwrap();
+            let result = to.unwrap_key(&wrapped, AAD).err();
+            assert_eq!(result, Some(CryptoError::Open), "byte {byte}");
         }
     }
 }

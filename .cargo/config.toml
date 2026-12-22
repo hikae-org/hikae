@@ -1,4 +1,9 @@
 [env]
-# Always build the AWS-LC version pinned in Cargo.lock. By default its build
-# script links a copy installed on the system if it finds one.
-AWS_LC_SYS_USE_SYSTEM = "0"
+# Build the AWS-LC version pinned in Cargo.lock. By default its build script
+# links a copy installed on the system if it finds one.
+#
+# `force` replaces a value already set in the environment. It does not cover
+# AWS_LC_SYS_USE_SYSTEM_<target>, for example
+# AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu: the build script reads that
+# variable first, and it wins.
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }

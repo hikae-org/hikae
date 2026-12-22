@@ -8,7 +8,7 @@ use aws_lc_rs::signature::{
 use x_wing::{DecapsulationKeyRejectNonContrib, Decapsulator, KeyExport};
 use zeroize::ZeroizeOnDrop;
 
-use crate::{CryptoError, CryptoRng};
+use crate::{CryptoError, CryptoRng, check};
 
 /// The private keys of one device, kept as the seeds they are made from.
 ///
@@ -23,7 +23,8 @@ pub struct DeviceSecret {
     pub(crate) xwing: [u8; 32],
 }
 
-/// The public keys of one device. The bytes are not checked until they are used.
+/// The public keys of one device. The bytes can be anything until
+/// [`check`](Self::check) accepts them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevicePublic {
     pub ed25519: [u8; 32],
@@ -101,13 +102,14 @@ impl DeviceSecret {
     }
 }
 
-/// Accepts the signature only if both halves are valid.
+/// Accepts the signature only if both halves are valid and neither key is weak.
 pub fn verify(
     pk: &DevicePublic,
     context: &str,
     msg: &[u8],
     s: &HybridSignature,
 ) -> Result<(), CryptoError> {
+    check::signature_keys(pk)?;
     let bytes = signed_bytes(context, msg).ok_or(CryptoError::Signature)?;
     UnparsedPublicKey::new(&ED25519, &pk.ed25519)
         .verify(&bytes, &s.ed25519)
@@ -136,8 +138,6 @@ fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
 
 #[cfg(test)]
 mod tests {
-    use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
-
     use super::*;
     use crate::testing::{GivenBytes, unhex};
 
@@ -322,7 +322,110 @@ mod tests {
                 mldsa65: [fill; 1952],
                 xwing: [fill; 1216],
             };
-            fails(&bad, &good, "filled key", fill.into());
+            assert_eq!(check(&bad, &good), Err(CryptoError::BadPublicKey));
+        }
+    }
+
+    /// Keys of small order: y is 0, 1, -1 or one of the two values of order 8.
+    /// p and p + 1 are 0 and 1 again, not reduced. Each comes with both values of
+    /// the top bit, which is the sign of x.
+    #[test]
+    fn weak_signature_keys_are_rejected() {
+        let secret = device(1);
+        let (pk, good) = (secret.public(), secret.sign(CONTEXT, MSG));
+        assert_eq!(pk.check(), Ok(()));
+
+        let mut bad = Vec::new();
+        for y in [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ] {
+            for sign in [0, 0x80] {
+                let mut pk = pk.clone();
+                pk.ed25519 = unhex(y);
+                pk.ed25519[31] |= sign;
+                bad.push(pk);
+            }
+        }
+        let mut without_t1 = pk.clone();
+        without_t1.mldsa65[32..].fill(0);
+        bad.push(without_t1);
+
+        for (i, pk) in bad.iter().enumerate() {
+            assert_eq!(check(pk, &good), Err(CryptoError::BadPublicKey), "key {i}");
+            assert_eq!(pk.check(), Err(CryptoError::BadPublicKey), "key {i}");
+        }
+    }
+
+    /// Signatures made without any secret, which the library accepts.
+    ///
+    /// Ed25519: the key and R are the neutral point and S is 0, so the equation
+    /// holds for every message.
+    ///
+    /// ML-DSA: with t1, z and the hint equal to zero, w1 is zero too. What is left
+    /// is the challenge `H(mu || w1)`, computed for this message with the SHAKE256
+    /// of Python.
+    #[test]
+    fn forged_signature_for_weak_keys_is_rejected() {
+        let mut ed25519 = [0; 64];
+        ed25519[0] = 1;
+        let mut mldsa65 = [0; 3309];
+        let challenge: [u8; 48] = unhex(
+            "5ac413293b2c9ce7a1d58e06f761fe83813a6c626c918efaff74ba37e2ca301f\
+             e2794e9369cb76a038ecf7b974ddebc0",
+        );
+        mldsa65[..48].copy_from_slice(&challenge);
+        // Zero is stored as 2^19 in 20 bits, so two coefficients take 5 bytes.
+        for pair in mldsa65[48..3248].as_chunks_mut().0 {
+            *pair = [0, 0, 0x08, 0, 0x80];
+        }
+        let forged = HybridSignature { ed25519, mldsa65 };
+
+        let secret = device(1);
+        let (pk, good) = (secret.public(), secret.sign(CONTEXT, MSG));
+        let mut weak = pk.clone();
+        weak.ed25519 = [0; 32];
+        weak.ed25519[0] = 1;
+        weak.mldsa65 = [0; 1952];
+
+        let bytes = signed_bytes(CONTEXT, MSG).unwrap();
+        UnparsedPublicKey::new(&ED25519, &weak.ed25519)
+            .verify(&bytes, &forged.ed25519)
+            .unwrap();
+        UnparsedPublicKey::new(&ML_DSA_65, &weak.mldsa65)
+            .verify(&bytes, &forged.mldsa65)
+            .unwrap();
+
+        // Both halves are weak, then only Ed25519, then only ML-DSA.
+        for (pk, signature) in [
+            (weak.clone(), forged.clone()),
+            (
+                DevicePublic {
+                    mldsa65: pk.mldsa65,
+                    ..weak.clone()
+                },
+                HybridSignature {
+                    mldsa65: good.mldsa65,
+                    ..forged.clone()
+                },
+            ),
+            (
+                DevicePublic {
+                    ed25519: pk.ed25519,
+                    ..weak
+                },
+                HybridSignature {
+                    ed25519: good.ed25519,
+                    ..forged
+                },
+            ),
+        ] {
+            assert_eq!(check(&pk, &signature), Err(CryptoError::BadPublicKey));
         }
     }
 
