@@ -41,6 +41,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The fuzz targets are a workspace of their own, so the steps above skip them.
+      - if: matrix.name == 'linux-x86_64'
+        run: |
+          cargo fmt --check --manifest-path fuzz/Cargo.toml
+          cargo clippy --all-targets --locked --manifest-path fuzz/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path fuzz/Cargo.toml
 
   android:
     name: android
