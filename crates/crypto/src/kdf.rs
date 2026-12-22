@@ -22,7 +22,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::unhex;
+    use crate::testing::unhex;
 
     fn epoch() -> EpochSecret {
         EpochSecret(std::array::from_fn(|i| i as u8))

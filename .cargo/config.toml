@@ -1,0 +1,4 @@
+[env]
+# Always build the AWS-LC version pinned in Cargo.lock. By default its build
+# script links a copy installed on the system if it finds one.
+AWS_LC_SYS_USE_SYSTEM = "0"
