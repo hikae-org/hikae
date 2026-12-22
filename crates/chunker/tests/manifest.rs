@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use common::{Random, key};
 use hikae_chunker::*;
-use wire::Hash32;
+use wire::{EntryBody, Hash32, MAX_BODY_BYTES, Mtime, NodeId, Op, decode_body, encode_body};
 
 const ROW_BYTES: usize = 36;
 
@@ -67,30 +67,81 @@ fn manifest_splits_after_1024() {
     assert_eq!(segment_rows(&vec![row(1, 7); 1025]), [1024, 1]);
 }
 
+/// The segments of `count` rows whose IDs start with zero only at `zeros`.
+fn with_zeros(count: usize, zeros: &[usize]) -> Vec<usize> {
+    let mut rows = vec![row(1, 7); count];
+    for &position in zeros {
+        rows[position] = row(0, 7);
+    }
+    segment_rows(&rows)
+}
+
 #[test]
 fn segments_end_after_a_zero_byte_or_1024_rows() {
-    let with_zeros = |count: usize, zeros: &[usize]| {
-        let mut rows = vec![row(1, 7); count];
-        for &position in zeros {
-            rows[position] = row(0, 7);
-        }
-        segment_rows(&rows)
-    };
     assert_eq!(with_zeros(2048, &[]), [1024, 1024]);
     assert_eq!(with_zeros(2049, &[]), [1024, 1024, 1]);
     // The row with the zero byte is the last one of its segment.
-    assert_eq!(with_zeros(1025, &[0]), [1, 1024]);
-    assert_eq!(with_zeros(1025, &[9, 10]), [10, 1, 1014]);
+    assert_eq!(with_zeros(1025, &[99, 199]), [100, 100, 825]);
     // The 1024 rows are counted from the previous boundary.
     assert_eq!(with_zeros(2000, &[99]), [100, 1024, 876]);
-    // Both reasons at once give one boundary, and no segment is ever empty.
+    // Around the limit of 1024 rows. No segment is ever empty.
+    assert_eq!(with_zeros(2048, &[1022]), [1023, 1024, 1]);
     assert_eq!(with_zeros(2048, &[1023, 2047]), [1024, 1024]);
+    assert_eq!(with_zeros(2048, &[1024]), [1024, 1024]);
     assert_eq!(with_zeros(1025, &[1024]), [1024, 1]);
 
     // Only the first byte counts, and it has to be zero as a whole.
     let mut other = row(0x80, 0);
     other.id.0[1..].fill(0);
     assert_eq!(segment_rows(&vec![other; 1025]), [1024, 1]);
+}
+
+#[test]
+fn segments_have_at_least_64_rows() {
+    // The zero byte is in row 63, 64 or 65, counted from one.
+    assert_eq!(with_zeros(1100, &[62]), [1024, 76]);
+    assert_eq!(with_zeros(1100, &[63]), [64, 1024, 12]);
+    assert_eq!(with_zeros(1100, &[64]), [65, 1024, 11]);
+    // A row that comes too early is passed over, not remembered.
+    assert_eq!(with_zeros(1100, &[0, 62, 70]), [71, 1024, 5]);
+    // The 64 rows are counted from the previous boundary as well.
+    assert_eq!(with_zeros(1200, &[63, 126]), [64, 1024, 112]);
+    assert_eq!(with_zeros(1200, &[63, 127]), [64, 64, 1024, 48]);
+    // Only the last segment can be shorter.
+    assert_eq!(with_zeros(1025, &[1023, 1024]), [1024, 1]);
+
+    let mut expected = vec![64; 17];
+    expected.push(12);
+    assert_eq!(segment_rows(&vec![row(0, 7); 1100]), expected);
+}
+
+/// Without the lower limit on rows, every row here would be a segment.
+#[test]
+fn manifest_of_a_repeated_chunk_fits_in_an_entry() {
+    let rows = vec![row(0, MAX_CHUNK as u32); (1 << 40) / MAX_CHUNK];
+    let bytes: u64 = rows.iter().map(|row| u64::from(row.len)).sum();
+    assert_eq!(bytes, 1 << 40);
+    let (manifest, segments) = build_manifest(rows, &key(1));
+    assert_eq!(segments.len(), 4096);
+    let body = EntryBody {
+        lamport: u64::MAX,
+        deps: vec![],
+        wall_time_ms: i64::MAX,
+        ops: vec![Op::Put {
+            node: NodeId([1; 16]),
+            base: vec![],
+            content_id: content_id(&manifest, &key(1)),
+            manifest,
+            mtime: Mtime {
+                secs: i64::MAX,
+                nanos: 999_999_999,
+            },
+            exec: true,
+        }],
+    };
+    let encoded = encode_body(&body);
+    assert!(encoded.len() <= MAX_BODY_BYTES, "{}", encoded.len());
+    assert_eq!(decode_body(&encoded), Ok(body));
 }
 
 #[test]
@@ -116,6 +167,12 @@ fn edit_changes_few_segments() {
             assert!((1..=2).contains(&count), "{count} at {position}");
         }
     }
+
+    // Equal rows have no landmarks, yet all full segments stay equal.
+    let mut repeated = vec![row(0, 7); 20_000];
+    let old = ids(repeated.clone());
+    repeated.insert(0, row(9, 9));
+    assert!(ids(repeated).difference(&old).count() <= 2);
 }
 
 /// The hashed bytes are written out by hand.

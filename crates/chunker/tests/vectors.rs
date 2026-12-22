@@ -8,6 +8,7 @@ use crypto::{ChunkIdKey, Zeroizing};
 use fastcdc::v2020::{get_gear_with_seed, select_masks};
 use hikae_chunker::*;
 use serde_json::Value;
+use wire::Hash32;
 
 const VECTORS: &str = include_str!("../../../testdata/vectors/chunks-v1.json");
 
@@ -31,12 +32,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn key(vectors: &Value) -> ChunkIdKey {
-    let text = text(&vectors["chunk_id_key"]);
+fn unhex(text: &str) -> [u8; 32] {
     assert_eq!(text.len(), 64);
-    ChunkIdKey::from_bytes(Zeroizing::new(std::array::from_fn(|i| {
-        u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap()
-    })))
+    std::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+}
+
+fn key(vectors: &Value) -> ChunkIdKey {
+    ChunkIdKey::from_bytes(Zeroizing::new(unhex(text(&vectors["chunk_id_key"]))))
 }
 
 fn data(parts: &Value) -> Vec<u8> {
@@ -117,16 +119,26 @@ fn manifests_match_vectors() {
     for vector in manifests {
         let name = text(&vector["name"]);
         let source = &vector["rows"];
-        let mut random = Random(number(&source["random"]));
-        let rows: Vec<ChunkRef> = (0..number(&source["count"]))
-            .map(|_| {
-                let mut row = random.row();
+        let count = number(&source["count"]) as usize;
+        let rows = match source.get("id") {
+            Some(id) => {
+                let row = ChunkRef {
+                    id: Hash32(unhex(text(id))),
+                    len: number(&source["len"]) as u32,
+                };
+                vec![row; count]
+            }
+            None => {
+                let mut random = Random(number(&source["random"]));
+                let mut rows: Vec<_> = (0..count).map(|_| random.row()).collect();
                 if let Some(byte) = source.get("first_byte") {
-                    row.id.0[0] = number(byte) as u8;
+                    for row in &mut rows {
+                        row.id.0[0] = number(byte) as u8;
+                    }
                 }
-                row
-            })
-            .collect();
+                rows
+            }
+        };
 
         let (manifest, segments) = build_manifest(rows, &key);
         match &manifest {

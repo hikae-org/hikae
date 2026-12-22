@@ -5,7 +5,7 @@
     "Entry i of `gear` is the first 8 bytes, as a big-endian number, of the MD5 digest of the byte i repeated 64 times.",
     "Random data is the output of SplitMix64 as 8-byte integers, cut to `len` bytes. The seed is the initial state: every step adds 0x9e3779b97f4a7c15 to the state s, then outputs z ^ (z >> 31), where y = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9 and z = (y ^ (y >> 27)) * 0x94d049bb133111eb, modulo 2^64.",
     "A file is its `data` parts in order: `len` random bytes from the seed `random`, or `byte` repeated `len` times.",
-    "Manifest rows take 40 random bytes each: 32 bytes of ID, then a 64-bit integer n that gives the length 1 + n % 4194304. `first_byte`, if present, replaces the first byte of every ID.",
+    "Manifest rows take 40 random bytes each: 32 bytes of ID, then a 64-bit integer n that gives the length 1 + n % 4194304. `first_byte`, if present, replaces the first byte of every ID. Rows given by `id` and `len` are one row repeated `count` times.",
     "`segments` is null when the manifest is inline."
   ],
   "chunk_id_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
@@ -318,22 +318,18 @@
         { "id": "25e61e1e769a8d8f1b7b08cecf226743e43c54855a6de9373db620fd579af9dd", "len": 2304 },
         { "id": "b3928aa603ef289af5f5c4ab8929c290f0eda46eb27d45bb0c63ccdb88c56be4", "len": 13284 },
         { "id": "69558f8405e7aa4a51ab2c6400223e2dd3e6648cd10a05ef13e2cfeb46b4df2c", "len": 6912 },
-        { "id": "070ad7bf8289dcb15bfee38a44dc2016d1dd03635725b628c81ed7bf3eeccfd4", "len": 1980 },
-        { "id": "44f74bb40e941dfdf1780fd0900777c407166126839b8924b4fdbafdef23ddbf", "len": 2988 }
+        { "id": "67d33f52041e630276d8a77886be47e1244026201586104630d3883044bd1860", "len": 4968 }
       ],
-      "content_id": "c67069297975d3009d8592ecd62741a8f232338dd45b390a2729eaa935564d13"
+      "content_id": "4a847e99f000f9b520a1821c39513f0641df4dadbfbf46618551550927391c26"
     },
     {
       "name": "many segments",
       "rows": { "random": 6, "count": 3000 },
       "segments": [
-        { "id": "b18b865f38cd942f902a63718a2d48866f40e4e00a9e1d4216a2f5c35d4c9a40", "len": 36 },
-        { "id": "1bd334c4d0bf4773af1f294587e8916b11b727212fa6666d48dfa5b75b3050c8", "len": 2700 },
-        { "id": "1b50667280d2aa9358a0cffd798f0a46c4071fc8b29c6a73c7a923723c72a44f", "len": 720 },
-        { "id": "52f16c5d1e3286ae9f24d69632c7c48167718a3de4b026e73be3b19aa9fcdef3", "len": 19188 },
+        { "id": "a1c4abecced010bc522ea0d8565f315e7fd1d67675257eb269b38250a887e947", "len": 2736 },
+        { "id": "78449ee1e1f81a9e751a5d306b5b7ecc0e43a3caf6be7746b2b35f24140bee6f", "len": 19908 },
         { "id": "c2ae782e3d6d98e975a65c8ae7c7c0ad7ea5a5d6004d14b68126f142ce5823f6", "len": 7380 },
-        { "id": "2d1c99c55e0e7405c326502e771dd334b5be151993a63c12c7d0775ebcdd841d", "len": 1008 },
-        { "id": "21f34f1bf8fd4dda05704ea0408b31c7edfe0dd4b771668b694392e8658d44fb", "len": 3456 },
+        { "id": "0ef03906e2b5a315ba06395d383b8904b42f646867ed0f773f82d66bc71ee227", "len": 4464 },
         { "id": "b7b1a1881f29171baf16b6d88092915c946c308022c9503b9393d7d63ba3c737", "len": 2520 },
         { "id": "4db710ddb083995131eb62653a221de195fdc9b4c4d994df0e00a5b5605c4887", "len": 9000 },
         { "id": "d0dbb6f47b258958d2637aae5e9e4d33675d38a3a01eb3415a5caa6fa61baca0", "len": 5112 },
@@ -342,10 +338,9 @@
         { "id": "a1633dfa4b98e0d23c52a45b6b49959b5682293b6e4cf474ae8274f1e893e350", "len": 14940 },
         { "id": "924bfd0551ba515ebac7fd076e2b50eae3e6bdd55414920ae198c7d4a7d2c2b1", "len": 5724 },
         { "id": "2ac9c01fe23eb3041fc5ff48a88ea13558d1f4ec5b5a14ec502969d72faef0f2", "len": 11196 },
-        { "id": "8f00d2b7654c93d71ab14f2136d68710faaa152165d36072953c6c49f91a0efc", "len": 2088 },
-        { "id": "984b60890a6b4bcd5a284946a2b9691baf2d0d09937c8b7213c4f47d9cad7184", "len": 1836 }
+        { "id": "4e353a310a047ac8b115400560b43509d978c3dfe668f376423194a6194d9269", "len": 3924 }
       ],
-      "content_id": "86e0fa62202242e579f3d09c1a0378225b0051f7efc3c20404c01856855d253a"
+      "content_id": "0fc2c6bff237acfea6c00843160007c9e50d23f5c735041226307528e3215e9c"
     },
     {
       "name": "segments cut by the row limit",
@@ -356,6 +351,31 @@
         { "id": "807dba2deb141b3fd3bb692fb2ad6c1dbc10550a3dd7a8599fb18f2743fe0d72", "len": 36 }
       ],
       "content_id": "4d3adefd612c6c6a9a8641833bf98ca13278a85df405303647517281de743428"
+    },
+    {
+      "name": "one repeated chunk",
+      "rows": { "id": "005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", "len": 4194304, "count": 1100 },
+      "segments": [
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
+        { "id": "0cc9c47eb04c4531c2311b5ec87b5ae058b6c278efb08417d56c0df3defcfa11", "len": 432 }
+      ],
+      "content_id": "531062105bd741368676ad88f94197edb33d8930222b36445ff1dcf7fa3f6cf7"
     }
   ]
 }

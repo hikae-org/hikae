@@ -11,9 +11,14 @@
 //! # Segments
 //!
 //! The number of rows alone decides the form of a manifest: up to 1024 rows are
-//! stored inline, more are split into segments. A segment ends after a row whose
-//! ID starts with a zero byte, or after its 1024th row, so an edit changes only
-//! the segments around it.
+//! stored inline, more are split into segments. A segment ends after the first
+//! row that is at least the 64th of the segment and has an ID that starts with a
+//! zero byte, or else after its 1024th row. The last segment ends with the rows
+//! and can be shorter. So an edit usually changes only the segments around it.
+//!
+//! Without the lower limit, a chunk with such an ID that repeats through a file,
+//! as in a large disk image full of zeros, would give a segment for every row, and
+//! the list of segments would not fit in a log entry.
 //!
 //! The bytes of a segment are its rows one after another. A segment is stored
 //! and sent like any other chunk: its ID is the chunk ID of these bytes, and its
@@ -33,7 +38,8 @@ use wire::ops::{ChunkRef, Manifest};
 use crate::INLINE_MANIFEST_ROWS;
 
 const ROW_BYTES: usize = 36;
-const SEGMENT_ROWS: usize = 1024;
+const MIN_SEGMENT_ROWS: usize = 64;
+const MAX_SEGMENT_ROWS: usize = 1024;
 const INLINE: u8 = 0;
 const SEGMENTED: u8 = 1;
 
@@ -43,19 +49,28 @@ pub fn build_manifest(chunks: Vec<ChunkRef>, key: &ChunkIdKey) -> (Manifest, Vec
     if chunks.len() <= INLINE_MANIFEST_ROWS {
         return (Manifest::Inline(chunks), Vec::new());
     }
-    let segments: Vec<Vec<u8>> = chunks
-        .split_inclusive(|row| row.id.0[0] == 0)
-        .flat_map(|run| run.chunks(SEGMENT_ROWS))
-        .map(encode)
-        .collect();
+    let mut segments = Vec::new();
+    let mut rest = &chunks[..];
+    while !rest.is_empty() {
+        let (segment, after) = rest.split_at(first_segment_rows(rest));
+        segments.push(encode(segment));
+        rest = after;
+    }
     let refs = segments
         .iter()
         .map(|bytes| ChunkRef {
             id: crypto::chunk_id(key, bytes),
-            len: bytes.len() as u32, // at most SEGMENT_ROWS * ROW_BYTES
+            len: bytes.len() as u32, // at most MAX_SEGMENT_ROWS * ROW_BYTES
         })
         .collect();
     (Manifest::Segmented(refs), segments)
+}
+
+fn first_segment_rows(rows: &[ChunkRef]) -> usize {
+    let longest = rows.len().min(MAX_SEGMENT_ROWS);
+    (MIN_SEGMENT_ROWS..longest)
+        .find(|&count| rows[count - 1].id.0[0] == 0)
+        .unwrap_or(longest)
 }
 
 /// Hashes the manifest as it is. For a manifest from another device this does
