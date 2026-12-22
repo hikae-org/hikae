@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EntryRef, FolderId, Hash32, RawEntry, decode_body,
-    decode_header, encode_body, encode_header, encode_raw,
+    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, RawEntry, WireError,
+    decode_body, decode_header, encode_body, encode_header, encode_raw,
 };
 
 use crate::suite::{FolderKey, SUITE_V1};
@@ -24,14 +24,22 @@ const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 /// Stands for the previous entry in the first entry of a log.
 const NO_ENTRY: Hash32 = Hash32([0; 32]);
+/// No epoch is lower than this one.
+const LOWEST_EPOCH: EpochId = EpochId {
+    number: 0,
+    hash: Hash32([0; 32]),
+};
 
 /// Encrypts an entry in the smallest standard size that holds it.
 ///
-/// `key` belongs to the folder and the epoch in `h`. The nonce must be random and
-/// new for every entry, see [`seal`].
+/// `key` must belong to the folder and the epoch in `h`. This function cannot
+/// check that, and readers will not be able to open an entry sealed with another
+/// key. The nonce must be random and new for every entry, see [`seal`].
 ///
-/// Fails if other devices would reject the entry. Such an entry would stop the
-/// log of its author.
+/// Fails if other devices would reject the entry whatever its place in the log.
+/// Such an entry would stop the log of its author. The place itself is not
+/// checked here, so pass the entry to [`ChainVerifier::accept`] before publishing
+/// it.
 pub fn seal_entry(
     key: &FolderKey,
     h: &EntryHeader,
@@ -44,7 +52,7 @@ pub fn seal_entry(
         return Err(CryptoError::PrevHash);
     }
     let mut plain = encode_body(body);
-    decode_body(&plain).map_err(CryptoError::Body)?;
+    read_body(&plain, h)?;
     pad(&mut plain, header_bytes.len());
     let ciphertext = seal(key, &nonce, &header_bytes, &plain);
     Ok(RawEntry {
@@ -62,18 +70,19 @@ pub fn seal_entry(
 /// device still has the keys of older epochs.
 ///
 /// [`CryptoError::Padding`] and [`CryptoError::Body`] prove the same: the entry
-/// comes from someone with the key, but this version cannot read it. Skipping it
+/// comes from someone with the key, but this version cannot use it. Skipping it
 /// would make devices disagree about the folder. After any other error, the entry
 /// may come from anyone.
 pub fn open_entry(key: &FolderKey, raw: &RawEntry) -> Result<EntryBody, CryptoError> {
-    read_header(&raw.header_bytes)?;
+    let header = read_header(&raw.header_bytes)?;
     check_size(raw)?;
     let plain = open(key, &raw.nonce, &raw.header_bytes, &raw.ciphertext)?;
-    decode_body(unpad(&plain)?).map_err(CryptoError::Body)
+    read_body(unpad(&plain)?, &header)
 }
 
-/// Checks that the entries of each log follow each other without gaps and forks.
-/// Needs no keys, so a blind node can use it too.
+/// Checks that the entries of each log follow each other without gaps and forks,
+/// and that their epoch never goes back. Needs no keys, so a blind node can use it
+/// too.
 ///
 /// A log belongs to one folder, one device and one incarnation of that device.
 ///
@@ -94,11 +103,30 @@ pub fn open_entry(key: &FolderKey, raw: &RawEntry) -> Result<EntryBody, CryptoEr
 ///
 /// Nor does the chain show that it is complete: newer entries may be withheld.
 ///
+/// # What the epoch rule does not cover
+///
+/// Someone who has only the keys of older epochs cannot continue a log whose last
+/// accepted entry is in a newer epoch. This is true only if every entry is opened
+/// with the key of the epoch in its header: without keys, any epoch can be named
+/// there. Nothing more follows from the rule. With an old key it is still possible
+/// to:
+///
+/// - Start a new incarnation of any device. It is a new log, and its first entry
+///   may be in any epoch.
+/// - Continue a log that has no entry in a newer epoch yet.
+/// - Continue a log whose entries in the newer epoch were withheld by a blind node.
+///   The rule knows only the entries accepted here.
+///
+/// So this rule does not replace a decision about which entries still count after
+/// a device is revoked.
+///
 /// # Memory
 ///
-/// One hash and one number are kept for each log, whatever its length. Anyone can
-/// invent logs, so check that the folder and the device are known before calling
-/// [`accept`](Self::accept).
+/// The number, the hash and the epoch of one entry are kept for each log, whatever
+/// its length. Anyone can invent logs, so check that the folder and the device are
+/// known before calling [`accept`](Self::accept). This is not enough: the sender
+/// also chooses the incarnation, and each one is a separate log. So limit the
+/// number of incarnations of each device too.
 #[derive(Debug, Default)]
 pub struct ChainVerifier {
     last: BTreeMap<Log, Last>,
@@ -112,6 +140,7 @@ type Log = (FolderId, DeviceId, u32);
 struct Last {
     seq: u64,
     hash: Hash32,
+    epoch: EpochId,
 }
 
 /// Why an entry was not added to its log.
@@ -133,6 +162,9 @@ pub enum ChainError {
     /// stored entry of this number. If they differ, it is a fork.
     #[error("the entry is older than the last accepted one")]
     Old,
+    /// Epochs are ordered by number and then by hash.
+    #[error("the entry uses an older epoch than the entry before it")]
+    OlderEpoch,
 }
 
 impl ChainVerifier {
@@ -140,6 +172,11 @@ impl ChainVerifier {
     ///
     /// The last accepted entry may arrive again: that changes nothing and gives
     /// the same hash. An error changes nothing either.
+    ///
+    /// If an entry breaks several rules, the error is about the first of them: the
+    /// header, the size, the number, the previous hash, the epoch. The epoch comes
+    /// last because it is compared with the entry before this one, and only the
+    /// previous hash shows which entry that is.
     pub fn accept(&mut self, raw: &RawEntry) -> Result<Hash32, ChainError> {
         let header = read_header(&raw.header_bytes)?;
         check_size(raw)?;
@@ -153,6 +190,7 @@ impl ChainVerifier {
         let last = self.last.get(&log).copied().unwrap_or(Last {
             seq: 0,
             hash: NO_ENTRY,
+            epoch: LOWEST_EPOCH,
         });
         if seq < last.seq {
             return Err(ChainError::Old);
@@ -171,7 +209,11 @@ impl ChainVerifier {
         if header.prev_hash != last.hash {
             return Err(ChainError::BadPrevHash);
         }
-        self.last.insert(log, Last { seq, hash });
+        let epoch = header.epoch;
+        if epoch < last.epoch {
+            return Err(ChainError::OlderEpoch);
+        }
+        self.last.insert(log, Last { seq, hash, epoch });
         Ok(hash)
     }
 }
@@ -182,6 +224,19 @@ fn read_header(bytes: &[u8]) -> Result<EntryHeader, CryptoError> {
         return Err(CryptoError::UnknownSuite(header.suite));
     }
     Ok(header)
+}
+
+/// Rejects a body that names the log of its own entry in `deps`. An entry follows
+/// the earlier entries of its log anyway, and with a later one or itself it would
+/// wait forever.
+fn read_body(bytes: &[u8], header: &EntryHeader) -> Result<EntryBody, CryptoError> {
+    let body = decode_body(bytes).map_err(CryptoError::Body)?;
+    let own = header.entry;
+    let is_own = |dep: &EntryRef| (dep.device, dep.incarnation) == (own.device, own.incarnation);
+    if body.deps.iter().any(is_own) {
+        return Err(CryptoError::Body(WireError::BadValue("deps")));
+    }
+    Ok(body)
 }
 
 fn check_size(raw: &RawEntry) -> Result<(), CryptoError> {
@@ -233,8 +288,6 @@ fn ciphertext_len(header_len: usize, size: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use wire::EpochId;
-
     use super::*;
 
     /// `encode_header` gives at most 151 bytes, but the header of another device may
@@ -254,6 +307,11 @@ mod tests {
         }
     }
 
+    const EPOCH: EpochId = EpochId {
+        number: 4,
+        hash: Hash32([5; 32]),
+    };
+
     fn entry(seq: u64, prev_hash: Hash32, fill: u8) -> RawEntry {
         let header_bytes = encode_header(&EntryHeader {
             suite: SUITE_V1,
@@ -264,10 +322,7 @@ mod tests {
                 seq,
             },
             prev_hash,
-            epoch: EpochId {
-                number: 4,
-                hash: Hash32([5; 32]),
-            },
+            epoch: EPOCH,
         });
         let ciphertext = vec![fill; ciphertext_len(header_bytes.len(), SIZES[0])];
         RawEntry {
@@ -283,7 +338,8 @@ mod tests {
         let log = (FolderId([1; 16]), DeviceId([2; 32]), 3);
         let seq = u64::MAX - 1;
         let mut chain = ChainVerifier::default();
-        chain.last.insert(log, Last { seq, hash });
+        let epoch = EPOCH;
+        chain.last.insert(log, Last { seq, hash, epoch });
 
         let last = entry(u64::MAX, hash, 7);
         let last_hash = chain.accept(&last).unwrap();

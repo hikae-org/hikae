@@ -427,6 +427,41 @@ fn bad_body_of_a_genuine_entry_fails() {
     }
 }
 
+/// An entry must not wait for its own log.
+#[test]
+fn own_log_in_deps_fails() {
+    let mut header = header(5, SOME_HASH);
+    header.entry.incarnation = 3;
+    let own = header.entry;
+    let mut other_device = own;
+    other_device.device.0[31] ^= 1;
+    let others = [2, 4].map(|incarnation| EntryRef { incarnation, ..own });
+    let others = [&others[..], &[other_device]].concat();
+    let body_with = |deps| EntryBody {
+        deps,
+        ..small_body()
+    };
+
+    let good = body_with(others.clone());
+    let raw = seal_entry(&key(), &header, &good, NONCE).unwrap();
+    assert_eq!(open_entry(&key(), &raw), Ok(good));
+
+    let error = CryptoError::Body(WireError::BadValue("deps"));
+    for seq in [1, 4, 5, 6, u64::MAX] {
+        for place in 0..=others.len() {
+            let mut deps = others.clone();
+            deps.insert(place, EntryRef { seq, ..own });
+            let bad = body_with(deps);
+            let result = seal_entry(&key(), &header, &bad, NONCE);
+            assert_eq!(result, Err(error), "sealing, {seq} at {place}");
+            let marked = [encode_body(&bad), vec![0x80]].concat();
+            let raw = seal_filled(&header, &marked, 4 * KIB);
+            let result = open_entry(&key(), &raw);
+            assert_eq!(result, Err(error), "opening, {seq} at {place}");
+        }
+    }
+}
+
 #[test]
 fn bad_header_is_reported() {
     let good = header(1, NO_HASH);
@@ -557,6 +592,131 @@ fn logs_are_independent() {
     next.epoch.number = 1;
     next.epoch.hash = Hash32([0xe1; 32]);
     assert!(chain.accept(&seal_small(&next)).is_ok());
+}
+
+fn epoch(number: u32, hash: [u8; 32]) -> EpochId {
+    EpochId {
+        number,
+        hash: Hash32(hash),
+    }
+}
+
+/// [`junk`] in the given epoch.
+fn junk_in(epoch: EpochId, header: EntryHeader) -> RawEntry {
+    junk(&EntryHeader { epoch, ..header }, 1)
+}
+
+#[test]
+fn epoch_does_not_go_back() {
+    let mut middle = [0x80; 32];
+    middle[31] = 5;
+    let mut below = middle;
+    below[31] = 4;
+    let mut above = middle;
+    above[31] = 6;
+    let current = epoch(5, middle);
+    let lower = [
+        epoch(5, below),
+        epoch(5, [0; 32]),
+        epoch(4, middle),
+        epoch(4, [0xff; 32]),
+        epoch(0, [0xff; 32]),
+    ];
+    let allowed = [
+        current,
+        epoch(5, above),
+        epoch(6, [0; 32]),
+        epoch(6, middle),
+        epoch(u32::MAX, [0; 32]),
+    ];
+
+    for next in allowed {
+        let mut chain = ChainVerifier::default();
+        let first = junk_in(epoch(1, middle), header(1, NO_HASH));
+        let second = junk_in(current, header(2, hash(&first)));
+        assert!(chain.accept(&first).is_ok());
+        assert_eq!(chain.accept(&second), Ok(hash(&second)));
+
+        // None of these errors changes the log, or a later line fails.
+        let third = header(3, hash(&second));
+        for _ in 0..2 {
+            for old in lower {
+                let result = chain.accept(&junk_in(old, third));
+                assert_eq!(result, Err(ChainError::OlderEpoch), "{old:?}");
+            }
+        }
+        let newest = epoch(u32::MAX, [0xff; 32]);
+        for (seq, prev_hash, error) in [
+            (1, NO_HASH, ChainError::Old),
+            (2, hash(&first), ChainError::Fork),
+            (3, SOME_HASH, ChainError::BadPrevHash),
+            (4, SOME_HASH, ChainError::Gap),
+        ] {
+            let result = chain.accept(&junk_in(newest, header(seq, prev_hash)));
+            assert_eq!(result, Err(error), "{seq}");
+        }
+        assert_eq!(chain.accept(&second), Ok(hash(&second)));
+
+        let third = junk_in(next, third);
+        assert_eq!(chain.accept(&third), Ok(hash(&third)), "{next:?}");
+    }
+}
+
+#[test]
+fn every_log_starts_in_any_epoch() {
+    let newest = epoch(u32::MAX, [0xff; 32]);
+    let oldest = epoch(0, [0; 32]);
+    let mut chain = ChainVerifier::default();
+    let first = junk_in(newest, header(1, NO_HASH));
+    assert!(chain.accept(&first).is_ok());
+
+    let mut others = [header(1, NO_HASH); 3];
+    others[0].entry.incarnation = 1;
+    others[1].entry.device.0[31] ^= 1;
+    others[2].folder.0[15] ^= 1;
+    for (i, other) in others.into_iter().enumerate() {
+        assert!(chain.accept(&junk_in(oldest, other)).is_ok(), "log {i}");
+    }
+
+    let second = header(2, hash(&first));
+    let result = chain.accept(&junk_in(oldest, second));
+    assert_eq!(result, Err(ChainError::OlderEpoch));
+    assert!(chain.accept(&junk_in(newest, second)).is_ok());
+}
+
+/// The entry breaks every rule at first. Then its faults are repaired one by one.
+#[test]
+fn broken_rules_are_reported_in_order() {
+    let mut chain = ChainVerifier::default();
+    let mut prev_hash = NO_HASH;
+    for seq in 1..=3 {
+        let raw = junk_in(epoch(5, [0; 32]), header(seq, prev_hash));
+        prev_hash = chain.accept(&raw).unwrap();
+    }
+
+    let mut bad = header(9, SOME_HASH);
+    bad.epoch = epoch(4, [0; 32]);
+    bad.suite = 2;
+    let mut raw = junk(&bad, 1);
+    raw.ciphertext.push(0);
+    let error = CryptoError::UnknownSuite(2).into();
+    assert_eq!(chain.accept(&raw), Err(error));
+
+    bad.suite = SUITE_V1;
+    raw.header_bytes = encode_header(&bad);
+    assert_eq!(chain.accept(&raw), Err(CryptoError::EntrySize.into()));
+
+    assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::Gap));
+    bad.entry.seq = 2;
+    assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::Old));
+    bad.entry.seq = 3;
+    assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::Fork));
+    bad.entry.seq = 4;
+    assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::BadPrevHash));
+    bad.prev_hash = prev_hash;
+    assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::OlderEpoch));
+    bad.epoch.number = 5;
+    assert!(chain.accept(&junk(&bad, 1)).is_ok());
 }
 
 // The frozen format.
