@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dev-dependencies]
+chunker.workspace = true
+crypto.workspace = true
+wire.workspace = true
+
 [[test]]
 name = "adversarial"
 path = "adversarial/main.rs"
