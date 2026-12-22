@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tests"]
+# Fuzz targets need a nightly compiler, so they are a workspace of their own.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.0"
