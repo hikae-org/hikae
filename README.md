@@ -48,6 +48,25 @@ An attacker with administrator rights on a running trusted device is out of scop
 - Sharing folders with other people. All full devices belong to one owner.
 - Simultaneous editing of one file or automatic merging of contents.
 
+## Building from source
+
+The workspace currently contains only the crate structure, and the `hikae` and `hikaed` programs do nothing yet.
+
+Install [rustup](https://rustup.rs). It picks the compiler version from `rust-toolchain.toml`. Then run:
+
+```sh
+cargo build --workspace
+cargo test --workspace
+```
+
+The minimum supported Rust version is 1.100. Before opening a pull request, also run the checks below. The last one needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo deny check
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md), not in public issues. Public documentation lives in [docs/](docs/README.md).

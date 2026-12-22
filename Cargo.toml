@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/hikae-org/hikae"
+publish = false
+
+[workspace.dependencies]
+wire = { package = "hikae-wire", path = "crates/wire" }
+crypto = { package = "hikae-crypto", path = "crates/crypto" }
+chunker = { package = "hikae-chunker", path = "crates/chunker" }
+model = { package = "hikae-model", path = "crates/model" }
+store = { package = "hikae-store", path = "crates/store" }
+fsx = { package = "hikae-fsx", path = "crates/fsx" }
+net = { package = "hikae-net", path = "crates/net" }
+engine = { package = "hikae-engine", path = "crates/engine" }
+
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
