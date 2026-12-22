@@ -1,0 +1,432 @@
+//! Operations of the entry log.
+
+use crate::ids::{DeviceId, EntryRef, Hash32, NodeId, VersionId};
+use crate::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_NAME_BYTES};
+use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
+use crate::{WireError, proto};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Create {
+        node: NodeId,
+        parent: NodeId,
+        name: String,
+        kind: NodeKind,
+    },
+    /// New content that replaces the versions in `base`.
+    Put {
+        node: NodeId,
+        base: Vec<VersionId>,
+        content_id: Hash32,
+        manifest: Manifest,
+        mtime: Mtime,
+        exec: bool,
+    },
+    Move {
+        node: NodeId,
+        parent: NodeId,
+        name: String,
+    },
+    /// Deletes only the versions in `base`.
+    Delete { node: NodeId, base: Vec<VersionId> },
+    /// Tells where chunks lie on a blind node.
+    PackAdded {
+        storage_node: DeviceId,
+        pack_id: Hash32,
+        /// In the order they lie in the pack.
+        chunks: Vec<ChunkRef>,
+    },
+    PackRetired {
+        storage_node: DeviceId,
+        pack_id: Hash32,
+    },
+    /// The last entry of each log that the device has applied.
+    Ack { heads: Vec<EntryRef> },
+    /// Keeps a version in the history.
+    Pin { node: NodeId, version: VersionId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+/// Modification time of a file, as precise as file systems report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mtime {
+    /// Whole seconds since the Unix epoch, rounded down.
+    pub secs: i64,
+    /// Counted forward from `secs`, less than a second.
+    pub nanos: u32,
+}
+
+/// The list of chunks a file consists of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Manifest {
+    /// The chunks themselves. An empty file has none.
+    Inline(Vec<ChunkRef>),
+    /// Chunks that hold the rows of a longer manifest.
+    Segmented(Vec<ChunkRef>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub id: Hash32,
+    pub len: u32,
+}
+
+impl Op {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut op = Slot::new("operation");
+        for field in Fields::new(bytes) {
+            let field = field?;
+            let decode = match field.number {
+                1 => decode_create,
+                2 => decode_put,
+                3 => decode_move,
+                4 => decode_delete,
+                5 => decode_pack_added,
+                6 => decode_pack_retired,
+                7 => decode_ack,
+                8 => decode_pin,
+                _ => return Err(WireError::UnknownOp),
+            };
+            op.message(field, decode)?;
+        }
+        op.required()
+    }
+
+    pub(crate) fn to_proto(&self) -> proto::Op {
+        use proto::op::Kind;
+
+        let kind = match self {
+            Self::Create {
+                node,
+                parent,
+                name,
+                kind,
+            } => Kind::Create(proto::Create {
+                node: node.0.to_vec(),
+                parent: parent.0.to_vec(),
+                name: name.clone(),
+                kind: match kind {
+                    NodeKind::File => proto::NodeKind::File,
+                    NodeKind::Dir => proto::NodeKind::Dir,
+                    NodeKind::Symlink => proto::NodeKind::Symlink,
+                }
+                .into(),
+            }),
+            Self::Put {
+                node,
+                base,
+                content_id,
+                manifest,
+                mtime,
+                exec,
+            } => Kind::Put(proto::Put {
+                node: node.0.to_vec(),
+                base: versions_to_proto(base),
+                content_id: content_id.0.to_vec(),
+                manifest: Some(manifest.to_proto()),
+                mtime_s: mtime.secs,
+                mtime_ns: mtime.nanos,
+                exec: *exec,
+            }),
+            Self::Move { node, parent, name } => Kind::Move(proto::Move {
+                node: node.0.to_vec(),
+                parent: parent.0.to_vec(),
+                name: name.clone(),
+            }),
+            Self::Delete { node, base } => Kind::Delete(proto::Delete {
+                node: node.0.to_vec(),
+                base: versions_to_proto(base),
+            }),
+            Self::PackAdded {
+                storage_node,
+                pack_id,
+                chunks,
+            } => Kind::PackAdded(proto::PackAdded {
+                storage_node: storage_node.0.to_vec(),
+                pack_id: pack_id.0.to_vec(),
+                chunks: chunks_to_proto(chunks),
+            }),
+            Self::PackRetired {
+                storage_node,
+                pack_id,
+            } => Kind::PackRetired(proto::PackRetired {
+                storage_node: storage_node.0.to_vec(),
+                pack_id: pack_id.0.to_vec(),
+            }),
+            Self::Ack { heads } => Kind::Ack(proto::Ack {
+                heads: heads.iter().map(|head| head.to_proto()).collect(),
+            }),
+            Self::Pin { node, version } => Kind::Pin(proto::Pin {
+                node: node.0.to_vec(),
+                version: Some(version.to_proto()),
+            }),
+        };
+        proto::Op { kind: Some(kind) }
+    }
+}
+
+fn decode_create(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut node = Slot::new("node");
+    let mut parent = Slot::new("parent");
+    let mut name = Slot::new("name");
+    let mut kind = Slot::new("kind");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => node.scalar(field, Field::array)?,
+            2 => parent.scalar(field, Field::array)?,
+            3 => name.message(field, decode_name)?,
+            4 => kind.scalar(field, Field::u32)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::Create {
+        node: NodeId(node.required()?),
+        parent: NodeId(parent.required()?),
+        name: name.required()?,
+        kind: match kind.required_nonzero()? {
+            1 => NodeKind::File,
+            2 => NodeKind::Dir,
+            3 => NodeKind::Symlink,
+            _ => return Err(WireError::BadValue("kind")),
+        },
+    })
+}
+
+fn decode_put(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut node = Slot::new("node");
+    let mut base = Vec::new();
+    let mut content_id = Slot::new("content_id");
+    let mut manifest = Slot::new("manifest");
+    let mut secs = Slot::new("mtime_s");
+    let mut nanos = Slot::new("mtime_ns");
+    let mut exec = Slot::new("exec");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => node.scalar(field, Field::array)?,
+            2 => base.push(VersionId::decode(field.element("base")?)?),
+            3 => content_id.scalar(field, Field::array)?,
+            4 => manifest.message(field, decode_inline_manifest)?,
+            5 => manifest.message(field, decode_segmented_manifest)?,
+            6 => secs.scalar(field, Field::i64)?,
+            7 => nanos.scalar(field, |field| {
+                field.u32().filter(|nanos| *nanos < 1_000_000_000)
+            })?,
+            8 => exec.scalar(field, Field::bool)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    check_distinct(&base, "base", VersionId::clone)?;
+    Ok(Op::Put {
+        node: NodeId(node.required()?),
+        base,
+        content_id: Hash32(content_id.required()?),
+        manifest: manifest.required()?,
+        mtime: Mtime {
+            secs: secs.or_zero(),
+            nanos: nanos.or_zero(),
+        },
+        exec: exec.or_zero(),
+    })
+}
+
+fn decode_move(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut node = Slot::new("node");
+    let mut parent = Slot::new("parent");
+    let mut name = Slot::new("name");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => node.scalar(field, Field::array)?,
+            2 => parent.scalar(field, Field::array)?,
+            3 => name.message(field, decode_name)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::Move {
+        node: NodeId(node.required()?),
+        parent: NodeId(parent.required()?),
+        name: name.required()?,
+    })
+}
+
+fn decode_delete(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut node = Slot::new("node");
+    let mut base = Vec::new();
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => node.scalar(field, Field::array)?,
+            2 => base.push(VersionId::decode(field.element("base")?)?),
+            _ => return Err(field.unknown()),
+        }
+    }
+    check_distinct(&base, "base", VersionId::clone)?;
+    Ok(Op::Delete {
+        node: NodeId(node.required()?),
+        base,
+    })
+}
+
+fn decode_pack_added(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut storage_node = Slot::new("storage_node");
+    let mut pack_id = Slot::new("pack_id");
+    let mut chunks = Vec::new();
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => storage_node.scalar(field, Field::array)?,
+            2 => pack_id.scalar(field, Field::array)?,
+            3 => chunks.push(ChunkRef::decode(field.element("chunks")?)?),
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::PackAdded {
+        storage_node: DeviceId(storage_node.required()?),
+        pack_id: Hash32(pack_id.required()?),
+        chunks,
+    })
+}
+
+fn decode_pack_retired(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut storage_node = Slot::new("storage_node");
+    let mut pack_id = Slot::new("pack_id");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => storage_node.scalar(field, Field::array)?,
+            2 => pack_id.scalar(field, Field::array)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::PackRetired {
+        storage_node: DeviceId(storage_node.required()?),
+        pack_id: Hash32(pack_id.required()?),
+    })
+}
+
+fn decode_ack(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut heads = Vec::new();
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => heads.push(EntryRef::decode(field.element("heads")?)?),
+            _ => return Err(field.unknown()),
+        }
+    }
+    check_distinct(&heads, "heads", EntryRef::log)?;
+    Ok(Op::Ack { heads })
+}
+
+fn decode_pin(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut node = Slot::new("node");
+    let mut version = Slot::new("version");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => node.scalar(field, Field::array)?,
+            2 => version.message(field, VersionId::decode)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::Pin {
+        node: NodeId(node.required()?),
+        version: version.required()?,
+    })
+}
+
+fn decode_name(bytes: &[u8]) -> Result<String, WireError> {
+    if bytes.len() > MAX_NAME_BYTES {
+        return Err(WireError::OverLimit {
+            what: "name",
+            max: MAX_NAME_BYTES,
+        });
+    }
+    let name = str::from_utf8(bytes).map_err(|_| WireError::BadName)?;
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+        return Err(WireError::BadName);
+    }
+    Ok(name.to_owned())
+}
+
+impl Manifest {
+    fn to_proto(&self) -> proto::put::Manifest {
+        match self {
+            Self::Inline(chunks) => proto::put::Manifest::Inline(proto::InlineManifest {
+                chunks: chunks_to_proto(chunks),
+            }),
+            Self::Segmented(segments) => {
+                proto::put::Manifest::Segmented(proto::SegmentedManifest {
+                    segments: chunks_to_proto(segments),
+                })
+            }
+        }
+    }
+}
+
+fn decode_inline_manifest(bytes: &[u8]) -> Result<Manifest, WireError> {
+    check_count(bytes, 1, "manifest rows", MAX_INLINE_MANIFEST_ROWS)?;
+    decode_rows(bytes, "chunks").map(Manifest::Inline)
+}
+
+fn decode_segmented_manifest(bytes: &[u8]) -> Result<Manifest, WireError> {
+    let segments = decode_rows(bytes, "segments")?;
+    if segments.is_empty() {
+        return Err(WireError::MissingField("segments"));
+    }
+    Ok(Manifest::Segmented(segments))
+}
+
+fn decode_rows(bytes: &[u8], name: &'static str) -> Result<Vec<ChunkRef>, WireError> {
+    let mut rows = Vec::new();
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => rows.push(ChunkRef::decode(field.element(name)?)?),
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(rows)
+}
+
+impl ChunkRef {
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut id = Slot::new("chunk id");
+        let mut len = Slot::new("chunk len");
+        for field in Fields::new(bytes) {
+            let field = field?;
+            match field.number {
+                1 => id.scalar(field, Field::array)?,
+                2 => len.scalar(field, |field| {
+                    field.u32().filter(|len| *len <= MAX_CHUNK_BYTES)
+                })?,
+                _ => return Err(field.unknown()),
+            }
+        }
+        Ok(Self {
+            id: Hash32(id.required()?),
+            len: len.required_nonzero()?,
+        })
+    }
+}
+
+fn chunks_to_proto(chunks: &[ChunkRef]) -> Vec<proto::ChunkRef> {
+    chunks
+        .iter()
+        .map(|chunk| proto::ChunkRef {
+            id: chunk.id.0.to_vec(),
+            len: chunk.len,
+        })
+        .collect()
+}
+
+fn versions_to_proto(versions: &[VersionId]) -> Vec<proto::VersionId> {
+    versions.iter().map(|version| version.to_proto()).collect()
+}

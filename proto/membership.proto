@@ -1,0 +1,93 @@
+// Group membership.
+//
+// Nothing reads these messages yet, and they may still change.
+syntax = "proto3";
+
+package hikae.membership.v1;
+
+// A record with the signatures of an administrator. Both signatures must be
+// valid. They cover the record bytes exactly as received.
+message SignedRecord {
+  bytes record = 1; // an encoded Record
+  bytes ed25519 = 2; // 64 bytes
+  bytes mldsa65 = 3; // 3309 bytes
+}
+
+message Record {
+  uint32 suite = 1; // algorithm suite
+  bytes signer = 2; // device ID, 32 bytes
+  oneof change {
+    AddMember add_member = 3;
+    SetRole set_role = 4;
+    RemoveMember remove_member = 5;
+    NewEpoch new_epoch = 6;
+    SetRelay set_relay = 7;
+    AccessList access_list = 8;
+  }
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_ADMIN = 1; // reads and changes data, changes the group
+  ROLE_MEMBER = 2; // reads and changes data
+  ROLE_BLIND_NODE = 3; // stores encrypted objects
+  ROLE_RECOVERY_KEY = 4; // acts as an administrator, but is not a device
+}
+
+// The Ed25519 key is also the device ID.
+message PublicKeys {
+  bytes ed25519 = 1; // 32 bytes
+  bytes mldsa65 = 2; // 1952 bytes
+  bytes xwing = 3; // 1216 bytes
+}
+
+message AddMember {
+  PublicKeys keys = 1;
+  Role role = 2;
+}
+
+message SetRole {
+  bytes device = 1; // 32 bytes
+  Role role = 2;
+}
+
+message RemoveMember {
+  bytes device = 1; // 32 bytes
+  // Later entries of the removed device are discarded.
+  repeated LastEntry last_entries = 2;
+}
+
+// Every folder has its own log for each device and incarnation.
+message LastEntry {
+  bytes folder = 1; // 16 bytes
+  uint32 incarnation = 2;
+  uint64 seq = 3;
+}
+
+message NewEpoch {
+  uint32 number = 1;
+  repeated Envelope envelopes = 2; // one for each full member and the recovery key
+}
+
+// The epoch secret, encrypted for one recipient.
+message Envelope {
+  bytes recipient = 1; // device ID, 32 bytes
+  WrappedKey key = 2;
+}
+
+message WrappedKey {
+  uint32 suite = 1; // algorithm suite
+  bytes kem_ct = 2; // 1120 bytes
+  bytes nonce = 3; // 24 bytes
+  bytes sealed = 4; // 48 bytes
+}
+
+message SetRelay {
+  string url = 1;
+}
+
+// What a blind node or a relay needs to know about the group.
+message AccessList {
+  repeated bytes devices = 1; // device IDs that may connect, 32 bytes each
+  repeated PublicKeys admins = 2; // whose signatures to accept
+}

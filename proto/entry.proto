@@ -1,0 +1,152 @@
+// Entries of a device log.
+//
+// Readers are stricter than protobuf requires, because devices that read one
+// entry differently would end up with different folders:
+//
+// - An unknown field, operation or enum value is an error, never skipped.
+// - A singular field or a oneof that occurs twice is an error.
+// - A number that does not fit its field is an error, never truncated.
+// - IDs, hashes and nonces have exactly the stated length.
+// - A list of entries names each log at most once, whatever the sequence number.
+//   A log is a device with an incarnation. A list of versions names each version
+//   at most once. A repeat is an error.
+//
+// A field that is absent reads as zero unless it is marked "required".
+syntax = "proto3";
+
+package hikae.entry.v1;
+
+// An entry as it is stored and sent, at most 256 KiB.
+//
+// Its encoding is unique: all three fields are present, in this order, with
+// shortest-form lengths. The entry hash covers these bytes.
+message Entry {
+  // An encoded EntryHeader. It is kept as bytes because it is authenticated and
+  // hashed exactly as received: protobuf does not promise a stable encoding.
+  bytes header = 1;
+  bytes nonce = 2; // 24 bytes
+  bytes ciphertext = 3;
+}
+
+// Readable without keys, authenticated together with the ciphertext.
+message EntryHeader {
+  uint32 suite = 1; // algorithm suite, at most 65535, required
+  bytes folder = 2; // 16 bytes, required
+  EntryRef entry = 3; // required
+  bytes prev_hash = 4; // hash of the previous entry of this log, 32 bytes, required
+  Epoch epoch = 5; // required
+}
+
+message EntryRef {
+  bytes device = 1; // 32 bytes, required
+  uint32 incarnation = 2;
+  uint64 seq = 3; // starts at 1, required
+}
+
+message Epoch {
+  uint32 number = 1;
+  bytes hash = 2; // 32 bytes, required
+}
+
+// The plaintext of an entry, at most 255 KiB.
+message EntryBody {
+  uint64 lamport = 1;
+  repeated EntryRef deps = 2; // each log at most once
+  int64 wall_time_ms = 3; // milliseconds since the Unix epoch, for display only
+  repeated Op ops = 4; // at most 1000
+}
+
+message Op {
+  // Required.
+  oneof kind {
+    Create create = 1;
+    Put put = 2;
+    Move move = 3;
+    Delete delete = 4;
+    PackAdded pack_added = 5;
+    PackRetired pack_retired = 6;
+    Ack ack = 7;
+    Pin pin = 8;
+  }
+}
+
+// Names are 1 to 1024 bytes of UTF-8 without "/" and NUL. "." and ".." are not
+// allowed.
+message Create {
+  bytes node = 1; // 16 bytes, required
+  bytes parent = 2; // 16 bytes, required
+  string name = 3; // required
+  NodeKind kind = 4; // required
+}
+
+enum NodeKind {
+  NODE_KIND_UNSPECIFIED = 0;
+  NODE_KIND_FILE = 1;
+  NODE_KIND_DIR = 2;
+  NODE_KIND_SYMLINK = 3;
+}
+
+message Put {
+  bytes node = 1; // 16 bytes, required
+  repeated VersionId base = 2; // versions this one replaces, each at most once
+  bytes content_id = 3; // 32 bytes, required
+  // Required.
+  oneof manifest {
+    InlineManifest inline = 4;
+    SegmentedManifest segmented = 5;
+  }
+  int64 mtime_s = 6; // whole seconds since the Unix epoch, rounded down
+  uint32 mtime_ns = 7; // 0 to 999999999, counted forward from mtime_s
+  bool exec = 8;
+}
+
+message Move {
+  bytes node = 1; // 16 bytes, required
+  bytes parent = 2; // 16 bytes, required
+  string name = 3; // required
+}
+
+message Delete {
+  bytes node = 1; // 16 bytes, required
+  repeated VersionId base = 2; // versions being deleted, each at most once
+}
+
+message PackAdded {
+  bytes storage_node = 1; // device ID, 32 bytes, required
+  bytes pack_id = 2; // 32 bytes, required
+  repeated ChunkRef chunks = 3; // in the order they lie in the pack
+}
+
+message PackRetired {
+  bytes storage_node = 1; // device ID, 32 bytes, required
+  bytes pack_id = 2; // 32 bytes, required
+}
+
+message Ack {
+  repeated EntryRef heads = 1; // last applied entry of each log, each log at most once
+}
+
+message Pin {
+  bytes node = 1; // 16 bytes, required
+  VersionId version = 2; // required
+}
+
+message VersionId {
+  EntryRef entry = 1; // required
+  uint32 op = 2; // position in EntryBody.ops, counted from 0
+}
+
+message ChunkRef {
+  bytes id = 1; // 32 bytes, required
+  uint32 len = 2; // 1 to 4194304, required
+}
+
+// The chunks of a file in order. An empty file has no rows.
+message InlineManifest {
+  repeated ChunkRef chunks = 1; // at most 1024
+}
+
+// Chunks that hold the rows of a manifest too long for one operation.
+message SegmentedManifest {
+  repeated ChunkRef segments = 1; // at least one
+}

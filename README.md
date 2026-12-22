@@ -50,7 +50,7 @@ An attacker with administrator rights on a running trusted device is out of scop
 
 ## Building from source
 
-The workspace currently contains only the crate structure, and the `hikae` and `hikaed` programs do nothing yet.
+So far the workspace contains the crate structure and a reader and writer for the log entry format, defined in `proto/entry.proto`. The `hikae` and `hikaed` programs do nothing yet.
 
 Install [rustup](https://rustup.rs). It picks the compiler version from `rust-toolchain.toml`. Then run:
 
