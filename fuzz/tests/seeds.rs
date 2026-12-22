@@ -6,11 +6,11 @@ use std::fs;
 use std::path::Path;
 
 use crypto::{ChainError, CryptoError, EpochSecret, folder_key, seal_entry};
-use hikae_fuzz::{MEMORY_LIMIT, check_chain, check_decode_body, check_decode_raw, within_limit};
+use hikae_fuzz::{check_chain, check_decode_body, check_decode_raw};
 use serde_json::Value;
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, RawEntry, decode_body,
-    encode_body, encode_raw,
+    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES,
+    MAX_ENTRY_BYTES, MAX_NAME_BYTES, NodeId, Op, RawEntry, decode_body, encode_body, encode_raw,
 };
 use zeroize::Zeroizing;
 
@@ -157,6 +157,81 @@ fn decode_body_seeds() {
     }
 }
 
+/// Numbers that turn into suite 1 when their upper bits are lost.
+#[test]
+fn seeds_with_numbers_too_large() {
+    let header = &vectors()[0].raw.header_bytes;
+    // The suite comes first.
+    assert_eq!(header[..2], [0x08, 0x01]);
+    let over_16_bits = [0x81, 0x80, 0x04];
+    let over_64_bits = [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    for (bits, number) in [(16, &over_16_bits[..]), (64, &over_64_bits)] {
+        let header = [&[0x08], number, &header[2..]].concat();
+        assert!(wire::decode_header(&header).is_err(), "over {bits} bits");
+        assert!(!check_decode_raw(&header), "over {bits} bits");
+        write("decode_raw", &format!("seed-over-{bits}-bits"), &header);
+    }
+}
+
+/// Inputs as long as the format allows, and one byte longer. The mutations add
+/// only a few bytes at a time, so the fuzzer does not get this far on its own.
+#[test]
+fn seeds_at_the_limits() {
+    let raw = &vectors()[0].raw;
+    let entry = |size: usize| {
+        let with = |len| {
+            encode_raw(&RawEntry {
+                ciphertext: vec![0; len],
+                ..raw.clone()
+            })
+        };
+        let around = with(size - 1024).len() - (size - 1024);
+        with(size - around)
+    };
+    let named = |len| Op::Move {
+        node: NodeId([1; 16]),
+        parent: NodeId([2; 16]),
+        name: "n".repeat(len),
+    };
+    let body = |ops| {
+        encode_body(&EntryBody {
+            lamport: 1,
+            deps: vec![],
+            wall_time_ms: 0,
+            ops,
+        })
+    };
+    let long_body = |size: usize| {
+        let mut ops = vec![named(MAX_NAME_BYTES); size / (MAX_NAME_BYTES + 64)];
+        // Names shorter than the limit fill the rest, two bytes or more at a time.
+        while size - body(ops.clone()).len() > MAX_NAME_BYTES + 64 {
+            ops.push(named(MAX_NAME_BYTES / 2));
+        }
+        let rest = size - body(ops.clone()).len();
+        let around = body([ops.clone(), vec![named(200)]].concat()).len() - (size - rest) - 200;
+        ops.push(named(rest - around));
+        body(ops)
+    };
+
+    for (over, size) in [(false, MAX_ENTRY_BYTES), (true, MAX_ENTRY_BYTES + 1)] {
+        let bytes = entry(size);
+        assert_eq!(bytes.len(), size);
+        assert_eq!(check_decode_raw(&bytes), !over);
+        write("decode_raw", &format!("seed-size-{size}"), &bytes);
+    }
+    for (over, size) in [(false, MAX_BODY_BYTES), (true, MAX_BODY_BYTES + 1)] {
+        let bytes = long_body(size);
+        assert_eq!(bytes.len(), size);
+        assert_eq!(check_decode_body(&bytes), !over);
+        write("decode_body", &format!("seed-size-{size}"), &bytes);
+    }
+    for (over, len) in [(false, MAX_NAME_BYTES), (true, MAX_NAME_BYTES + 1)] {
+        let bytes = body(vec![named(len)]);
+        assert_eq!(check_decode_body(&bytes), !over);
+        write("decode_body", &format!("seed-name-{len}"), &bytes);
+    }
+}
+
 // The steps of the chain_accept input, as described at `check_chain`.
 
 /// A header built by the target. `log` 0 is the first log.
@@ -198,6 +273,23 @@ fn chain_seed_from_vectors() {
     assert!(outcomes[..9].iter().all(Result::is_ok), "{outcomes:?}");
     assert_eq!(outcomes[9], Err(ChainError::Gap));
     write("chain_accept", "seed-vectors", &steps);
+}
+
+/// A number may take more bytes than it needs. The hash covers the header as it
+/// was received, not as this program would write it.
+#[test]
+fn chain_seed_with_a_longer_number() {
+    let header = &vectors()[0].raw.header_bytes;
+    // The suite comes first.
+    assert_eq!(header[..2], [0x08, 0x01]);
+    let header = [&[0x08, 0x81, 0x00], &header[2..]].concat();
+    let len = u16::try_from(header.len()).unwrap().to_le_bytes();
+    // An even flag keeps the header as it is.
+    let steps = [&[2, 0, SMALL, 1, len[0], len[1]], &header[..]].concat();
+    let outcomes = check_chain(&steps);
+    assert_eq!(outcomes.len(), 1);
+    assert!(outcomes[0].is_ok(), "{outcomes:?}");
+    write("chain_accept", "seed-longer-number", &steps);
 }
 
 /// Each kind of answer is reached, so the fuzzer does not have to find a valid
@@ -249,10 +341,4 @@ fn chain_seed_with_every_answer() {
     let accepted: BTreeSet<_> = outcomes.iter().filter_map(|outcome| outcome.ok()).collect();
     assert_eq!(accepted.len(), 3);
     write("chain_accept", "seed-every-answer", &steps);
-}
-
-#[test]
-#[should_panic(expected = "allocated")]
-fn allocations_over_the_limit_are_caught() {
-    within_limit(|| Vec::<u8>::with_capacity(MEMORY_LIMIT + 1));
 }

@@ -85,7 +85,8 @@ fn read_number(bytes: &mut &[u8]) -> Option<u64> {
 }
 
 /// Reads bytes as a message, if they can be one. Bytes that hold an identifier
-/// seldom can, and are written back unchanged when they are read as one.
+/// seldom can. When they are read as one, only numbers that are longer than
+/// needed change when written back.
 fn parse(mut bytes: &[u8], depth: usize) -> Option<Vec<Field>> {
     let mut fields = Vec::new();
     while !bytes.is_empty() {

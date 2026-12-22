@@ -75,3 +75,4 @@ jobs:
           tool: cargo-deny@0.22.3
           fallback: none
       - run: cargo deny --locked check
+      - run: cargo deny --locked --manifest-path fuzz/Cargo.toml check

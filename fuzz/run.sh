@@ -10,10 +10,17 @@ usage="usage: fuzz/run.sh <target> <seconds> [libFuzzer options]"
 target=${1:?$usage}
 seconds=${2:?$usage}
 shift 2
+# libFuzzer takes 0 and words for "no limit".
+case $seconds in
+    *[!0-9]* | 0*)
+        echo "not a number of seconds: $seconds" >&2
+        exit 2
+        ;;
+esac
 
 case $target in
-    # A little over the limits of the format, so that the checks of the size are
-    # reached.
+    # A little over the limits of the format. Mutations seldom make an input this
+    # long, so the seed inputs include some at the limits and just above.
     decode_raw) max_len=262400 ;;
     decode_body) max_len=261376 ;;
     # A step of this input takes a few bytes, and a longer list of entries

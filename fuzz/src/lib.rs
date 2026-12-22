@@ -14,7 +14,7 @@
 mod mutator;
 
 use std::alloc::System;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crypto::{ChainError, ChainVerifier, CryptoError, SUITE_V1, entry_hash};
@@ -22,8 +22,8 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use wire::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS};
 use wire::{
     ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES,
-    MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, Op, RawEntry, decode_body,
-    decode_header, decode_raw, encode_body, encode_header, encode_raw,
+    MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, Op, RawEntry, VersionId,
+    decode_body, decode_header, decode_raw, encode_body, encode_header, encode_raw,
 };
 
 pub use mutator::mutate;
@@ -63,6 +63,7 @@ pub fn within_limit<T>(code: impl FnOnce() -> T) -> T {
 pub fn check_decode_raw(data: &[u8]) -> bool {
     if let Ok(header) = within_limit(|| decode_header(data)) {
         assert_eq!(decode_header(&encode_header(&header)), Ok(header));
+        check_numbers(data, &header);
     }
     let Ok((raw, header)) = within_limit(|| decode_raw(data)) else {
         return false;
@@ -79,6 +80,56 @@ pub fn check_decode_raw(data: &[u8]) -> bool {
     true
 }
 
+/// Compares the numbers of a header with the ones in its bytes. The parser is
+/// not used here, so a number that it cuts short is noticed.
+fn check_numbers(bytes: &[u8], header: &EntryHeader) {
+    let entry = field(bytes, 3).1;
+    let epoch = field(bytes, 5).1;
+    for (name, read, sent) in [
+        ("suite", u128::from(header.suite), field(bytes, 1).0),
+        (
+            "incarnation",
+            u128::from(header.entry.incarnation),
+            field(entry, 2).0,
+        ),
+        ("seq", u128::from(header.entry.seq), field(entry, 3).0),
+        ("epoch", u128::from(header.epoch.number), field(epoch, 1).0),
+    ] {
+        assert_eq!(read, sent, "{name} changed while it was read");
+    }
+}
+
+/// The number and the bytes of a field in an accepted message, which has only
+/// numbers and fields with a length. A field that is absent is 0 and empty.
+fn field(mut bytes: &[u8], wanted: u128) -> (u128, &[u8]) {
+    while !bytes.is_empty() {
+        let key = number(&mut bytes);
+        let value = number(&mut bytes);
+        let content = match key & 7 {
+            0 => &[],
+            2 => bytes.split_off(..value as usize).unwrap(),
+            kind => panic!("a field of kind {kind} was accepted"),
+        };
+        if key >> 3 == wanted {
+            return (value, content);
+        }
+    }
+    (0, &[])
+}
+
+/// Wide enough for every number of ten bytes, so nothing is lost here.
+fn number(bytes: &mut &[u8]) -> u128 {
+    let mut number = 0;
+    for shift in (0..70).step_by(7) {
+        let byte = *bytes.split_off_first().unwrap();
+        number |= u128::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return number;
+        }
+    }
+    panic!("a number longer than ten bytes was accepted");
+}
+
 /// Reads the input as the body of an entry.
 ///
 /// An accepted body must keep the limits, and must stay the same after being
@@ -89,6 +140,7 @@ pub fn check_decode_body(data: &[u8]) -> bool {
     };
     assert!(data.len() <= MAX_BODY_BYTES, "a body over the limit passed");
     assert!(body.ops.len() <= MAX_OPS_PER_ENTRY, "too many operations");
+    check_logs(&body.deps);
     body.ops.iter().for_each(check_limits);
 
     let bytes = within_limit(|| encode_body(&body));
@@ -99,6 +151,14 @@ pub fn check_decode_body(data: &[u8]) -> bool {
         "the body changed on the way"
     );
     true
+}
+
+fn check_logs(entries: &[EntryRef]) {
+    let logs: BTreeSet<_> = entries
+        .iter()
+        .map(|entry| (entry.device, entry.incarnation))
+        .collect();
+    assert_eq!(logs.len(), entries.len(), "a log is named twice");
 }
 
 fn check_limits(op: &Op) {
@@ -115,15 +175,39 @@ fn check_limits(op: &Op) {
             );
         }
     };
+    let versions = |base: &[VersionId]| {
+        let versions: BTreeSet<_> = base
+            .iter()
+            .map(|version| {
+                let entry = version.entry;
+                (entry.device, entry.incarnation, entry.seq, version.op)
+            })
+            .collect();
+        assert_eq!(versions.len(), base.len(), "a version is named twice");
+    };
     match op {
         Op::Create { name: n, .. } | Op::Move { name: n, .. } => name(n),
-        Op::Put { manifest, .. } => match manifest {
-            Manifest::Inline(rows) => {
-                assert!(rows.len() <= MAX_INLINE_MANIFEST_ROWS, "too many rows");
-                chunks(rows);
+        Op::Put {
+            base,
+            manifest,
+            mtime,
+            ..
+        } => {
+            versions(base);
+            assert!(
+                mtime.nanos < 1_000_000_000,
+                "a second has fewer nanoseconds"
+            );
+            match manifest {
+                Manifest::Inline(rows) => {
+                    assert!(rows.len() <= MAX_INLINE_MANIFEST_ROWS, "too many rows");
+                    chunks(rows);
+                }
+                Manifest::Segmented(segments) => chunks(segments),
             }
-            Manifest::Segmented(segments) => chunks(segments),
-        },
+        }
+        Op::Delete { base, .. } => versions(base),
+        Op::Ack { heads } => check_logs(heads),
         Op::PackAdded { chunks: rows, .. } => chunks(rows),
         _ => {}
     }
