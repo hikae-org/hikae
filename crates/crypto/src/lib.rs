@@ -6,6 +6,7 @@
 mod aead;
 mod check;
 mod device;
+mod entry;
 mod hash;
 mod kdf;
 mod suite;
@@ -13,12 +14,15 @@ mod wrap;
 
 pub use aead::{open, seal};
 pub use device::{DevicePublic, DeviceSecret, HybridSignature, verify};
+pub use entry::{ChainError, ChainVerifier, open_entry, seal_entry};
 pub use hash::{chunk_id, content_id, entry_hash};
 pub use kdf::{auth_key, folder_key};
 pub use suite::{AuthKey, ChunkIdKey, EpochSecret, FolderKey, SUITE_V1};
 pub use wrap::{WrappedKey, wrap_key};
 pub use x_wing::CryptoRng;
 pub use zeroize::Zeroizing;
+
+use wire::WireError;
 
 /// Why data was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -33,6 +37,18 @@ pub enum CryptoError {
     BadPublicKey,
     #[error("unknown algorithm suite {0}")]
     UnknownSuite(u16),
+    #[error("the header of the entry is not valid: {0}")]
+    Header(WireError),
+    #[error("the body of the entry is not valid: {0}")]
+    Body(WireError),
+    #[error("the entry does not have one of the standard sizes")]
+    EntrySize,
+    #[error("the entry is not padded correctly")]
+    Padding,
+    /// The first entry of a log has zeros instead of a hash, every other entry has
+    /// a real hash.
+    #[error("the hash of the previous entry does not fit the sequence number")]
+    PrevHash,
 }
 
 #[cfg(test)]
