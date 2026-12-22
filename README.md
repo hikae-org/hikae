@@ -50,9 +50,9 @@ An attacker with administrator rights on a running trusted device is out of scop
 
 ## Building from source
 
-So far the workspace contains the crate structure, a reader and writer for the log entry format, defined in `proto/entry.proto`, and the symmetric cryptography: key derivation, hashes and encryption. The `hikae` and `hikaed` programs do nothing yet.
+So far the workspace contains the crate structure, a reader and writer for the log entry format, defined in `proto/entry.proto`, and the cryptography: key derivation, hashes, encryption, and hybrid device keys that sign records and receive wrapped secrets. The `hikae` and `hikaed` programs do nothing yet.
 
-Install a C compiler and [rustup](https://rustup.rs), which picks the Rust version from `rust-toolchain.toml`. Then run:
+Install a C compiler and [rustup](https://rustup.rs), which picks the Rust version from `rust-toolchain.toml`. On Windows, also install [NASM](https://www.nasm.us). Then run:
 
 ```sh
 cargo build --workspace

@@ -28,6 +28,10 @@ jobs:
           - { name: windows, os: windows-2025 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # Has an effect only on Windows: without NASM, use the assembled objects
+      # that come with aws-lc-sys. Builds outside CI need NASM instead.
+      AWS_LC_SYS_PREBUILT_NASM: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -20,6 +20,7 @@ fsx = { package = "hikae-fsx", path = "crates/fsx" }
 net = { package = "hikae-net", path = "crates/net" }
 engine = { package = "hikae-engine", path = "crates/engine" }
 
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["alloc", "aws-lc-sys"] }
 blake3 = "=1.8.9"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 proptest = "1.12"
@@ -29,6 +30,7 @@ protox = "=0.9.1"
 serde_json = "1"
 stats_alloc = "0.1.10"
 thiserror = "2"
+x-wing = { version = "=0.1.1", features = ["zeroize"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]

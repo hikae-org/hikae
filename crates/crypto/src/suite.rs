@@ -4,7 +4,10 @@ use std::fmt;
 
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-/// XChaCha20-Poly1305 for encryption, BLAKE3 for hashes and key derivation.
+/// - XChaCha20-Poly1305 for encryption.
+/// - BLAKE3 for hashes and key derivation.
+/// - Ed25519 together with ML-DSA-65 for signatures.
+/// - X-Wing with HKDF-SHA256 for delivering a key to a device.
 pub const SUITE_V1: u16 = 1;
 
 // Context strings, one for each purpose. They are part of the data format:
@@ -13,6 +16,7 @@ pub(crate) const FOLDER_KEY: &str = "hikae 2026-12-22 v1 folder key";
 pub(crate) const AUTH_KEY: &str = "hikae 2026-12-22 v1 auth key";
 pub(crate) const CONTENT_ID: &str = "hikae 2026-12-22 v1 content id";
 pub(crate) const ENTRY_HASH: &str = "hikae 2026-12-22 v1 entry hash";
+pub(crate) const WRAP_KEY: &str = "hikae 2026-12-22 v1 wrap key";
 
 // The keys have no `Clone` and no comparison: the first would leave copies that
 // nobody clears, the second would leak a key through its timing.
@@ -78,6 +82,15 @@ mod tests {
     use zeroize::{Zeroize, ZeroizeOnDrop};
 
     use super::*;
+    use crate::DeviceSecret;
+
+    fn device() -> DeviceSecret {
+        DeviceSecret {
+            ed25519: [0xa7; 32],
+            mldsa65: [0xa7; 32],
+            xwing: [0xa7; 32],
+        }
+    }
 
     /// Whether a type implements a trait. Either answer compiles.
     macro_rules! implements {
@@ -120,6 +133,7 @@ mod tests {
         check(FolderKey([0xa7; 32]), "FolderKey");
         check(AuthKey([0xa7; 32]), "AuthKey");
         check(ChunkIdKey([0xa7; 32]), "ChunkIdKey");
+        check(device(), "DeviceSecret");
     }
 
     #[test]
@@ -131,6 +145,7 @@ mod tests {
         assert_eq!(answers!(FolderKey), secret);
         assert_eq!(answers!(AuthKey), secret);
         assert_eq!(answers!(ChunkIdKey), secret);
+        assert_eq!(answers!(DeviceSecret), secret);
     }
 
     #[test]
@@ -144,6 +159,9 @@ mod tests {
         check(FolderKey([0xa7; 32]), |key| key.0);
         check(AuthKey([0xa7; 32]), |key| key.0);
         check(ChunkIdKey([0xa7; 32]), |key| key.0);
+        check(device(), |key| key.ed25519);
+        check(device(), |key| key.mldsa65);
+        check(device(), |key| key.xwing);
     }
 
     #[test]

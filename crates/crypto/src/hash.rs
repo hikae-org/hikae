@@ -32,7 +32,7 @@ pub fn entry_hash(raw_entry_bytes: &[u8]) -> Hash32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unhex;
+    use crate::testing::unhex;
 
     /// The input of the published BLAKE3 test vectors.
     fn input(len: usize) -> Vec<u8> {

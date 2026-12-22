@@ -16,9 +16,7 @@ use crate::suite::FolderKey;
 ///
 /// If `plain` is longer than the cipher allows, about 256 GiB.
 pub fn seal(key: &FolderKey, nonce: &[u8; 24], aad: &[u8], plain: &[u8]) -> Vec<u8> {
-    xchacha(key)
-        .encrypt(nonce.into(), Payload { msg: plain, aad })
-        .expect("the message is shorter than 256 GiB")
+    seal_with(&key.0, nonce, aad, plain)
 }
 
 /// Returns nothing of the plaintext unless all of it is authentic.
@@ -28,19 +26,30 @@ pub fn open(
     aad: &[u8],
     cipher: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    xchacha(key)
-        .decrypt(nonce.into(), Payload { msg: cipher, aad })
-        .map_err(|_| CryptoError::Open)
+    open_with(&key.0, nonce, aad, cipher)
 }
 
-fn xchacha(key: &FolderKey) -> XChaCha20Poly1305 {
-    XChaCha20Poly1305::new((&key.0).into())
+pub(crate) fn seal_with(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+    XChaCha20Poly1305::new(key.into())
+        .encrypt(nonce.into(), Payload { msg: plain, aad })
+        .expect("the message is shorter than 256 GiB")
+}
+
+pub(crate) fn open_with(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    cipher: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(nonce.into(), Payload { msg: cipher, aad })
+        .map_err(|_| CryptoError::Open)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unhex;
+    use crate::testing::unhex;
 
     const TAG_LEN: usize = 16;
 
