@@ -86,6 +86,8 @@ impl<'a> Entries<'a> {
     }
 
     /// The entry and those before it, the last one first. Ends at a missing entry.
+    ///
+    /// The hashes in the inputs have to be real, so entries cannot follow each other in a circle.
     pub(crate) fn branch(&self, hash: Hash32) -> Vec<&'a Entry> {
         let last = self.known.get(&hash).copied();
         std::iter::successors(last, |entry| self.previous(entry)).collect()

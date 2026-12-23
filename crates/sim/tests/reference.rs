@@ -1123,6 +1123,29 @@ fn log_whose_end_is_missing_offers_nothing() {
     assert_eq!(state.notices, BTreeSet::new());
 }
 
+/// The log ends at X:2, which is missing, so it is not closed yet. Nothing in it acts, but the user
+/// still has to see that X:1 is damaged. Once X:2 is here, the end explains it.
+#[test]
+fn log_whose_end_is_missing_shows_its_stop() {
+    let (mut s, a1) = start();
+    let x1 = s.unreadable(X, None, Content::Damaged);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    s.cut_log(X, Some(x2));
+    let closed = state_of(&s);
+    assert_eq!(closed.logs[&X].end, LogEnd::Closed);
+    assert_eq!(stops(&closed), BTreeMap::new());
+
+    s.lose(x2);
+    let state = state_of(&s);
+    assert_eq!(state.logs[&X].end, LogEnd::Waiting);
+    assert_eq!(state.logs[&X].missing_ends, heads(&s, &[x2]));
+    assert_eq!(tips(&state), heads(&s, &[a1]));
+    assert_eq!(
+        stops(&state),
+        BTreeMap::from([(head(&s, x1), Stop::Damaged)])
+    );
+}
+
 /// What comes after a bad or a missing entry can be restored, but only once the log is closed.
 #[test]
 fn closed_log_offers_what_comes_after_a_bad_entry() {
