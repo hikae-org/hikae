@@ -12,13 +12,16 @@ use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{
     FileVersion, LogEnd, LogView, NodeView, Notice, OpId, Order, Snapshot, Stop, VersionView,
 };
-use wire::{ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, Op, VersionId};
+use wire::{ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId};
 
-use crate::story::{StepNo, Story, version};
+use crate::random::Random;
+use crate::story::{StepNo, Story, node_id, version};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scenario {
     pub name: &'static str,
+    pub story: Story,
+    /// The story, built.
     pub inputs: Vec<Input>,
     pub expected: Snapshot,
     /// What device B has to vouch for in the end. `None` if this depends on the order in which
@@ -191,9 +194,9 @@ fn orders(len: usize) -> Vec<Vec<usize>> {
             })
             .collect()
     } else {
-        let mut state = 0;
+        let mut random = Random::new(0);
         (0..200)
-            .map(|_| order(len, |left| (random(&mut state) % left as u64) as usize))
+            .map(|_| order(len, |left| random.below(left)))
             .collect()
     }
 }
@@ -202,15 +205,6 @@ fn orders(len: usize) -> Vec<Vec<usize>> {
 fn order(len: usize, mut pick: impl FnMut(usize) -> usize) -> Vec<usize> {
     let mut left: Vec<usize> = (0..len).collect();
     (1..=len).rev().map(|len| left.remove(pick(len))).collect()
-}
-
-/// SplitMix64.
-fn random(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
 }
 
 // The order of the devices is A < B < C < X < Y.
@@ -224,21 +218,14 @@ const X_NEW: LogId = (DeviceId([0x0f; 32]), 2);
 
 const ROOT: NodeId = NodeId::ROOT;
 // Files.
-const F: NodeId = node_id(0xf1, 1);
-const G: NodeId = node_id(0xf2, 1);
-const H: NodeId = node_id(0xf3, 1);
-const K: NodeId = node_id(0xf4, 1);
+const F: NodeId = node_id(0xf1, NodeKind::File);
+const G: NodeId = node_id(0xf2, NodeKind::File);
+const H: NodeId = node_id(0xf3, NodeKind::File);
+const K: NodeId = node_id(0xf4, NodeKind::File);
 // Folders.
-const D: NodeId = node_id(0xd1, 2);
-const E: NodeId = node_id(0xd2, 2);
-const P: NodeId = node_id(0xd3, 2);
-
-/// The last byte of an ID is the kind of the node.
-const fn node_id(byte: u8, kind: u8) -> NodeId {
-    let mut id = [byte; 16];
-    id[15] = kind;
-    NodeId(id)
-}
+const D: NodeId = node_id(0xd1, NodeKind::Dir);
+const E: NodeId = node_id(0xd2, NodeKind::Dir);
+const P: NodeId = node_id(0xd3, NodeKind::Dir);
 
 fn create(node: NodeId, parent: NodeId, name: &str) -> Op {
     Op::Create {
@@ -301,8 +288,8 @@ fn start() -> (Story, StepNo) {
 /// A state that is put together piece by piece. Nothing is worked out here except that an
 /// operation is looked up by its step.
 struct Expected {
+    story: Story,
     inputs: BTreeMap<StepNo, Input>,
-    arrived: Vec<Input>,
     times: BTreeMap<StepNo, u64>,
     state: Snapshot,
 }
@@ -312,7 +299,7 @@ impl Expected {
     fn new(story: &Story, times: &[(StepNo, u64)]) -> Self {
         Self {
             inputs: story.numbered(),
-            arrived: story.build(),
+            story: story.clone(),
             times: times.iter().copied().collect(),
             state: Snapshot::default(),
         }
@@ -484,7 +471,8 @@ impl Expected {
     fn done(self, name: &'static str) -> Scenario {
         Scenario {
             name,
-            inputs: self.arrived,
+            inputs: self.story.build(),
+            story: self.story,
             expected: self.state,
             vouch: Some(BTreeSet::new()),
         }
