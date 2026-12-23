@@ -555,11 +555,11 @@ mod corners_without_a_scenario {
                 s.cut_device(C.0, &[]);
                 s.write(B, None, &[c1], vec![]);
             }),
-            ("removed in another log", false, |s, _, op| {
+            ("removed, but the end is missing", false, |s, _, op| {
                 let c1 = s.write(C, None, &[], vec![op]);
-                let new1 = s.write((C.0, 2), None, &[], vec![]);
-                s.cut_device(C.0, &[c1, new1]);
-                s.lose(new1);
+                let c1b = s.write(C, None, &[], vec![]);
+                s.cut_device(C.0, &[c1, c1b]);
+                s.lose(c1b);
             }),
         ];
         for (name, settles, write) in cases {
