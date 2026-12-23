@@ -147,7 +147,8 @@ pub fn verify_entry(author: &DevicePublic, raw: RawEntry) -> Result<VerifiedEntr
 ///
 /// - [`CryptoError::WrongKey`] is a mistake of the caller. The entry was not looked at.
 /// - Any other error is the fault of the author, who has signed these bytes. The entry
-///   keeps its number, and neither it nor a later entry of this log may be applied. With
+///   keeps its number and stops its log: neither it nor a later entry of this log may be
+///   applied, nor an entry that depends on them. With
 ///   [`WireError::UnknownOp`] or [`WireError::UnknownField`] inside
 ///   [`CryptoError::Body`], the author probably has a newer version of the program.
 ///

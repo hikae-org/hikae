@@ -158,16 +158,23 @@
 //
 // The order matters. An error in steps 1 to 3 says nothing about the device in the
 // header, because anyone can write any bytes. Such an entry is dropped. After step 4, an
-// error is the fault of the author. The folder stops and the user is told, because
-// skipping the entry would make devices disagree:
+// error is the fault of the author. The entry is not skipped, because that would make
+// devices disagree. Its log stops, but the folder does not:
 //
-// - An entry that fails in step 5 is not accepted and takes no number.
-// - One that fails in step 7 or 8 has its number already. A full device keeps the entry
-//   and applies neither it nor later entries of this log. A blind node cannot notice this
-//   and goes on. The way out is a CloseLog record that ends the log at the entry before.
+// - The entry, the later ones in its log and all entries that depend on them are not
+//   applied. After a fork, the entry that was accepted first stays in force.
+// - Entries of other logs are applied, and the device publishes its own changes. If the
+//   log is its own, it goes on in a new incarnation.
+// - No checkpoint is made and nothing is cleaned up until the log is closed or the program
+//   is updated. The user sees the error all this time.
 //
-// Step 4 comes first, so nothing that a removed device writes can stop the folder, not
-// even an unknown operation.
+// An entry that fails in step 5 is not accepted and takes no number. One that fails in
+// step 7 or 8 has its number already. A blind node cannot notice this and goes on.
+//
+// A CloseLog record closes the log at the entry before the bad one.
+//
+// Step 4 comes before all these errors, so nothing that a removed device writes after its
+// removal can stop a log, not even an unknown operation.
 syntax = "proto3";
 
 package hikae.entry.v1;
