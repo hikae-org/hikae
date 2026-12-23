@@ -453,6 +453,10 @@ version = "0.0.0"
 [[package]]
 name = "hikae-model"
 version = "0.0.0"
+dependencies = [
+ "hikae-crypto",
+ "hikae-wire",
+]
 
 [[package]]
 name = "hikae-net"
@@ -462,6 +466,9 @@ version = "0.0.0"
 name = "hikae-sim"
 version = "0.0.0"
 dependencies = [
+ "hikae-crypto",
+ "hikae-model",
+ "hikae-wire",
  "serde_json",
 ]
 

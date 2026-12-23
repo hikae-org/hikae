@@ -8,6 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["reference"]
+# A second implementation of the synchronization rules, to compare the first one with.
+reference = []
+
+[dependencies]
+crypto.workspace = true
+model.workspace = true
+wire.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 

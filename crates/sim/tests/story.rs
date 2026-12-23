@@ -1,0 +1,805 @@
+//! Checks how histories are built, and the list of scenarios.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crypto::rand_core::{TryCryptoRng, TryRng};
+use crypto::{
+    DeviceSecret, EpochSecret, SUITE_V1, Zeroizing, epoch_id, folder_key, open_entry, seal_entry,
+    verify_entry,
+};
+use hikae_sim::scenarios::{self, Scenario};
+use hikae_sim::story::{StepNo, Story, version};
+use model::input::{Content, Cut, End, Entry, Input, LogId};
+use model::snapshot::{LogEnd, OpId, Order, Snapshot};
+use wire::{
+    ChunkRef, DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead,
+    Manifest, Mtime, NodeId, NodeKind, Op, VersionId, decode_body, encode_body,
+};
+
+const A: LogId = (DeviceId([0x0a; 32]), 1);
+const B: LogId = (DeviceId([0x0b; 32]), 1);
+const X: LogId = (DeviceId([0x0f; 32]), 1);
+const X_NEW: LogId = (DeviceId([0x0f; 32]), 2);
+const FILE: NodeId = NodeId([1; 16]);
+
+fn create(name: &str) -> Op {
+    Op::Create {
+        node: FILE,
+        parent: NodeId::ROOT,
+        name: name.to_owned(),
+        kind: NodeKind::File,
+    }
+}
+
+fn put(base: &[VersionId], content: u8) -> Op {
+    Op::Put {
+        node: FILE,
+        base: base.to_vec(),
+        manifest: Manifest::Inline(vec![ChunkRef {
+            id: Hash32([content; 32]),
+            len: 1,
+        }]),
+        mtime: Mtime { secs: 0, nanos: 0 },
+        exec: false,
+    }
+}
+
+fn delete(base: &[VersionId]) -> Op {
+    Op::Delete {
+        node: FILE,
+        base: base.to_vec(),
+    }
+}
+
+fn pin(version: VersionId) -> Op {
+    Op::Pin {
+        node: FILE,
+        version,
+    }
+}
+
+fn unpin(pins: &[VersionId]) -> Op {
+    Op::Unpin {
+        node: FILE,
+        pins: pins.to_vec(),
+    }
+}
+
+fn entry(story: &Story, step: StepNo) -> Entry {
+    match &story.numbered()[&step] {
+        Input::Entry(entry) => entry.clone(),
+        Input::Cut(cut) => panic!("{step:?} is a cut: {cut:?}"),
+    }
+}
+
+fn cut(story: &Story, step: StepNo) -> Cut {
+    match &story.numbered()[&step] {
+        Input::Cut(cut) => cut.clone(),
+        Input::Entry(entry) => panic!("{step:?} is an entry: {entry:?}"),
+    }
+}
+
+fn body(entry: &Entry) -> &EntryBody {
+    match &entry.content {
+        Content::Opened(body) => body,
+        other => panic!("the entry is not readable: {other:?}"),
+    }
+}
+
+fn end(story: &Story, step: StepNo) -> End {
+    let entry = entry(story, step);
+    End {
+        seq: entry.at.seq,
+        hash: entry.hash,
+    }
+}
+
+fn other(hash: Hash32, op: u16) -> VersionId {
+    VersionId::OtherEntry { hash, op }
+}
+
+#[test]
+fn hashes_follow_the_content() {
+    struct Parts {
+        log: LogId,
+        name: &'static str,
+        second_prev: bool,
+        dep: bool,
+        seq: Option<u64>,
+        epoch: u32,
+    }
+    const PARTS: Parts = Parts {
+        log: A,
+        name: "a",
+        second_prev: false,
+        dep: false,
+        seq: None,
+        epoch: 1,
+    };
+    // The entry in question is always the same step, so the step itself changes nothing.
+    let hash = |parts: Parts| {
+        let mut story = Story::default();
+        let first = story.write(parts.log, None, &[], vec![create("first")]);
+        let second = story.write(parts.log, None, &[], vec![create("second")]);
+        let foreign = story.write(B, None, &[], vec![]);
+        let prev = if parts.second_prev { second } else { first };
+        let deps: &[StepNo] = if parts.dep { &[foreign] } else { &[] };
+        let step = story.write(parts.log, Some(prev), deps, vec![create(parts.name)]);
+        if let Some(seq) = parts.seq {
+            story.set_number(step, seq);
+        }
+        let epoch = EpochId {
+            number: parts.epoch,
+            hash: Hash32([1; 32]),
+        };
+        story.set_epoch(step, epoch);
+        assert_eq!(story.build(), story.build());
+        entry(&story, step).hash
+    };
+
+    let usual = hash(PARTS);
+    assert_eq!(hash(PARTS), usual, "a second history with the same steps");
+    for (what, parts) in [
+        ("body", Parts { name: "b", ..PARTS }),
+        ("log", Parts { log: X, ..PARTS }),
+        ("deps", Parts { dep: true, ..PARTS }),
+        ("epoch", Parts { epoch: 2, ..PARTS }),
+        (
+            "prev",
+            Parts {
+                second_prev: true,
+                ..PARTS
+            },
+        ),
+        (
+            "number",
+            Parts {
+                seq: Some(7),
+                ..PARTS
+            },
+        ),
+    ] {
+        assert_ne!(hash(parts), usual, "another {what}");
+    }
+}
+
+#[test]
+fn entries_with_equal_contents_are_different() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let one = story.write(X, Some(x1), &[], vec![]);
+    let two = story.write(X, Some(x1), &[], vec![]);
+    let broken = [
+        story.unreadable(X, Some(x1), Content::Damaged),
+        story.unreadable(X, Some(x1), Content::Damaged),
+    ];
+    let hashes: BTreeSet<Hash32> = [one, two, broken[0], broken[1]]
+        .into_iter()
+        .map(|step| entry(&story, step).hash)
+        .collect();
+    assert_eq!(hashes.len(), 4);
+}
+
+#[test]
+fn version_names_the_operation() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create("a"), put(&[], 1), put(&[], 2)]);
+    let b1 = story.write(
+        B,
+        None,
+        &[a1],
+        vec![
+            pin(version(a1, 2)),
+            put(&[version(a1, 1), VersionId::SameEntry { op: 0 }], 3),
+        ],
+    );
+    let a1 = entry(&story, a1);
+    assert_eq!(
+        body(&entry(&story, b1)).ops,
+        [
+            pin(other(a1.hash, 2)),
+            put(&[other(a1.hash, 1), VersionId::SameEntry { op: 0 }], 3),
+        ]
+    );
+}
+
+#[test]
+fn removed_step_leaves_no_references() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create("a"), put(&[], 1)]);
+    let a2 = story.write(A, Some(a1), &[], vec![put(&[version(a1, 1)], 2)]);
+    let a3 = story.write(A, Some(a2), &[], vec![put(&[version(a2, 0)], 3)]);
+    let branch = story.write(A, Some(a2), &[], vec![]);
+    let b1 = story.write(
+        B,
+        None,
+        &[a1, a2],
+        vec![
+            pin(version(a2, 0)),
+            pin(version(a1, 1)),
+            unpin(&[VersionId::SameEntry { op: 0 }]),
+            put(&[version(a1, 1), version(a2, 0)], 4),
+            delete(&[VersionId::SameEntry { op: 3 }, version(a2, 0)]),
+        ],
+    );
+    story.misnumber(b1, a2, 9);
+    let b2 = story.write(
+        B,
+        Some(b1),
+        &[],
+        vec![
+            unpin(&[version(b1, 0), version(b1, 1)]),
+            put(&[version(b1, 3)], 5),
+        ],
+    );
+    let close = story.cut_log(A, Some(a2));
+    let removal = story.cut_device(A.0, &[a2, a3]);
+
+    let old = entry(&story, a2).hash;
+    let shorter = story.without(a2);
+    assert!(!shorter.numbered().contains_key(&a2));
+    assert_eq!(shorter.build().len(), story.build().len() - 1);
+    let printed = format!("{:?}{:?}", shorter.build(), shorter);
+    assert!(!printed.contains(&format!("{old:?}")));
+    let placeholder = format!("{:?}", version(a2, 0));
+    assert!(!printed.contains(&placeholder));
+
+    // The other steps keep their numbers in the history.
+    let first = entry(&shorter, a1);
+    for step in [a3, branch] {
+        let entry = entry(&shorter, step);
+        assert_eq!((entry.at.seq, entry.prev_hash), (2, first.hash));
+    }
+    assert_eq!(body(&entry(&shorter, a3)).ops, [put(&[], 3)]);
+
+    // A pin cannot do without a version, nor an unpin without pins, so both are gone, and
+    // the names of the operations after them follow.
+    let b1 = entry(&shorter, b1);
+    assert_eq!(body(&b1).deps, [first.head()]);
+    assert_eq!(
+        body(&b1).ops,
+        [
+            pin(other(first.hash, 1)),
+            put(&[other(first.hash, 1)], 4),
+            delete(&[VersionId::SameEntry { op: 1 }]),
+        ]
+    );
+    assert_eq!(
+        body(&entry(&shorter, b2)).ops,
+        [unpin(&[other(b1.hash, 0)]), put(&[other(b1.hash, 1)], 5)]
+    );
+    assert_eq!(cut(&shorter, close), Cut::Log { log: A, end: None });
+    assert_eq!(
+        cut(&shorter, removal),
+        Cut::Device {
+            device: A.0,
+            logs: BTreeMap::from([(A.1, BTreeSet::from([end(&shorter, a3)]))]),
+        }
+    );
+
+    // The first entry of a log can be removed as well, and so can a cut.
+    let next = entry(&story.without(a1), a2);
+    assert_eq!((next.at.seq, next.prev_hash), (1, Hash32([0; 32])));
+    assert!(!story.without(removal).numbered().contains_key(&removal));
+    assert_eq!(shorter.without(a2), shorter);
+}
+
+#[test]
+fn lost_step_keeps_its_references() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![put(&[], 1)]);
+    let a2 = story.write(A, Some(a1), &[], vec![put(&[], 2)]);
+    let a3 = story.write(A, Some(a2), &[], vec![]);
+    let b1 = story.write(B, None, &[a2], vec![put(&[version(a2, 0)], 3)]);
+    let close = story.cut_log(A, Some(a2));
+    let removal = story.cut_device(A.0, &[a2]);
+    let before = story.numbered();
+    let lost = entry(&story, a2);
+
+    story.lose(a2);
+    assert_eq!(story.numbered(), before);
+    let arrived = story.build();
+    assert_eq!(arrived.len(), before.len() - 1);
+    assert!(!arrived.contains(&Input::Entry(lost.clone())));
+
+    let named = End {
+        seq: 2,
+        hash: lost.hash,
+    };
+    assert_eq!(entry(&story, a3).prev_hash, lost.hash);
+    assert_eq!(body(&entry(&story, b1)).deps, [lost.head()]);
+    assert_eq!(
+        body(&entry(&story, b1)).ops,
+        [put(&[other(lost.hash, 0)], 3)]
+    );
+    assert_eq!(
+        cut(&story, close),
+        Cut::Log {
+            log: A,
+            end: Some(named)
+        }
+    );
+    assert_eq!(
+        cut(&story, removal),
+        Cut::Device {
+            device: A.0,
+            logs: BTreeMap::from([(A.1, BTreeSet::from([named]))]),
+        }
+    );
+}
+
+#[test]
+fn fork_has_one_previous_entry() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let one = story.write(X, Some(x1), &[], vec![put(&[], 1)]);
+    let two = story.write(X, Some(x1), &[], vec![put(&[], 2)]);
+    let (x1, one, two) = (entry(&story, x1), entry(&story, one), entry(&story, two));
+    assert_eq!((one.at, one.prev_hash), (two.at, two.prev_hash));
+    assert_eq!((one.at.seq, one.prev_hash), (2, x1.hash));
+    assert_ne!(one.hash, two.hash);
+}
+
+#[test]
+fn removal_names_every_branch() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let one = story.write(X, Some(x1), &[], vec![]);
+    let two = story.write(X, Some(x1), &[], vec![]);
+    story.write(X_NEW, None, &[], vec![]);
+    let removal = story.cut_device(X.0, &[one, two]);
+    let ends = BTreeSet::from([end(&story, one), end(&story, two)]);
+    assert_eq!(ends.len(), 2);
+    assert_eq!(
+        cut(&story, removal),
+        Cut::Device {
+            device: X.0,
+            logs: BTreeMap::from([(X.1, ends)]),
+        }
+    );
+    let nothing = story.cut_device(X.0, &[]);
+    assert_eq!(
+        cut(&story, nothing),
+        Cut::Device {
+            device: X.0,
+            logs: BTreeMap::new(),
+        }
+    );
+}
+
+#[test]
+fn wrong_number_keeps_the_hash() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    let x1 = story.write(X, None, &[], vec![]);
+    let b1 = story.write(B, None, &[a1, x1], vec![]);
+    story.misnumber(b1, a1, 2);
+    let (first, foreign) = (entry(&story, a1), entry(&story, x1));
+    let named = LogHead {
+        entry: EntryRef { seq: 2, ..first.at },
+        hash: first.hash,
+    };
+    assert_eq!(body(&entry(&story, b1)).deps, [named, foreign.head()]);
+
+    story.set_number(a1, 5);
+    let moved = entry(&story, a1);
+    assert_eq!(moved.at.seq, 5);
+    assert_ne!(moved.hash, first.hash);
+    assert_eq!(moved.prev_hash, Hash32([0; 32]));
+    assert_eq!(body(&entry(&story, b1)).deps[0].hash, moved.hash);
+}
+
+#[test]
+fn epoch_and_clock_are_set() {
+    let epoch = EpochId {
+        number: 3,
+        hash: Hash32([3; 32]),
+    };
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    let a2 = story.write(A, Some(a1), &[], vec![]);
+    let a3 = story.write(A, Some(a2), &[], vec![]);
+    let b1 = story.write(B, None, &[], vec![]);
+    story.set_epoch(a2, epoch);
+    story.set_wall_time(b1, -5);
+    assert!(entry(&story, a1).epoch < epoch);
+    assert_eq!(entry(&story, a2).epoch, epoch);
+    assert_eq!(
+        entry(&story, a3).epoch,
+        epoch,
+        "the branch stays in the epoch"
+    );
+    assert_eq!(entry(&story, b1).epoch, entry(&story, a1).epoch);
+    assert_eq!(body(&entry(&story, b1)).wall_time_ms, -5);
+    assert_eq!(body(&entry(&story, a1)).wall_time_ms, 0);
+}
+
+#[test]
+fn order_follows_the_specification() {
+    let order = |time, device, incarnation, seq, hash, op| Order {
+        time,
+        at: EntryRef {
+            device: DeviceId([device; 32]),
+            incarnation,
+            seq,
+        },
+        entry: Hash32([hash; 32]),
+        op,
+    };
+    // In each pair only one field decides, and all fields after it say the opposite.
+    for (field, smaller, larger) in [
+        ("time", order(1, 9, 9, 9, 9, 9), order(2, 1, 1, 1, 1, 1)),
+        ("device", order(5, 1, 9, 9, 9, 9), order(5, 2, 1, 1, 1, 1)),
+        (
+            "incarnation",
+            order(5, 5, 1, 9, 9, 9),
+            order(5, 5, 2, 1, 1, 1),
+        ),
+        ("seq", order(5, 5, 5, 1, 9, 9), order(5, 5, 5, 2, 1, 1)),
+        ("hash", order(5, 5, 5, 5, 1, 9), order(5, 5, 5, 5, 2, 1)),
+        ("op", order(5, 5, 5, 5, 5, 1), order(5, 5, 5, 5, 5, 2)),
+    ] {
+        assert!(smaller < larger, "{field}");
+    }
+}
+
+#[test]
+fn operation_id_becomes_a_version_id() {
+    let id = OpId {
+        entry: Hash32([7; 32]),
+        op: 3,
+    };
+    assert_eq!(VersionId::from(id), other(Hash32([7; 32]), 3));
+}
+
+/// Gives a repeated byte instead of random ones.
+struct Repeat(u8);
+
+impl TryRng for Repeat {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(u32::from_ne_bytes([self.0; 4]))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(u64::from_ne_bytes([self.0; 8]))
+    }
+
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Infallible> {
+        out.fill(self.0);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for Repeat {}
+
+#[test]
+fn verified_entry_keeps_its_place_and_hash() {
+    let secret = EpochSecret::from_bytes(Zeroizing::new([2; 32]));
+    let folder = FolderId([3; 16]);
+    let key = folder_key(4, &secret, &folder);
+    let author = DeviceSecret::generate(&mut Repeat(5));
+    let header = EntryHeader {
+        suite: SUITE_V1,
+        folder,
+        entry: EntryRef {
+            device: author.id(),
+            incarnation: 6,
+            seq: 7,
+        },
+        prev_hash: Hash32([8; 32]),
+        epoch: epoch_id(4, &secret),
+    };
+    let written = EntryBody {
+        deps: vec![],
+        wall_time_ms: 9,
+        ops: vec![create("a")],
+    };
+    let raw = seal_entry(&key, &author, &header, &written, [1; 24]).unwrap();
+    let verified = verify_entry(&author.public(), raw).unwrap();
+    let content = Content::Opened(open_entry(&key, &verified).unwrap());
+
+    let entry = Entry::from_verified(&verified, content);
+    assert_eq!(
+        entry,
+        Entry {
+            at: header.entry,
+            hash: verified.hash(),
+            prev_hash: header.prev_hash,
+            epoch: header.epoch,
+            content: Content::Opened(written),
+        }
+    );
+    let head = LogHead {
+        entry: header.entry,
+        hash: verified.hash(),
+    };
+    assert_eq!(entry.head(), head);
+}
+
+const NAMES: [&str; 55] = [
+    "seen_version_is_replaced",
+    "concurrent_edits_conflict",
+    "edit_of_an_old_copy_conflicts",
+    "equal_contents_do_not_conflict",
+    "edit_survives_concurrent_delete",
+    "folder_with_a_live_file_stays",
+    "later_move_wins",
+    "cycle_is_skipped",
+    "earlier_move_makes_room",
+    "rename_and_edit_both_apply",
+    "rename_of_a_deleted_file_is_reported",
+    "unseen_version_is_not_closed",
+    "smallest_create_counts",
+    "unknown_parent_is_reported",
+    "put_into_a_folder_has_no_effect",
+    "missing_dependency_waits",
+    "broken_entry_stops_only_its_log",
+    "broken_branch_does_not_stop_the_other",
+    "closing_a_broken_log_frees_the_others",
+    "both_branches_of_a_fork_act",
+    "fork_does_not_make_two_devices_wait",
+    "author_names_both_branches",
+    "closed_fork_keeps_both_branches",
+    "named_entry_past_a_cut_counts",
+    "missing_entry_past_a_cut_is_replaced",
+    "unnamed_entry_past_a_removal_is_offered",
+    "base_on_a_missing_version_closes_nothing",
+    "replaced_entries_keep_the_order",
+    "replacement_cannot_make_a_circle",
+    "one_present_cut_ends_the_waiting",
+    "late_entry_of_a_closed_log_counts",
+    "republished_content_ends_the_message",
+    "later_rename_survives_a_removal",
+    "two_vouches_make_no_conflict",
+    "deletion_past_a_removal_waits_for_the_owner",
+    "deletion_inside_another_removal_counts",
+    "deletion_in_a_closed_log_counts",
+    "different_exec_is_reported",
+    "removed_device_cannot_vouch_for_itself",
+    "two_removed_devices_cannot_help_each_other",
+    "forged_entry_cannot_use_a_missing_end",
+    "unreadable_end_ends_the_waiting",
+    "removals_of_two_branches_keep_the_common_part",
+    "one_removal_names_both_branches",
+    "right_hash_with_a_wrong_number_is_another_entry",
+    "unpin_past_a_removal_waits_for_the_owner",
+    "new_folder_keeps_the_deleted_one",
+    "pinned_version_stays_after_an_edit",
+    "own_rename_before_a_deletion_is_not_reported",
+    "circle_of_replacements_is_left_out",
+    "only_a_missing_entry_splits_a_chain",
+    "one_republished_version_is_not_enough",
+    "entry_after_a_refused_one_waits",
+    "unconfirmed_deletion_counts_only_seen_versions",
+    "node_without_create_is_reported",
+];
+/// Each of these stands for two histories.
+const TWICE: [&str; 2] = [
+    "new_folder_keeps_the_deleted_one",
+    "only_a_missing_entry_splits_a_chain",
+];
+
+#[test]
+fn scenarios_are_listed() {
+    let mut names: Vec<&str> = scenarios::all().iter().map(|s| s.name).collect();
+    assert_eq!(names.len(), NAMES.len() + TWICE.len());
+    names.dedup();
+    assert_eq!(names, NAMES);
+    assert_eq!(BTreeSet::from(NAMES).len(), 55);
+}
+
+/// Does not check the rules, only slips of the pen that would make an expected state
+/// impossible for any implementation.
+#[test]
+fn expected_states_are_well_formed() {
+    for Scenario {
+        name,
+        inputs,
+        expected,
+        ..
+    } in scenarios::all()
+    {
+        let mut heads = BTreeSet::new();
+        for input in &inputs {
+            let Input::Entry(entry) = input else { continue };
+            assert!(heads.insert(entry.head()), "{name}: an entry twice");
+            if let Content::Opened(body) = &entry.content {
+                assert_eq!(decode_body(&encode_body(body)).as_ref(), Ok(body), "{name}");
+            }
+        }
+        for (log, view) in &expected.logs {
+            let has_entry = heads.iter().any(|head| head.entry.log() == *log);
+            assert!(
+                has_entry || !view.missing_ends.is_empty(),
+                "{name}: nothing is known about {log:?}"
+            );
+            for head in view.tips.keys().chain(view.stops.keys()) {
+                assert_eq!(head.entry.log(), *log, "{name}");
+                assert!(heads.contains(head), "{name}: {head:?} has not arrived");
+            }
+            assert!(view.missing_ends.is_disjoint(&heads), "{name}");
+            let has_cut = inputs.iter().any(|input| match input {
+                Input::Entry(_) => false,
+                Input::Cut(Cut::Device { device, .. }) => *device == log.0,
+                Input::Cut(Cut::Log { log: closed, .. }) => closed == log,
+            });
+            assert_eq!(has_cut, view.end != LogEnd::Open, "{name}: {log:?}");
+        }
+        for (id, node) in &expected.nodes {
+            assert_eq!(*id, node.id, "{name}");
+            assert_eq!(node.kind.is_some(), node.created.is_some(), "{name}");
+            assert!(
+                node.versions.is_sorted_by(|a, b| a.order > b.order),
+                "{name}: {id:?}"
+            );
+            for version in &node.versions {
+                let id = OpId {
+                    entry: version.order.entry,
+                    op: version.order.op,
+                };
+                assert_eq!(version.id, id, "{name}");
+                let is_folder = node.kind == Some(NodeKind::Dir);
+                assert_eq!(version.file.is_none(), is_folder, "{name}");
+            }
+        }
+    }
+}
+
+fn scenario(name: &str) -> Scenario {
+    let mut found = scenarios::all();
+    found.retain(|scenario| scenario.name == name);
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+/// The orders in which `check` delivers a scenario, as places in its list.
+fn checked_orders(scenario: &Scenario) -> Vec<Vec<usize>> {
+    let given = &scenario.inputs;
+    let place = |input: &Input| given.iter().position(|other| other == input).unwrap();
+    let orders = RefCell::new(Vec::<Vec<usize>>::new());
+    scenarios::check(&[scenario.name], |inputs| {
+        orders.borrow_mut().push(inputs.iter().map(place).collect());
+        (scenario.expected.clone(), BTreeSet::new())
+    });
+    let orders = orders.into_inner();
+    for order in &orders {
+        let mut places = order.clone();
+        places.sort_unstable();
+        assert!(places.into_iter().eq(0..given.len()), "{order:?}");
+    }
+    orders
+}
+
+#[test]
+fn every_order_of_a_short_scenario_is_checked() {
+    for (name, inputs, orders) in [
+        ("seen_version_is_replaced", 2, 2),
+        ("late_entry_of_a_closed_log_counts", 4, 24),
+        ("one_present_cut_ends_the_waiting", 6, 720),
+    ] {
+        let scenario = scenario(name);
+        assert_eq!(scenario.inputs.len(), inputs, "{name}");
+        let seen = checked_orders(&scenario);
+        assert_eq!(seen.len(), orders, "{name}");
+        assert_eq!(BTreeSet::from_iter(seen).len(), orders, "{name}");
+    }
+}
+
+#[test]
+fn long_scenario_is_checked_in_many_orders() {
+    let scenario = scenario("closing_a_broken_log_frees_the_others");
+    assert_eq!(scenario.inputs.len(), 7);
+    let seen = checked_orders(&scenario);
+    assert_eq!(seen.len(), 200);
+    assert_eq!(seen, checked_orders(&scenario), "a failure can be repeated");
+    assert!(BTreeSet::from_iter(seen).len() > 150);
+}
+
+#[test]
+fn wrong_answers_are_noticed() {
+    let fails = |name: &str, answer: (Snapshot, BTreeSet<LogHead>)| {
+        catch_unwind(AssertUnwindSafe(|| {
+            scenarios::check(&[name], |_| answer.clone());
+        }))
+        .is_err()
+    };
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    let head = entry(&story, a1).head();
+    let entry_of = |scenario: &Scenario, seq: u64| {
+        let heads = scenario.inputs.iter().filter_map(|input| match input {
+            Input::Entry(entry) => Some(entry.head()),
+            Input::Cut(_) => None,
+        });
+        let mut heads = heads.filter(|head| head.entry.device == X.0 && head.entry.seq == seq);
+        heads.next().unwrap()
+    };
+
+    let strict = scenario("seen_version_is_replaced");
+    let loose = scenario("unnamed_entry_past_a_removal_is_offered");
+    assert_eq!(strict.vouch, Some(BTreeSet::new()));
+    assert_eq!(loose.vouch, None);
+    assert!(!fails(
+        strict.name,
+        (strict.expected.clone(), BTreeSet::new())
+    ));
+    assert!(fails(
+        strict.name,
+        (strict.expected, BTreeSet::from([head]))
+    ));
+    // Only an entry that is offered to the user can be one to vouch for.
+    for (vouched, wrong) in [
+        (entry_of(&loose, 2), false),
+        (entry_of(&loose, 1), true),
+        (head, true),
+    ] {
+        let answer = (loose.expected.clone(), BTreeSet::from([vouched]));
+        assert_eq!(fails(loose.name, answer), wrong, "{vouched:?}");
+    }
+    assert!(fails(loose.name, (Snapshot::default(), BTreeSet::new())));
+    assert!(fails("no_such_scenario", (loose.expected, BTreeSet::new())));
+}
+
+#[test]
+#[should_panic(expected = "no scenarios")]
+fn empty_list_of_names_is_a_mistake() {
+    scenarios::check(&[], |_| (Snapshot::default(), BTreeSet::new()));
+}
+
+/// The chain of X:4 also has X:2, before the damaged X:3. So X:2 can be one to vouch for,
+/// although only X:4 is offered. X:1 acts, and X:3 is not readable.
+#[test]
+fn whole_chain_can_be_vouched_for() {
+    let scenario = scenarios::all()
+        .into_iter()
+        .find(|scenario| scenario.name == "only_a_missing_entry_splits_a_chain")
+        .unwrap();
+    let checked = |seq: u64| {
+        let vouched = scenario.inputs.iter().filter_map(|input| match input {
+            Input::Entry(entry) if entry.at.device == X.0 && entry.at.seq == seq => {
+                Some(entry.head())
+            }
+            _ => None,
+        });
+        let vouched: BTreeSet<LogHead> = vouched.collect();
+        assert_eq!(vouched.len(), 1);
+        // The second history of this name has another state, so it always fails.
+        let seen = RefCell::new(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            scenarios::check(&[scenario.name], |_| {
+                *seen.borrow_mut() += 1;
+                (scenario.expected.clone(), vouched.clone())
+            });
+        }));
+        seen.into_inner()
+    };
+    assert_eq!(
+        [1, 2, 3, 4].map(|seq| checked(seq) > 1),
+        [false, true, false, true]
+    );
+}
+
+/// Both histories of a scenario are checked under its name.
+#[test]
+fn both_histories_of_a_scenario_are_checked() {
+    let lengths = RefCell::new(BTreeSet::new());
+    let name = TWICE[0];
+    let parts: Vec<Scenario> = scenarios::all()
+        .into_iter()
+        .filter(|scenario| scenario.name == name)
+        .collect();
+    scenarios::check(&[name], |inputs| {
+        lengths.borrow_mut().insert(inputs.len());
+        let part = parts
+            .iter()
+            .find(|part| part.inputs.len() == inputs.len())
+            .unwrap();
+        (part.expected.clone(), BTreeSet::new())
+    });
+    assert_eq!(lengths.into_inner(), BTreeSet::from([3, 4]));
+}
