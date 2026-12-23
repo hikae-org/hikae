@@ -24,7 +24,8 @@ pub struct FolderState {
     logs: Logs,
     nodes: Nodes,
     /// Names of versions and pins in entries that cannot be read yet or have not arrived, each
-    /// with the operation that has the name.
+    /// with the operation that has the name. Refused entries are left out: nobody will ever read
+    /// them.
     unknown: BTreeSet<(OpId, OpNo)>,
 }
 
@@ -62,8 +63,12 @@ impl FolderState {
         }
     }
 
-    /// Takes entries, whatever arrived before them. If there are many, one call for all of them is
-    /// faster than one call for each.
+    /// Takes entries, whatever arrived before them.
+    ///
+    /// If there are many, pass all of them in one call, and read the answers once after it.
+    /// [`log`](Self::log) and [`missing`](Self::missing) go through all names that entries still
+    /// wait for. So with a call after every entry, the time would grow with the number of these
+    /// names.
     ///
     /// An entry that is here already changes nothing, unless more is known about its
     /// [`content`](Entry::content) now. An entry in a wrong place may be noticed only when the
@@ -74,8 +79,15 @@ impl FolderState {
             self.logs.insert(entry, &mut arrival);
         }
         let mut nodes = BTreeSet::new();
+        for refused in &arrival.rejected {
+            self.take_names_of(refused.hash);
+        }
         for entry in arrival.opened {
-            self.find_names_of(entry, &mut nodes);
+            let hash = self.logs.head(entry).hash;
+            for (OpId { op, .. }, by) in self.take_names_of(hash) {
+                let target = OpNo { entry, op };
+                self.nodes.add_name(&self.logs, by, target, &mut nodes);
+            }
         }
         for entry in &arrival.applied {
             self.apply(*entry, &mut nodes);
@@ -91,9 +103,9 @@ impl FolderState {
         }
     }
 
-    /// An entry can be read now. Until then, nobody knew what the names of its operations meant.
-    fn find_names_of(&mut self, entry: EntryNo, changed: &mut BTreeSet<NodeId>) {
-        let hash = self.logs.head(entry).hash;
+    /// The names in [`unknown`](Self::unknown) that belong to this entry. They do not wait any more:
+    /// either the entry can be read now, or it was refused.
+    fn take_names_of(&mut self, hash: Hash32) -> Vec<(OpId, OpNo)> {
         let id = |op| OpId { entry: hash, op };
         let first = OpNo { entry: 0, op: 0 };
         let last = OpNo {
@@ -102,12 +114,10 @@ impl FolderState {
         };
         let names = self.unknown.range((id(0), first)..=(id(u16::MAX), last));
         let names: Vec<_> = names.copied().collect();
-        for name in names {
-            self.unknown.remove(&name);
-            let (OpId { op, .. }, by) = name;
-            let target = OpNo { entry, op };
-            self.nodes.add_name(&self.logs, by, target, changed);
+        for name in &names {
+            self.unknown.remove(name);
         }
+        names
     }
 
     /// Carries out the operations of an entry that has begun to act.
@@ -123,6 +133,7 @@ impl FolderState {
                     VersionId::SameEntry { op } => OpNo { entry, op },
                     VersionId::OtherEntry { hash, op } => match self.logs.readable(hash) {
                         Some(entry) => OpNo { entry, op },
+                        None if self.logs.is_refused(hash) => continue,
                         None => {
                             self.unknown.insert((OpId { entry: hash, op }, no));
                             continue;
@@ -144,7 +155,11 @@ impl FolderState {
         self.logs.rejected()
     }
 
-    /// The entries to ask other devices for: some entry names them, but they are not here.
+    /// The entries to ask other devices for. They are not here, but another entry has them in
+    /// `deps` or as the one before it.
+    ///
+    /// Entries that are named only in `base`, `Pin` or `Unpin` are left out. Such a name is only a
+    /// hash, so nobody knows the log and the number.
     pub fn missing(&self) -> Vec<LogHead> {
         self.logs.missing()
     }
@@ -542,6 +557,46 @@ mod tests {
         state.insert([entry(3, (0..127).map(nothing).collect())]);
         assert_eq!(stored(&state), (0, 0));
         assert_eq!(state.nodes.iter().count(), 0);
+    }
+
+    /// A refused entry will never be readable, so nothing waits for it.
+    #[test]
+    fn names_of_refused_entries_are_forgotten() {
+        let first = entry(1, vec![]);
+        // Its number does not fit to the entry before it.
+        let mut refused = entry(3, vec![]);
+        refused.at = EntryRef { seq: 9, ..first.at };
+        refused.prev_hash = first.hash;
+        let name = VersionId::OtherEntry {
+            hash: refused.hash,
+            op: 0,
+        };
+        let names = entry(2, vec![delete(1, std::iter::once(name))]);
+
+        // The entry is refused when the one before it arrives.
+        let one_by_one = [
+            [&first, &refused, &names],
+            [&first, &names, &refused],
+            [&refused, &names, &first],
+            [&refused, &first, &names],
+            [&names, &refused, &first],
+            [&names, &first, &refused],
+        ];
+        for order in one_by_one {
+            let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+            let mut batch = state.clone();
+            for entry in order {
+                state.insert([entry.clone()]);
+                let is_named = state.logs.readable(names.hash).is_some();
+                let is_refused = !state.rejected().is_empty();
+                assert_eq!(state.unknown.len(), usize::from(is_named && !is_refused));
+            }
+            batch.insert(order.map(Entry::clone));
+            for state in [state, batch] {
+                assert_eq!(state.rejected().len(), 1);
+                assert_eq!(state.unknown.len(), 0);
+            }
+        }
     }
 
     /// If the bytes of one node were the beginning of the bytes of another one, two different

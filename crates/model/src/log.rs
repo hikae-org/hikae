@@ -41,6 +41,8 @@ pub(crate) struct Logs {
     followers: BTreeSet<(Hash32, Hash32)>,
     logs: BTreeMap<LogId, Log>,
     rejected: BTreeMap<LogHead, Misplaced>,
+    /// The hashes of the same entries.
+    refused: BTreeSet<Hash32>,
     /// Accepted entries, each after a name in its `deps` that does not act. An entry with
     /// another log or number than the name does not end the waiting.
     waiting: BTreeSet<(LogHead, EntryNo)>,
@@ -111,6 +113,7 @@ impl Logs {
 
     fn reject(&mut self, head: LogHead, reason: Misplaced, arrival: &mut Arrival) {
         self.rejected.insert(head, reason);
+        self.refused.insert(head.hash);
         arrival.rejected.push(head);
     }
 
@@ -287,6 +290,11 @@ impl Logs {
         &self.rejected
     }
 
+    /// Whether the entry with this hash was in a wrong place.
+    pub(crate) fn is_refused(&self, hash: Hash32) -> bool {
+        self.refused.contains(&hash)
+    }
+
     pub(crate) fn ids(&self) -> impl Iterator<Item = LogId> {
         self.logs.keys().copied()
     }
@@ -354,11 +362,10 @@ impl Logs {
             names.extend(deps(entry));
         }
         // A hash belongs to one entry. If that one is here, there is no other one to ask for.
-        let rejected: BTreeSet<Hash32> = self.rejected.keys().map(|head| head.hash).collect();
         names.retain(|LogHead { hash, .. }| {
             !self.numbers.contains_key(hash)
                 && !self.early.contains_key(hash)
-                && !rejected.contains(hash)
+                && !self.is_refused(*hash)
         });
         names.into_iter().collect()
     }

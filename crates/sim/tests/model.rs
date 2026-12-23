@@ -1053,6 +1053,26 @@ fn best_known_content_stays() {
     }
 }
 
+/// A:2 arrives before A:1, first without the secret. It can be read before A:1 is here.
+#[test]
+fn early_entry_can_be_read_later() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let a2 = story.write(A, Some(a1), &[], vec![put(F, &[version(a1, 1)], 2)]);
+    let (first, second) = (entry(&story, a1), entry(&story, a2));
+    let locked = Entry {
+        content: Content::Locked,
+        ..second.clone()
+    };
+    for early in [[&locked, &second], [&second, &locked]] {
+        let mut state = deliver(early.map(Entry::clone));
+        let changed = state.insert([first.clone()]);
+        assert_eq!(changed.applied, [first.head(), second.head()]);
+        assert_eq!(versions(&state, F), [op_id(&story, a2, 0)]);
+        assert!(log(&state, A).stops.is_empty());
+    }
+}
+
 #[test]
 fn missing_names_the_exact_branch() {
     let mut story = Story::default();
@@ -1856,6 +1876,30 @@ fn changed_tells_what_to_read_again() {
     let mut state = new_state();
     assert_eq!(state.insert([all[1].clone()]), only_logs([A]));
     assert_eq!(state.insert([all[0].clone()]).logs, BTreeSet::from([A]));
+}
+
+/// The file itself looks the same, but its pin is gone.
+#[test]
+fn cancelled_pin_is_named_in_the_answer() {
+    let mut story = Story::default();
+    let pin = Op::Pin {
+        node: F,
+        version: VersionId::SameEntry { op: 1 },
+    };
+    let a1 = story.write(A, None, &[], [file(F), vec![pin]].concat());
+    let unpin = Op::Unpin {
+        node: F,
+        pins: vec![version(a1, 2)],
+    };
+    story.write(B, None, &[], vec![unpin]);
+    let all = entries(&story);
+    let mut state = deliver([all[0].clone()]);
+    let before = node(&state, F);
+    assert_eq!(state.snapshot().pins.len(), 1);
+    let changed = state.insert([all[1].clone()]);
+    assert_eq!(state.snapshot().pins.len(), 0);
+    assert_eq!(node(&state, F), before);
+    assert_eq!(changed.nodes, BTreeSet::from([F]));
 }
 
 /// One file disappears and another one appears in the same folder. The folder does not go away
