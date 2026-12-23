@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use common::Device;
@@ -73,7 +75,7 @@ fn folder() -> FolderId {
 fn epoch(vector: &Value) -> (u32, &'static Value) {
     let epoch = list("epochs")
         .iter()
-        .find(|epoch| epoch["number"] == vector["epoch"])
+        .find(|epoch| epoch["name"] == vector["epoch"])
         .unwrap();
     (number(&epoch["number"]).try_into().unwrap(), epoch)
 }
@@ -107,15 +109,32 @@ fn repeated(part: &Value) -> Vec<u8> {
     unhex(&part["hex"]).repeat(number(&part["times"]) as usize)
 }
 
-fn body_bytes(vector: &Value) -> Vec<u8> {
-    let parts = vector["body"].as_array().unwrap();
+fn joined(parts: &Value) -> Vec<u8> {
+    let parts = parts.as_array().unwrap();
     parts.iter().flat_map(repeated).collect()
+}
+
+fn body_bytes(vector: &Value) -> Vec<u8> {
+    joined(&vector["body"])
+}
+
+/// The chain after the first of `entries`, and what it holds.
+fn chain_of(vector: &Value) -> (ChainVerifier, Vec<VerifiedEntry>) {
+    let mut chain = ChainVerifier::default();
+    let first = &list("entries")[..number(&vector["after"]) as usize];
+    let accepted = first.iter().map(|vector| {
+        let entry = verify_entry(&AUTHOR.public, assembled(vector)).unwrap();
+        chain.accept(&entry).unwrap();
+        entry
+    });
+    let accepted = accepted.collect();
+    (chain, accepted)
 }
 
 /// The entry as the file describes it, without the functions that seal entries.
 fn assembled(vector: &Value) -> RawEntry {
     let header_bytes = unhex(&vector["header"]);
-    assert_eq!(header_bytes, encode_header(&header(vector)));
+    assert_eq!(decode_header(&header_bytes), Ok(header(vector)));
     let zeros = vec![0; number(&vector["zeros"]) as usize];
     let plain = [body_bytes(vector), unhex(&vector["marker"]), zeros].concat();
     let folder_key: [u8; 32] = array(&epoch(vector).1["folder_key"]);
@@ -332,16 +351,11 @@ fn vectors_v1_stable() {
 
 #[test]
 fn rejected_entries_are_refused_at_their_step() {
-    let good: Vec<_> = list("entries").iter().map(assembled).collect();
     let vectors = list("rejected_entries");
     assert!(!vectors.is_empty());
     for vector in vectors {
         let name = text(&vector["name"]);
-        let mut chain = ChainVerifier::default();
-        for raw in &good[..number(&vector["after"]) as usize] {
-            let entry = verify_entry(&AUTHOR.public, raw.clone()).unwrap();
-            chain.accept(&entry).unwrap();
-        }
+        let (mut chain, _) = chain_of(vector);
         let bytes = encode_raw(&assembled(vector));
         let mut refused = || {
             let raw = match decode_raw(&bytes) {
@@ -361,6 +375,92 @@ fn rejected_entries_are_refused_at_their_step() {
         let expected = (number(&vector["step"]), text(&vector["error"]).to_owned());
         assert_eq!(refused(), expected, "{name}");
     }
+}
+
+#[test]
+fn unusual_entries_are_accepted() {
+    let vectors = list("accepted_entries");
+    assert!(!vectors.is_empty());
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        let (mut chain, _) = chain_of(vector);
+        let bytes = encode_raw(&assembled(vector));
+        let (raw, _) = decode_raw(&bytes).unwrap();
+        let entry = verify_entry(&AUTHOR.public, raw).unwrap();
+        assert_eq!(chain.accept(&entry), Ok(entry.hash()), "{name}");
+        let body = open_entry(&key(vector), &entry);
+        let expected = decode_body(&body_bytes(vector)).map_err(CryptoError::Body);
+        assert_eq!(body, expected, "{name}");
+        assert!(body.is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn repeated_entries_change_nothing() {
+    let vectors = list("repeated_entries");
+    assert!(!vectors.is_empty());
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        let (mut chain, accepted) = chain_of(vector);
+        let before = format!("{chain:?}");
+        let place = number(&vector["entry"]) as usize;
+        let mut raw = accepted[place].raw().clone();
+        if let Some(mldsa65) = vector.get("mldsa65") {
+            raw.mldsa65 = array(mldsa65);
+            assert_ne!(&raw, accepted[place].raw(), "{name}");
+        }
+        let entry = verify_entry(&AUTHOR.public, raw).unwrap();
+        assert_eq!(entry.hash(), accepted[place].hash(), "{name}");
+        let expected = if place + 1 == accepted.len() {
+            Ok(entry.hash())
+        } else {
+            // Only the last hash is kept, so the caller compares the hashes.
+            Err(ChainError::Old)
+        };
+        assert_eq!(chain.accept(&entry), expected, "{name}");
+        assert_eq!(format!("{chain:?}"), before, "{name}");
+    }
+}
+
+/// The library decides about Ed25519, and another one could give other answers.
+#[test]
+fn edges_of_the_signature_rules() {
+    let context = "hikae 2026-12-23 v1-draft entry signature";
+    let vectors = &FILE["signatures"];
+    let hash = unhex(&vectors["hash"]);
+    let length = (context.len() as u32).to_be_bytes();
+    let message = [&length, context.as_bytes(), &hash].concat();
+    let cases = vectors["cases"].as_array().unwrap();
+    let mut answers = BTreeSet::new();
+    for case in cases {
+        let name = text(&case["name"]);
+        let mut public = AUTHOR.public.clone();
+        public.ed25519 = array(&case["ed25519_key"]);
+        if let Some(key) = case.get("mldsa65_key") {
+            public.mldsa65 = joined(key).try_into().unwrap();
+        }
+        let signature = HybridSignature {
+            ed25519: array(&case["ed25519"]),
+            mldsa65: array(&vectors["mldsa65"]),
+        };
+        let expected = match case["error"].as_str() {
+            None => Ok(()),
+            Some("signature") => Err(CryptoError::Signature),
+            Some("weak key") => Err(CryptoError::BadPublicKey),
+            Some(other) => panic!("unknown error {other}"),
+        };
+        let result = verify(&public, context, &hash, &signature);
+        assert_eq!(result, expected, "{name}");
+        let is_weak = expected == Err(CryptoError::BadPublicKey);
+        assert_eq!(public.check().is_err(), is_weak, "{name}");
+        if !is_weak {
+            let key = UnparsedPublicKey::new(&ED25519, &public.ed25519);
+            let result = key.verify(&message, &signature.ed25519);
+            assert_eq!(result.is_ok(), expected.is_ok(), "{name}");
+        }
+        answers.insert(case["error"].as_str());
+    }
+    assert_eq!(answers.len(), 3);
 }
 
 /// So the entry is refused because of its author, not because of a broken signature.
@@ -425,6 +525,29 @@ fn entry_with(header_bytes: Vec<u8>) -> RawEntry {
     raw.ciphertext.resize(200 + missing, 0);
     assert_eq!(encode_raw(&raw).len(), 4096);
     raw
+}
+
+#[test]
+fn other_encodings_mean_the_same() {
+    let headers = list("accepted_headers");
+    assert!(!headers.is_empty());
+    for vector in headers {
+        let name = text(&vector["name"]);
+        let (bytes, usual) = (unhex(&vector["hex"]), unhex(&vector["usual"]));
+        assert_ne!(bytes, usual, "{name}");
+        let header = decode_header(&bytes).expect(name);
+        assert_eq!(encode_header(&header), usual, "{name}");
+        assert_eq!(decode_header(&usual), Ok(header), "{name}");
+    }
+    let bodies = list("accepted_bodies");
+    assert!(!bodies.is_empty());
+    for vector in bodies {
+        let name = text(&vector["name"]);
+        let usual = joined(&vector["usual"]);
+        let body = decode_body(&body_bytes(vector)).expect(name);
+        assert_eq!(encode_body(&body), usual, "{name}");
+        assert_eq!(decode_body(&usual), Ok(body), "{name}");
+    }
 }
 
 #[test]

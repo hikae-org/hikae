@@ -432,6 +432,17 @@ fn device_cannot_write_for_another() {
     assert_eq!(result, Err(CryptoError::Signature));
 }
 
+/// The list of the group is wrong then, not the entry.
+#[test]
+fn weak_key_in_the_group_is_reported() {
+    let genuine = seal_small(&header(1, NO_HASH));
+    let mut weak = PHONE.public.clone();
+    weak.mldsa65[32..].fill(0);
+    assert_eq!(weak.check(), Err(CryptoError::BadPublicKey));
+    let result = verify_entry(&weak, genuine);
+    assert_eq!(result, Err(CryptoError::BadPublicKey));
+}
+
 #[test]
 fn signatures_do_not_move_between_entries() {
     let log = log(header(1, NO_HASH), 3);
