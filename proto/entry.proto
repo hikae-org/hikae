@@ -208,7 +208,7 @@
 //
 // ENDS OF LOGS
 //
-// The records that close a log are only a draft, and no code here applies them yet.
+// The records that close a log are only a draft. So far, only the reference model applies them.
 //
 // CloseLog closes one log and names one entry of it. RemoveMember closes all logs of a
 // device and names the last applied entry of every branch, so a log can be there several
@@ -304,7 +304,7 @@
 //
 // LOST ENTRIES
 //
-// This part is a draft too, and no code here applies it yet.
+// This part is a draft too. So far, only the reference model applies it.
 //
 // An entry is lost if it can be read, but is not applied and will not be applied by itself any
 // more:
