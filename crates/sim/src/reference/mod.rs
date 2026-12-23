@@ -3,16 +3,16 @@
 //! It is simple and slow. Nothing is kept between two calls: each one begins with the whole list
 //! of inputs and works everything out again, in this order:
 //!
-//! 1. [`entries`]: which entries are accepted.
-//! 2. [`cuts`]: where logs end.
-//! 3. [`logs`]: which entries count, and which of them act.
-//! 4. [`time`]: the logical time of the acting entries.
-//! 5. [`changes`]: the operations in their order, and what they do to versions and pins.
-//! 6. [`tree`]: where the nodes are.
-//! 7. [`lost`]: which changes are lost.
-//! 8. [`view`]: all of this as a [`Snapshot`].
+//! 1. `entries`: which entries are accepted.
+//! 2. `cuts`: where logs end.
+//! 3. `logs`: which entries count, and which of them act.
+//! 4. `time`: the logical time of the acting entries.
+//! 5. `changes`: the operations in their order, and what they do to versions and pins.
+//! 6. `tree`: where the nodes are.
+//! 7. `lost`: which changes are lost.
+//! 8. `view`: all of this as a [`Snapshot`].
 //!
-//! [`cover`] is only for [`covered`]: nothing in the state depends on it.
+//! `cover` is only for [`covered`]: nothing in the state depends on it.
 
 mod changes;
 mod cover;
