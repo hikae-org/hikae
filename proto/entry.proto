@@ -184,7 +184,8 @@
 // - Entries of other branches and other logs are applied, and the device publishes its
 //   own changes. If the log is its own, it goes on in a new incarnation.
 // - No checkpoint is made and nothing is cleaned up until the log is closed or the
-//   program is updated. The user sees the error all this time.
+//   program is updated. The user sees the error all this time. If the entry counts and
+//   has an unknown field or operation, only the update ends this message.
 //
 //
 // FORKS
@@ -251,12 +252,8 @@
 // arrive, when the program starts and after it is restored from a backup, because its own
 // entry may have been lost. A removed device does none of this.
 //
-// Vouching does not help a damaged or lost entry, or those after it, because they cannot
-// be applied. The author writes their changes once more in a new incarnation. If this
-// is not done when the log is closed, the user is told and can restore them. Whoever writes
-// the changes again also names the lost versions in `base`. So does a device whose new content
-// of a node is equal to a lost version of it. This tells all devices that nothing is missing
-// any more. In all other cases a lost version is not named.
+// Vouching does not help a damaged or missing entry, or those after it, because they cannot
+// be applied. See "Lost entries" below.
 //
 // How to close a log:
 //
@@ -266,17 +263,20 @@
 // - After a fork, at an entry of any branch.
 //
 // A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
-// then on, it does not hold back checkpoints and cleaning up. The user does not see its bad
-// entries, unknown operations and lost earlier entries as errors any more, but can restore
-// the changes. This is so while every applied entry of the log is covered by at least one
-// record about it. If the log has gone on after that, these errors are shown again. To end
-// this, close the log again at the last applied entry of every branch. An entry that waits
-// for its `deps` or for an epoch secret is always shown.
+// then on, it does not hold back checkpoints and cleaning up. The user does not see its
+// damaged and missing entries as errors any more, but can restore the changes that come after
+// them. This is so while every applied entry of the log is covered by at least one record
+// about it. If the log has gone on after that, these errors are shown again. To end this,
+// close the log again at the last applied entry of every branch.
+//
+// Closing a log does not hide an entry that counts and waits: for its `deps`, for an epoch
+// secret, or for an update of the program because it has an unknown field or operation. The user
+// sees this as long as the entry before it is applied.
 //
 // What else is different after a removal:
 //
 // - An entry that does not count and that this device has not applied stays without effect.
-//   The user is told and can restore its changes.
+//   It is lost, see below.
 // - A Delete of the removed device has an effect only if at least one RemoveMember record
 //   covers its entry. While no RemoveMember record is here for this log, it is enough that
 //   the number of the entry is lower than the number of an entry of this log that such a
@@ -289,6 +289,52 @@
 //
 // Once a RemoveMember record is here, nothing in the log of the removed device can make
 // other logs wait, not even an unknown operation.
+//
+//
+// LOST ENTRIES
+//
+// This part is a draft too, and no code here applies it yet.
+//
+// An entry is lost if it can be read, but will not be applied by itself any more:
+//
+// - in a log of a removed device, if it does not count or the entry before it is missing;
+// - in a closed log of any device, if a damaged or a missing entry comes before it on its
+//   branch.
+//
+// While an entry with an unknown field or operation is shown, the entries after it on its branch
+// wait for the update and are not lost.
+//
+// A chain is all that is lost on one branch after its last applied entry or after a missing
+// one. A missing entry splits a chain. An unreadable one does not, but it is not a part of the
+// chain. If all of a chain is in a longer one, as after a fork, only the longer one matters.
+//
+// A lost entry is settled if a Settle names it. Only a Settle in an applied entry of a device
+// that is not removed counts. So if the device that wrote it is removed later, the entry is not
+// settled any more.
+//
+// The user is told about a chain while an entry of it that is not settled has a Create, Put,
+// Move, Delete, Pin or Unpin. There is one message for a chain, with the last entry that is not
+// settled. Nothing else ends the message: no later version or deletion in the same chain, no
+// equal contents somewhere else, and no name in `base`. The end of the chain can come from a
+// thief who has the keys of the device.
+//
+// The message ends on all devices in one of these ways:
+//
+// - The author of a damaged or missing entry writes all changes of the chain again from its
+//   disk, in a new incarnation: contents, names, directories, deletions, pins and what it
+//   unpinned. The IDs of the nodes stay the same. `base` names the versions that the chain had
+//   replaced and that are still there, and also the versions of the chain itself. Then they do
+//   not come back if the chain is applied after all. A Settle comes last. The author settles
+//   only entries that it wrote itself and still knows. If it was restored from an old backup,
+//   it leaves the others to the user.
+// - The user restores the changes, all of them or those up to an entry. If nothing before that
+//   entry is damaged or missing, a device vouches for it. Otherwise it writes the changes again,
+//   in the same way as the author, with a Settle at the end. This is not possible while an entry
+//   before it waits for an update or for an epoch secret.
+// - The user does not need the changes. Then a device writes only a Settle. It can do so even if
+//   it only sends or only receives changes in this folder.
+//
+// A new entry on the same branch is not settled, so there is a new message.
 syntax = "proto3";
 
 package hikae.entry.v1;
@@ -371,6 +417,7 @@ message Op {
     Ack ack = 7;
     Pin pin = 8;
     Unpin unpin = 9;
+    Settle settle = 10;
   }
 }
 
@@ -457,6 +504,26 @@ message Pin {
 message Unpin {
   bytes node = 1; // 16 bytes, required
   repeated VersionId pins = 2; // the Pin operations, not versions; at least one, each at most once
+}
+
+// The changes of these lost entries were written again, or the user does not need them. So the
+// user is not told about them any more, see "Lost entries" above. This changes no files, and it
+// does not vouch for the entries. If they are applied after all, it has no effect on them.
+//
+// If the changes were written again, this comes after all of them: later in the same entry, or
+// in a later entry of the same branch. So nobody has the Settle without the changes.
+//
+// The author names only entries that it has read. So on each side of an entry that it cannot
+// read or does not have, it needs a Settle of its own. For a reader it does not matter whether it
+// can read all of the named entries, because the author may know more epoch secrets.
+message Settle {
+  // The last of the entries, in any log, also in the one of this entry. Required. If the log,
+  // the number and the hash do not belong together, or the entry has not arrived, nothing is
+  // settled yet. This is not an error, and nothing waits for the entry.
+  LogHead last = 1;
+  // How many entries are named: `last` and those before it, found through prev_hash. 1 or more,
+  // required. If there are fewer, these are all of them.
+  uint32 count = 2;
 }
 
 // An operation, named by its entry and its place there.

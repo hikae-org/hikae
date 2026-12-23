@@ -348,6 +348,10 @@ fn every_operation() -> EntryBody {
                 0,
                 false,
             ),
+            Op::Settle {
+                last: head(1, 3, 0xe3),
+                count: 2,
+            },
         ],
     }
 }

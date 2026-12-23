@@ -1,6 +1,6 @@
 //! Operations of the entry log.
 
-use crate::ids::{DeviceId, Hash32, NodeId, VersionId};
+use crate::ids::{DeviceId, Hash32, LogHead, NodeId, VersionId};
 use crate::limits::{
     MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_LINK_TARGET_BYTES, MAX_NAME_BYTES,
     MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES,
@@ -59,6 +59,19 @@ pub enum Op {
         /// The [`Pin`](Op::Pin) operations, not the versions they keep.
         pins: Vec<VersionId>,
     },
+    /// The changes of these lost entries were written again, or the user does not need them, so
+    /// the user is not told about them any more. This changes no files, and it does not vouch for
+    /// the entries.
+    ///
+    /// If the changes were written again, this comes after all of them, in the same entry or in a
+    /// later one of the same branch.
+    Settle {
+        /// The last of the entries, in any log. It may be missing.
+        last: LogHead,
+        /// How many entries: `last` and those before it on its branch. At least 1. The author has
+        /// read all of them.
+        count: u32,
+    },
 }
 
 /// What a node is. [`NodeId::kind`] tells it.
@@ -112,6 +125,7 @@ impl Op {
                 7 => decode_ack,
                 8 => decode_pin,
                 9 => decode_unpin,
+                10 => decode_settle,
                 _ => return Err(WireError::UnknownOp),
             };
             op.message(field, decode)?;
@@ -196,6 +210,10 @@ impl Op {
             Self::Unpin { node, pins } => Kind::Unpin(proto::Unpin {
                 node: node.0.to_vec(),
                 pins: versions_to_proto(pins),
+            }),
+            Self::Settle { last, count } => Kind::Settle(proto::Settle {
+                last: Some(last.to_proto()),
+                count: *count,
             }),
         };
         proto::Op { kind: Some(kind) }
@@ -410,6 +428,23 @@ fn decode_unpin(bytes: &[u8]) -> Result<Op, WireError> {
     Ok(Op::Unpin {
         node: changed_node(node)?,
         pins,
+    })
+}
+
+fn decode_settle(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut last = Slot::new("last");
+    let mut count = Slot::new("count");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => last.message(field, LogHead::decode)?,
+            2 => count.scalar(field, Field::u32)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::Settle {
+        last: last.required()?,
+        count: count.required_nonzero()?,
     })
 }
 

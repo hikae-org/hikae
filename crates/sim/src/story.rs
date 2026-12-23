@@ -76,7 +76,8 @@ impl Story {
     /// Adds an entry after `prev`, or the first entry of a log. Two entries with one `prev` are
     /// a fork. If `prev` belongs to another log, the entry is in a wrong place.
     ///
-    /// To name an operation of another entry in `ops`, use [`version`].
+    /// To name an operation of another entry in `ops`, use [`version`], and [`settle`] to settle
+    /// entries.
     pub fn write(
         &mut self,
         log: LogId,
@@ -195,7 +196,8 @@ impl Story {
     /// their own. So their epoch can change. Nothing names it any more: it is gone from
     /// `deps`, `base`, `pins` and cuts. A `Pin` of its version goes too, and so does an `Unpin`
     /// that has nothing left to cancel. A cut that named only this entry of a log now ends the
-    /// log before its first entry.
+    /// log before its first entry. A `Settle` keeps the other entries that it names, and goes if
+    /// there are none.
     pub fn without(&self, step: StepNo) -> Self {
         let mut story = self.clone();
         let Some(removed) = story.steps[step.0].take() else {
@@ -221,17 +223,17 @@ impl Story {
                     if let Body::Readable { deps, ops, .. } = &mut entry.body {
                         deps.retain(|(dep, _)| *dep != step);
                         for mut op in std::mem::take(ops) {
-                            let stays = retain_versions(&mut op, |version| match version {
-                                VersionId::SameEntry { op } => {
-                                    new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
-                                }
-                                VersionId::OtherEntry { hash, op } => match step_of(hash) {
-                                    None => Some(version),
-                                    Some(target) if target == step => None,
-                                    Some(target) => new_place(&places[target.0], op)
-                                        .map(|op| VersionId::OtherEntry { hash, op }),
-                                },
-                            });
+                            let stays = self.settles_without(&mut op, step)
+                                && retain_versions(&mut op, |version| match version {
+                                    VersionId::SameEntry { op } => new_place(&places[no], op)
+                                        .map(|op| VersionId::SameEntry { op }),
+                                    VersionId::OtherEntry { hash, op } => match step_of(hash) {
+                                        None => Some(version),
+                                        Some(target) if target == step => None,
+                                        Some(target) => new_place(&places[target.0], op)
+                                            .map(|op| VersionId::OtherEntry { hash, op }),
+                                    },
+                                });
                             places[no].push(stays.then_some(ops.len() as u16));
                             if stays {
                                 ops.push(op);
@@ -242,6 +244,29 @@ impl Story {
             }
         }
         story
+    }
+
+    /// Takes `removed` out of the entries that `op` settles. Returns `false` if none is left.
+    fn settles_without(&self, op: &mut Op, removed: StepNo) -> bool {
+        let Op::Settle { last, count } = op else {
+            return true;
+        };
+        let Some(end) = step_of(last.hash) else {
+            return true;
+        };
+        let mut named =
+            std::iter::successors(Some(end), |step| self.entry(*step).prev).take(*count as usize);
+        if !named.any(|step| step == removed) {
+            return true;
+        }
+        *count -= 1;
+        if end == removed {
+            match self.entry(end).prev {
+                Some(before) => *last = head_of(before),
+                None => return false,
+            }
+        }
+        *count > 0
     }
 
     /// Everything that has arrived, in the order in which it was written.
@@ -312,12 +337,36 @@ impl Story {
 ///
 /// Not for an earlier operation of the same entry: that is [`VersionId::SameEntry`].
 pub fn version(step: StepNo, op: u16) -> VersionId {
+    VersionId::OtherEntry {
+        hash: hash_of(step),
+        op,
+    }
+}
+
+fn hash_of(step: StepNo) -> Hash32 {
     let mut hash = [0; 32];
     hash[..STEP_TAG.len()].copy_from_slice(&STEP_TAG);
     hash[STEP_TAG.len()..].copy_from_slice(&(step.0 as u64).to_be_bytes());
-    VersionId::OtherEntry {
-        hash: Hash32(hash),
-        op,
+    Hash32(hash)
+}
+
+/// Settles the entry of a step and those before it, `count` in total.
+pub fn settle(last: StepNo, count: u32) -> Op {
+    Op::Settle {
+        last: head_of(last),
+        count,
+    }
+}
+
+/// Stands for the entry of a step until the history is built. Only the hash means something.
+fn head_of(step: StepNo) -> LogHead {
+    LogHead {
+        entry: EntryRef {
+            device: DeviceId([0; 32]),
+            incarnation: 1,
+            seq: 1,
+        },
+        hash: hash_of(step),
     }
 }
 
@@ -357,7 +406,8 @@ fn retain_versions(op: &mut Op, mut change: impl FnMut(VersionId) -> Option<Vers
         | Op::Move { .. }
         | Op::PackAdded { .. }
         | Op::PackRetired { .. }
-        | Op::Ack { .. } => true,
+        | Op::Ack { .. }
+        | Op::Settle { .. } => true,
     }
 }
 
@@ -384,6 +434,11 @@ fn build_entry(no: usize, entry: &Write, inputs: &BTreeMap<StepNo, Input>) -> En
                 ops: ops.clone(),
             };
             for op in &mut body.ops {
+                if let Op::Settle { last, .. } = op
+                    && let Some(step) = step_of(last.hash)
+                {
+                    *last = built(inputs, step).head();
+                }
                 retain_versions(op, |version| {
                     let VersionId::OtherEntry { hash, op } = version else {
                         return Some(version);
