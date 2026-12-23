@@ -1,0 +1,453 @@
+//! Histories in which entries are named by step, not by hash.
+//!
+//! The hashes are computed when a history is built. So a step can be changed or taken out,
+//! and everything that names it follows.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crypto::{SUITE_V1, entry_hash};
+use model::input::{Content, Cut, End, Entry, Input, LogId};
+use wire::{
+    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, Op, RawEntry,
+    VersionId, decode_body, encode_body, encode_header,
+};
+
+const FOLDER: FolderId = FolderId([0xf0; 16]);
+const NO_ENTRY: Hash32 = Hash32([0; 32]);
+/// The epoch of an entry, unless [`Story::set_epoch`] says something else.
+const FIRST_EPOCH: EpochId = EpochId {
+    number: 1,
+    hash: Hash32([1; 32]),
+};
+/// Until a history is built, a hash that begins like this stands for the entry of a step. The
+/// number of the step comes after it.
+const STEP_TAG: [u8; 24] = *b"entry written in step no";
+
+/// Counted from 0, in the order in which the steps were added. It stays the same when another
+/// step is taken out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepNo(pub usize);
+
+/// Entries and cuts in the order in which they were written.
+///
+/// A step can name only earlier ones. A mistake in the use of this type is a panic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Story {
+    /// `None` for a step that was taken out.
+    pub(crate) steps: Vec<Option<Step>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub(crate) action: Action,
+    pub(crate) lost: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    Write(Write),
+    CutLog { log: LogId, at: Option<StepNo> },
+    CutDevice { device: DeviceId, at: Vec<StepNo> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Write {
+    pub(crate) log: LogId,
+    pub(crate) prev: Option<StepNo>,
+    /// `None`: one more than the number of the entry before it.
+    pub(crate) seq: Option<u64>,
+    /// `None`: the same as in the entry before it.
+    pub(crate) epoch: Option<EpochId>,
+    pub(crate) body: Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Body {
+    Readable {
+        /// Each with the number it is named with, if that is not its own.
+        deps: Vec<(StepNo, Option<u64>)>,
+        wall_time_ms: i64,
+        ops: Vec<Op>,
+    },
+    Unreadable(Content),
+}
+
+impl Story {
+    /// Adds an entry after `prev`, or the first entry of a log. Two entries with one `prev` are
+    /// a fork. If `prev` belongs to another log, the entry is in a wrong place.
+    ///
+    /// To name an operation of another entry in `ops`, use [`version`].
+    pub fn write(
+        &mut self,
+        log: LogId,
+        prev: Option<StepNo>,
+        deps: &[StepNo],
+        ops: Vec<Op>,
+    ) -> StepNo {
+        for dep in deps {
+            // Such an entry breaks the format, so it could only arrive as `Damaged`.
+            assert_ne!(
+                self.entry(*dep).log,
+                log,
+                "`deps` name the log of the entry"
+            );
+        }
+        let body = Body::Readable {
+            deps: deps.iter().map(|dep| (*dep, None)).collect(),
+            wall_time_ms: 0,
+            ops,
+        };
+        self.add_entry(log, prev, body)
+    }
+
+    /// Adds an entry that this device cannot read, for the reason given as `content`.
+    pub fn unreadable(&mut self, log: LogId, prev: Option<StepNo>, content: Content) -> StepNo {
+        assert!(
+            !matches!(content, Content::Opened(_)),
+            "use `write` for a readable entry"
+        );
+        self.add_entry(log, prev, Body::Unreadable(content))
+    }
+
+    fn add_entry(&mut self, log: LogId, prev: Option<StepNo>, body: Body) -> StepNo {
+        if let Some(prev) = prev {
+            self.entry(prev);
+        }
+        self.add(Action::Write(Write {
+            log,
+            prev,
+            seq: None,
+            epoch: None,
+            body,
+        }))
+    }
+
+    /// Closes a log after the entry `at`, or before its first entry.
+    pub fn cut_log(&mut self, log: LogId, at: Option<StepNo>) -> StepNo {
+        if let Some(at) = at {
+            assert_eq!(self.entry(at).log, log, "the entry is in another log");
+        }
+        self.add(Action::CutLog { log, at })
+    }
+
+    /// Removes a device. `at` has the last entry of every branch that is kept. A log of which it
+    /// has no entry ends before the first one.
+    pub fn cut_device(&mut self, device: DeviceId, at: &[StepNo]) -> StepNo {
+        for step in at {
+            assert_eq!(
+                self.entry(*step).log.0,
+                device,
+                "the entry is from another device"
+            );
+        }
+        self.add(Action::CutDevice {
+            device,
+            at: at.to_vec(),
+        })
+    }
+
+    fn add(&mut self, action: Action) -> StepNo {
+        self.steps.push(Some(Step {
+            action,
+            lost: false,
+        }));
+        StepNo(self.steps.len() - 1)
+    }
+
+    /// Later entries of the branch stay in this epoch until another one is set for them.
+    pub fn set_epoch(&mut self, step: StepNo, epoch: EpochId) {
+        self.entry_mut(step).epoch = Some(epoch);
+    }
+
+    /// The entry gets this number instead of the next one. Later entries of the branch count
+    /// on from it.
+    pub fn set_number(&mut self, step: StepNo, seq: u64) {
+        self.entry_mut(step).seq = Some(seq);
+    }
+
+    /// Sets the clock of the author, which is 0 otherwise.
+    pub fn set_wall_time(&mut self, step: StepNo, ms: i64) {
+        match &mut self.entry_mut(step).body {
+            Body::Readable { wall_time_ms, .. } => *wall_time_ms = ms,
+            Body::Unreadable(_) => panic!("{step:?} is not readable"),
+        }
+    }
+
+    /// The entry of `step` names `target` in `deps` with the right hash, but with this number.
+    pub fn misnumber(&mut self, step: StepNo, target: StepNo, seq: u64) {
+        let dep = match &mut self.entry_mut(step).body {
+            Body::Readable { deps, .. } => deps.iter_mut().find(|(dep, _)| *dep == target),
+            Body::Unreadable(_) => None,
+        };
+        dep.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
+            .1 = Some(seq);
+    }
+
+    /// The step has not arrived: [`build`](Self::build) leaves it out, but everything that names
+    /// it still does.
+    pub fn lose(&mut self, step: StepNo) {
+        self.steps[step.0].as_mut().expect("the step exists").lost = true;
+    }
+
+    /// Takes a step out, as if it had never been written.
+    ///
+    /// Entries after it follow the one before it. Nothing names it any more: it is gone from
+    /// `deps`, `base`, `pins` and cuts. A `Pin` of its version goes too, and so does an `Unpin`
+    /// that has nothing left to cancel. A cut that named only this entry of a log now ends the
+    /// log before its first entry.
+    pub fn without(&self, step: StepNo) -> Self {
+        let mut story = self.clone();
+        let Some(removed) = story.steps[step.0].take() else {
+            return story;
+        };
+        let before = match removed.action {
+            Action::Write(entry) => entry.prev,
+            Action::CutLog { .. } | Action::CutDevice { .. } => None,
+        };
+        // For every step, the new places of its operations.
+        let mut places: Vec<Vec<Option<u16>>> = vec![vec![]; story.steps.len()];
+        for no in 0..story.steps.len() {
+            let Some(Step { action, .. }) = &mut story.steps[no] else {
+                continue;
+            };
+            match action {
+                Action::CutLog { at, .. } => *at = at.filter(|at| *at != step),
+                Action::CutDevice { at, .. } => at.retain(|at| *at != step),
+                Action::Write(entry) => {
+                    if entry.prev == Some(step) {
+                        entry.prev = before;
+                    }
+                    if let Body::Readable { deps, ops, .. } = &mut entry.body {
+                        deps.retain(|(dep, _)| *dep != step);
+                        for mut op in std::mem::take(ops) {
+                            let stays = retain_versions(&mut op, |version| match version {
+                                VersionId::SameEntry { op } => {
+                                    new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
+                                }
+                                VersionId::OtherEntry { hash, op } => match step_of(hash) {
+                                    None => Some(version),
+                                    Some(target) if target == step => None,
+                                    Some(target) => new_place(&places[target.0], op)
+                                        .map(|op| VersionId::OtherEntry { hash, op }),
+                                },
+                            });
+                            places[no].push(stays.then_some(ops.len() as u16));
+                            if stays {
+                                ops.push(op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        story
+    }
+
+    /// Everything that has arrived, in the order in which it was written.
+    pub fn build(&self) -> Vec<Input> {
+        self.numbered()
+            .into_iter()
+            .filter(|(step, _)| !self.step(*step).lost)
+            .map(|(_, input)| input)
+            .collect()
+    }
+
+    /// The input that each step stands for. Lost steps are here too.
+    pub fn numbered(&self) -> BTreeMap<StepNo, Input> {
+        let mut inputs = BTreeMap::new();
+        for (no, step) in self.steps.iter().enumerate() {
+            let Some(step) = step else { continue };
+            let input = match &step.action {
+                Action::Write(entry) => Input::Entry(build_entry(no, entry, &inputs)),
+                Action::CutLog { log, at } => Input::Cut(Cut::Log {
+                    log: *log,
+                    end: at.map(|at| end_at(&inputs, at)),
+                }),
+                Action::CutDevice { device, at } => {
+                    let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
+                    for at in at {
+                        let (_, incarnation) = self.entry(*at).log;
+                        logs.entry(incarnation)
+                            .or_default()
+                            .insert(end_at(&inputs, *at));
+                    }
+                    Input::Cut(Cut::Device {
+                        device: *device,
+                        logs,
+                    })
+                }
+            };
+            inputs.insert(StepNo(no), input);
+        }
+        inputs
+    }
+
+    fn step(&self, step: StepNo) -> &Step {
+        self.steps
+            .get(step.0)
+            .and_then(Option::as_ref)
+            .unwrap_or_else(|| panic!("{step:?} does not exist"))
+    }
+
+    fn entry(&self, step: StepNo) -> &Write {
+        match &self.step(step).action {
+            Action::Write(entry) => entry,
+            other => panic!("{step:?} is not an entry: {other:?}"),
+        }
+    }
+
+    fn entry_mut(&mut self, step: StepNo) -> &mut Write {
+        match self.steps.get_mut(step.0) {
+            Some(Some(Step {
+                action: Action::Write(entry),
+                ..
+            })) => entry,
+            other => panic!("{step:?} is not an entry: {other:?}"),
+        }
+    }
+}
+
+/// Names an operation of an entry that is not built yet, as a version or as a pin.
+///
+/// Not for an earlier operation of the same entry: that is [`VersionId::SameEntry`].
+pub fn version(step: StepNo, op: u16) -> VersionId {
+    let mut hash = [0; 32];
+    hash[..STEP_TAG.len()].copy_from_slice(&STEP_TAG);
+    hash[STEP_TAG.len()..].copy_from_slice(&(step.0 as u64).to_be_bytes());
+    VersionId::OtherEntry {
+        hash: Hash32(hash),
+        op,
+    }
+}
+
+/// `None` if this is a real hash.
+fn step_of(hash: Hash32) -> Option<StepNo> {
+    let number = hash.0.strip_prefix(&STEP_TAG)?;
+    let number = u64::from_be_bytes(number.try_into().expect("8 bytes are left"));
+    Some(StepNo(number as usize))
+}
+
+/// An operation that the entry does not have keeps its number.
+fn new_place(places: &[Option<u16>], op: u16) -> Option<u16> {
+    places.get(usize::from(op)).copied().unwrap_or(Some(op))
+}
+
+/// Replaces the versions and pins that `op` names. `None` takes one away. Returns `false` if
+/// the operation is nothing without it.
+fn retain_versions(op: &mut Op, mut change: impl FnMut(VersionId) -> Option<VersionId>) -> bool {
+    let mut change_all = |versions: &mut Vec<VersionId>| {
+        *versions = versions.iter().copied().filter_map(&mut change).collect();
+        !versions.is_empty()
+    };
+    match op {
+        Op::Put { base, .. } | Op::Delete { base, .. } => {
+            change_all(base);
+            true
+        }
+        Op::Unpin { pins, .. } => change_all(pins),
+        Op::Pin { version, .. } => match change(*version) {
+            Some(new) => {
+                *version = new;
+                true
+            }
+            None => false,
+        },
+        Op::Create { .. }
+        | Op::Move { .. }
+        | Op::PackAdded { .. }
+        | Op::PackRetired { .. }
+        | Op::Ack { .. } => true,
+    }
+}
+
+/// `inputs` holds all steps before this one.
+fn build_entry(no: usize, entry: &Write, inputs: &BTreeMap<StepNo, Input>) -> Entry {
+    let prev = entry.prev.map(|prev| built(inputs, prev));
+    let (content, bytes) = match &entry.body {
+        Body::Unreadable(content) => (content.clone(), (no as u64).to_be_bytes().to_vec()),
+        Body::Readable {
+            deps,
+            wall_time_ms,
+            ops,
+        } => {
+            let mut body = EntryBody {
+                deps: deps
+                    .iter()
+                    .map(|(dep, seq)| {
+                        let mut head: LogHead = built(inputs, *dep).head();
+                        head.entry.seq = seq.unwrap_or(head.entry.seq);
+                        head
+                    })
+                    .collect(),
+                wall_time_ms: *wall_time_ms,
+                ops: ops.clone(),
+            };
+            for op in &mut body.ops {
+                retain_versions(op, |version| {
+                    let VersionId::OtherEntry { hash, op } = version else {
+                        return Some(version);
+                    };
+                    let hash = step_of(hash).map_or(hash, |step| built(inputs, step).hash);
+                    Some(VersionId::OtherEntry { hash, op })
+                });
+            }
+            let bytes = encode_body(&body);
+            assert_eq!(
+                decode_body(&bytes).as_ref(),
+                Ok(&body),
+                "the format does not allow the entry of step {no}"
+            );
+            (Content::Opened(body), bytes)
+        }
+    };
+    let (device, incarnation) = entry.log;
+    let at = EntryRef {
+        device,
+        incarnation,
+        seq: entry
+            .seq
+            .unwrap_or_else(|| prev.map_or(1, |prev| prev.at.seq + 1)),
+    };
+    let prev_hash = prev.map_or(NO_ENTRY, |prev| prev.hash);
+    let epoch = entry
+        .epoch
+        .unwrap_or_else(|| prev.map_or(FIRST_EPOCH, |prev| prev.epoch));
+    // As in real entries, no two have the same nonce, so equal contents get different hashes.
+    let mut nonce = [0; 24];
+    nonce[..8].copy_from_slice(&(no as u64).to_be_bytes());
+    let raw = RawEntry {
+        header_bytes: encode_header(&EntryHeader {
+            suite: SUITE_V1,
+            folder: FOLDER,
+            entry: at,
+            prev_hash,
+            epoch,
+        }),
+        nonce,
+        ciphertext: bytes,
+        ed25519: [0; 64],
+        mldsa65: [0; 3309],
+    };
+    Entry {
+        at,
+        hash: entry_hash(&raw),
+        prev_hash,
+        epoch,
+        content,
+    }
+}
+
+fn built(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> &Entry {
+    match inputs.get(&step) {
+        Some(Input::Entry(entry)) => entry,
+        _ => panic!("{step:?} is not an earlier entry"),
+    }
+}
+
+fn end_at(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> End {
+    let entry = built(inputs, step);
+    End {
+        seq: entry.at.seq,
+        hash: entry.hash,
+    }
+}
