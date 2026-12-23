@@ -62,15 +62,15 @@ pub enum Op {
     /// The author or the user has decided about these entries. So there is no message about their
     /// loss, and the user is not asked about a [`Delete`](Op::Delete) or an [`Unpin`](Op::Unpin) of
     /// a removed device in them. This does nothing else: it does not vouch for the entries, replaces
-    /// no versions and does not keep the entries from being applied.
+    /// no versions, does not end the stop of a log and does not keep the entries from being applied.
     ///
     /// If their changes were written again, this comes after all of them, in the same entry or in
     /// a later one of the same branch.
     Settle {
         /// The last of the entries, in any log. It may be missing.
         last: LogHead,
-        /// How many entries: `last` and those before it on its branch, at least 1. The author has
-        /// read all of them, but a reader also counts those that it cannot read.
+        /// How many entries: `last` and those before it on its branch, at least 1. The device that
+        /// wrote this has read all of them, but a reader also counts those that it cannot read.
         count: u32,
     },
 }

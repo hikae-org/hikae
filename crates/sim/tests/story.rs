@@ -598,7 +598,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 88] = [
+const NAMES: [&str; 91] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -687,9 +687,12 @@ const NAMES: [&str; 88] = [
     "kept_deletion_is_not_asked_again",
     "kept_pin_is_not_asked_again",
     "settle_does_not_stop_an_entry",
+    "count_ends_before_a_missing_entry",
+    "settle_needs_the_right_log",
+    "settle_leaves_the_stop",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 18] = [
+const TWICE: [&str; 19] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -708,6 +711,7 @@ const TWICE: [&str; 18] = [
     "message_names_the_last_change",
     "kept_deletion_is_not_asked_again",
     "kept_pin_is_not_asked_again",
+    "settle_leaves_the_stop",
 ];
 /// This one stands for three.
 const THRICE: &str = "every_kind_of_lost_change_is_reported";
@@ -718,7 +722,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 88);
+    assert_eq!(BTreeSet::from(NAMES).len(), 91);
     for name in NAMES {
         let histories = match name {
             THRICE => 3,
@@ -943,6 +947,32 @@ fn settled_entry_can_be_vouched_for() {
         .find(|scenario| scenario.name == "new_entry_after_a_settled_one_is_reported")
         .unwrap();
     assert_eq!(scenario.expected.notices, BTreeSet::new());
+    assert_eq!(scenario.vouch, None);
+    let mut allowed = BTreeMap::new();
+    for input in &scenario.inputs {
+        let Input::Entry(entry) = input else { continue };
+        let vouched = BTreeSet::from([entry.head()]);
+        // The second history of this name has another state, so it always fails.
+        let count = RefCell::new(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            scenarios::check(&[scenario.name], |_| {
+                *count.borrow_mut() += 1;
+                (scenario.expected.clone(), vouched.clone())
+            });
+        }));
+        allowed.insert(entry.at.device, count.into_inner() > 1);
+    }
+    let expected = BTreeMap::from([(A.0, false), (B.0, false), (X.0, true)]);
+    assert_eq!(allowed, expected);
+}
+
+/// X:1 of a removed device and B:1 do not act. B has no need to vouch for its own entry.
+#[test]
+fn only_a_removed_device_needs_a_vouch() {
+    let scenario = scenarios::all()
+        .into_iter()
+        .find(|scenario| scenario.name == "waiting_entry_settles_nothing")
+        .unwrap();
     assert_eq!(scenario.vouch, None);
     let mut allowed = BTreeMap::new();
     for input in &scenario.inputs {

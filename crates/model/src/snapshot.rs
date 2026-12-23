@@ -13,10 +13,10 @@
 //! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
 //!   acting entry of a device that was not removed. It names its `last` entry and those before it on
 //!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
-//!   early at the first entry of the log or before a missing one. If the log, the number and the hash of `last` do not belong together, or
-//!   the entry is missing, nothing is settled yet, and nothing waits for it. This only ends
-//!   [`Notice::Recoverable`], [`Notice::UnconfirmedDelete`] and [`Notice::UnconfirmedUnpin`] for the
-//!   settled entries. They act, or do not act, as before.
+//!   early at the first entry of the log or before a missing one. If the log, the number and the
+//!   hash of `last` do not belong together, or the entry is missing, nothing is settled yet, and
+//!   nothing waits for it. This only ends [`Notice::Recoverable`], [`Notice::UnconfirmedDelete`]
+//!   and [`Notice::UnconfirmedUnpin`] for the settled entries. They act, or do not act, as before.
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
@@ -108,9 +108,10 @@ pub enum LogEnd {
 /// unreadable content, then `Dependencies`.
 ///
 /// A closed log does not show `Previous` and `Damaged`: [`Notice::Recoverable`] tells what is lost
-/// after them. But a log that has gone past its cuts shows them again. The others are always
-/// shown, because such an entry waits and can still act. They say nothing about the entries after
-/// it: some of these can be lost at the same time.
+/// after them. But a log that has gone past its cuts shows them again. The others are shown in a
+/// closed log too, because such an entry waits and can still act. But the entry has to count, and
+/// the entry before it has to act, unless it is the first entry of its log. They say nothing about
+/// the entries after it: some of these can be lost at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// The entry before this one is missing or in a wrong place, or it belongs to another log and

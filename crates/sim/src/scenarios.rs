@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Entry, Input, LogId};
+use model::input::{Content, Cut, Entry, Input, LogId};
 use model::snapshot::{
     FileVersion, LogEnd, LogView, NodeView, Notice, OpId, Order, Snapshot, Stop, VersionView,
 };
@@ -22,8 +22,8 @@ pub struct Scenario {
     pub inputs: Vec<Input>,
     pub expected: Snapshot,
     /// What device B has to vouch for in the end. `None` if this depends on the order in which
-    /// the inputs arrive. Then it can only be readable entries that do not act, whether the user
-    /// is told about them or not.
+    /// the inputs arrive. Then it can only be readable entries of removed devices that do not act,
+    /// whether the user is told about them or not.
     pub vouch: Option<BTreeSet<LogHead>>,
 }
 
@@ -139,6 +139,10 @@ pub fn all() -> Vec<Scenario> {
         kept_pin_is_not_asked_again(),
         kept_pin_is_asked_again_after_a_removal(),
         settle_does_not_stop_an_entry(),
+        count_ends_before_a_missing_entry(),
+        settle_needs_the_right_log(),
+        settle_leaves_the_stop(),
+        settled_entry_acts_in_an_open_log(),
     ]
 }
 
@@ -185,7 +189,7 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
     }
 }
 
-/// The readable entries that do not act in this state.
+/// The readable entries of removed devices that do not act in this state.
 fn not_acting(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
     let entries: BTreeMap<Hash32, &Entry> = inputs
         .iter()
@@ -203,8 +207,16 @@ fn not_acting(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
         .flat_map(|tip| branch(tip.hash))
         .map(|entry| entry.hash)
         .collect();
+    let removed: BTreeSet<DeviceId> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Cut(Cut::Device { device, .. }) => Some(*device),
+            _ => None,
+        })
+        .collect();
     entries
         .values()
+        .filter(|entry| removed.contains(&entry.at.device))
         .filter(|entry| matches!(entry.content, Content::Opened(_)))
         .filter(|entry| !acting.contains(&entry.hash))
         .map(|entry| entry.head())
@@ -2505,4 +2517,77 @@ fn settle_does_not_stop_an_entry() -> Scenario {
     e.file(F, (a1, 0), "b.txt", &[(a1, 1)]);
     e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
     e.done("settle_does_not_stop_an_entry")
+}
+
+/// The count of B:1 would cover all of X, but it cannot go past the missing X:2.
+fn count_ends_before_a_missing_entry() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x3, 3)]);
+    s.lose(x2);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("count_ends_before_a_missing_entry")
+}
+
+/// B:1 has the hash and the number of X:1, but names the log of C. There is no such entry.
+fn settle_needs_the_right_log() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let mut last = Expected::new(&s, &[]).head(x1);
+    (last.entry.device, last.entry.incarnation) = C;
+    let b1 = s.write(B, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("settle_needs_the_right_log")
+}
+
+/// X writes the contents of X:3 again in a new log and settles X:3. Nobody closes the old log.
+/// `second` writes X:2.
+fn settled_in_an_open_log(second: impl Fn(&mut Story, StepNo) -> StepNo) -> (Story, [StepNo; 5]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = second(&mut s, x1);
+    let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(x1, 0)], "v3")]);
+    let again = vec![
+        put(F, &[version(x1, 0), version(x3, 0)], "v3"),
+        settle(x3, 1),
+    ];
+    let new1 = s.write(X_NEW, None, &[a1, x1], again);
+    (s, [a1, x1, x2, x3, new1])
+}
+
+/// The log still has to be closed, so the user sees that it has stopped.
+fn settle_leaves_the_stop() -> Scenario {
+    let (s, [a1, x1, x2, _, new1]) =
+        settled_in_an_open_log(|s, x1| s.unreadable(X, Some(x1), Content::Damaged));
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (new1, 3)]);
+    e.log(A, &[a1]);
+    e.log(X, &[x1]);
+    e.stop(x2, Stop::Damaged);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    e.done("settle_leaves_the_stop")
+}
+
+/// Now X:3 acts and is later than the new log, but the new log has named its version.
+fn settled_entry_acts_in_an_open_log() -> Scenario {
+    let (s, [a1, x1, x2, x3, new1]) =
+        settled_in_an_open_log(|s, x1| s.write(X, Some(x1), &[], vec![]));
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, 3)]);
+    e.log(A, &[a1]);
+    e.log(X, &[x3]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    e.done("settle_leaves_the_stop")
 }
