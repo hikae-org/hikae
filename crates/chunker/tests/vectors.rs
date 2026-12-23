@@ -142,8 +142,14 @@ fn manifests_match_vectors() {
 
         let (manifest, segments) = build_manifest(rows, &key);
         match &manifest {
-            Manifest::Inline(_) => assert!(vector["segments"].is_null(), "{name}"),
-            Manifest::Segmented(refs) => assert_refs(refs, &vector["segments"], name),
+            Manifest::Inline(_) => {
+                assert!(vector["segments"].is_null(), "{name}");
+                assert!(vector["size"].is_null(), "{name}");
+            }
+            Manifest::Segmented { segments, size } => {
+                assert_refs(segments, &vector["segments"], name);
+                assert_eq!(*size, number(&vector["size"]), "{name}");
+            }
         }
         assert_eq!(
             segments.len(),

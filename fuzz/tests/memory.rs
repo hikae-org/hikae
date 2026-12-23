@@ -5,18 +5,37 @@
 
 use hikae_fuzz::{check_decode_body, check_decode_raw};
 use wire::{
-    ChunkRef, DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32,
+    ChunkRef, DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead,
     MAX_BODY_BYTES, MAX_ENTRY_BYTES, MAX_OPS_PER_ENTRY, NodeId, Op, RawEntry, VersionId,
     encode_body, encode_header, encode_raw,
 };
 
-fn log(i: u32) -> EntryRef {
-    let mut device = [0; 32];
-    device[..4].copy_from_slice(&i.to_be_bytes());
+/// Different bytes for every number.
+fn id(i: u32) -> [u8; 32] {
+    let mut id = [7; 32];
+    id[..4].copy_from_slice(&i.to_be_bytes());
+    id
+}
+
+fn first(i: u32) -> EntryRef {
     EntryRef {
-        device: DeviceId(device),
-        incarnation: 0,
+        device: DeviceId(id(i)),
+        incarnation: 1,
         seq: 1,
+    }
+}
+
+fn head(i: u32) -> LogHead {
+    LogHead {
+        entry: first(i),
+        hash: Hash32([5; 32]),
+    }
+}
+
+fn version(i: u32) -> VersionId {
+    VersionId::OtherEntry {
+        hash: Hash32(id(i)),
+        op: 0,
     }
 }
 
@@ -34,9 +53,8 @@ fn longest(make: impl Fn(u32) -> EntryBody) -> Vec<u8> {
     encode_body(&make(low))
 }
 
-fn body(deps: Vec<EntryRef>, ops: Vec<Op>) -> EntryBody {
+fn body(deps: Vec<LogHead>, ops: Vec<Op>) -> EntryBody {
     EntryBody {
-        lamport: 0,
         deps,
         wall_time_ms: 0,
         ops,
@@ -45,14 +63,10 @@ fn body(deps: Vec<EntryRef>, ops: Vec<Op>) -> EntryBody {
 
 #[test]
 fn longest_lists_stay_within_the_limit() {
-    let deps = |n| body((0..n).map(log).collect(), vec![]);
-    let acked = |n| {
-        let heads = (0..n).map(log).collect();
-        body(vec![], vec![Op::Ack { heads }])
-    };
+    let deps = |n| body((0..n).map(head).collect(), vec![]);
     let packed = |n| {
-        let chunk = ChunkRef {
-            id: Hash32([1; 32]),
+        let chunk = |i| ChunkRef {
+            id: Hash32(id(i)),
             len: 1,
         };
         body(
@@ -60,19 +74,18 @@ fn longest_lists_stay_within_the_limit() {
             vec![Op::PackAdded {
                 storage_node: DeviceId([2; 32]),
                 pack_id: Hash32([3; 32]),
-                chunks: vec![chunk; n as usize],
+                chunks: (0..n).map(chunk).collect(),
             }],
         )
     };
+    let node = NodeId([4; 16]);
     let deleted = |n| {
-        let base = (0..n)
-            .map(|i| VersionId {
-                entry: log(i),
-                op: 0,
-            })
-            .collect();
-        let node = NodeId([4; 16]);
+        let base = (0..n).map(version).collect();
         body(vec![], vec![Op::Delete { node, base }])
+    };
+    let unpinned = |n: u32| {
+        let pins = (0..n.max(1)).map(version).collect();
+        body(vec![], vec![Op::Unpin { node, pins }])
     };
     let retired = body(
         vec![],
@@ -87,9 +100,9 @@ fn longest_lists_stay_within_the_limit() {
 
     for (name, bytes) in [
         ("deps", longest(deps)),
-        ("heads", longest(acked)),
         ("chunks", longest(packed)),
         ("base", longest(deleted)),
+        ("pins", longest(unpinned)),
         ("operations", encode_body(&retired)),
     ] {
         eprintln!("{name}: {} bytes", bytes.len());
@@ -102,10 +115,10 @@ fn longest_entry_stays_within_the_limit() {
     let header = encode_header(&EntryHeader {
         suite: 1,
         folder: FolderId([1; 16]),
-        entry: log(1),
+        entry: first(1),
         prev_hash: Hash32([0; 32]),
         epoch: EpochId {
-            number: 0,
+            number: 1,
             hash: Hash32([2; 32]),
         },
     });
@@ -114,6 +127,8 @@ fn longest_entry_stays_within_the_limit() {
             header_bytes: header.clone(),
             nonce: [3; 24],
             ciphertext: vec![4; len],
+            ed25519: [5; 64],
+            mldsa65: [6; 3309],
         })
     };
     let spare = entry(100_000).len() - 100_000;

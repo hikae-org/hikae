@@ -20,6 +20,20 @@ Each device keeps its own append-only log of operations. Devices exchange logs, 
 
 File contents are split into content-defined chunks, so a small edit to a large file transfers only the chunks that changed.
 
+## Log entry format
+
+> [!NOTE]
+> The format is a draft. It will still change, and later versions will not read the entries that this one writes.
+
+An entry holds up to 1000 operations on files and folders. It is built like this:
+
+- The contents are encrypted with XChaCha20-Poly1305 and padded, so that the whole entry takes exactly 4, 16, 64 or 256 KiB.
+- A short header stays readable: the folder, the device, the number of the entry in the log of this device, the hash of the previous entry, and the epoch, which names the encryption key.
+- The device signs the entry with both Ed25519 and ML-DSA-65, and both signatures have to be valid. So whoever knows only the encryption key, like a device that was removed from the group, cannot write in the name of another device. The signatures take 3.3 KiB of every entry.
+- The signatures and the chain of hashes can be checked without the encryption key. A blind node can therefore refuse forged entries, and it cannot change, reorder or insert entries unnoticed.
+
+[`proto/entry.proto`](proto/entry.proto) describes every field, the algorithms and the order of checks. [`testdata/vectors/entries-v1.json`](testdata/vectors/entries-v1.json) has entries to test another implementation with, both valid ones and ones that have to be refused.
+
 ## Threat model
 
 Only your own full devices are trusted. The network, relays and blind storage nodes are treated as hostile.
@@ -28,7 +42,7 @@ Some things remain visible or possible:
 
 - A network observer sees addresses, timing and traffic volume.
 - A relay also learns device IDs.
-- A blind node learns the number of devices, the approximate amount of data and the time of writes. It can refuse to return its copy.
+- A blind node learns the number of folders and devices, the number, time and approximate size of the entries that each device writes in each folder, when a device starts a new log, how often the encryption key changes, and the approximate amount of data. It can refuse to return its copy or withhold the newest entries.
 - Revoking a device does not erase data it has already downloaded.
 
 An attacker with administrator rights on a running trusted device is out of scope.
@@ -50,7 +64,13 @@ An attacker with administrator rights on a running trusted device is out of scop
 
 ## Building from source
 
-So far the workspace contains the crate structure, a reader and writer for the log entry format, defined in `proto/entry.proto`, the cryptography (key derivation, hashes, encryption, hybrid device keys that sign records and receive wrapped secrets, and log entries that are encrypted, padded to standard sizes and chained by their hashes), and content-defined chunking of file contents. The `hikae` and `hikaed` programs do nothing yet.
+So far the workspace contains the crate structure and these libraries:
+
+- a reader and writer for the draft [log entry format](#log-entry-format);
+- the cryptography: key derivation, hashes, hybrid device keys that sign and receive wrapped secrets, and log entries that are encrypted, padded, signed by their device and chained by their hashes;
+- content-defined chunking of file contents.
+
+The records about the members of the group, in `proto/membership.proto`, are only a draft that no code reads. The `hikae` and `hikaed` programs do nothing yet.
 
 Install a C compiler and [rustup](https://rustup.rs), which picks the Rust version from `rust-toolchain.toml`. On Windows, also install [NASM](https://www.nasm.us). Then run:
 
@@ -69,7 +89,7 @@ cargo deny check
 
 ### Fuzzing
 
-The readers of log entries and the check of the hash chain have fuzz targets in `fuzz/`: `decode_raw`, `decode_body` and `chain_accept`. They run every night. To run one on Linux or macOS, install a nightly compiler and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), then give the target and the number of seconds:
+The readers of log entries and the checks of their signatures and hash chain have fuzz targets in `fuzz/`: `decode_raw`, `decode_body` and `chain_accept`. They run every night. To run one on Linux or macOS, install a nightly compiler and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), then give the target and the number of seconds:
 
 ```sh
 rustup toolchain install nightly

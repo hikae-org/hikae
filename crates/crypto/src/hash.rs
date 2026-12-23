@@ -6,7 +6,7 @@
 //! own context string, and a new use of [`ChunkIdKey`] needs a key derived from
 //! it, as in [`content_id`].
 
-use wire::Hash32;
+use wire::{Hash32, RawEntry, encode_unsigned};
 use zeroize::Zeroizing;
 
 use crate::suite::{CONTENT_ID, ChunkIdKey, ENTRY_HASH};
@@ -23,10 +23,16 @@ pub fn content_id(key: &ChunkIdKey, manifest_root: &[u8]) -> Hash32 {
     Hash32(blake3::keyed_hash(&key, manifest_root).into())
 }
 
-/// Takes the entry exactly as it is stored and sent. Needs no key, so a blind
-/// node can check the chain of a log.
-pub fn entry_hash(raw_entry_bytes: &[u8]) -> Hash32 {
-    Hash32(blake3::derive_key(ENTRY_HASH, raw_entry_bytes))
+/// Covers the entry exactly as it is stored and sent, up to its signatures. They are
+/// left out because signing the same entry again gives other bytes.
+///
+/// Needs no key, so a blind node can check the chain of a log.
+pub fn entry_hash(entry: &RawEntry) -> Hash32 {
+    hash_unsigned(&encode_unsigned(entry))
+}
+
+fn hash_unsigned(bytes: &[u8]) -> Hash32 {
+    Hash32(blake3::derive_key(ENTRY_HASH, bytes))
 }
 
 #[cfg(test)]
@@ -74,15 +80,15 @@ mod tests {
         for (len, expected) in [
             (
                 0,
-                "fa3f5fccc7e6a227dd595c5efba1abdadd75abf8bf0397c783d2b3b047302c6f",
+                "9d0d5949c903904b7137a4623b81007d0e29aca5d88229c18367f7c5bc2515b5",
             ),
             (
                 3,
-                "badaf9c75c75d599dbd1e2e54004249ec225822fe2b6cce5084c2520dc4300c7",
+                "ba83841181ba7261083988090306b42edcd969e3adf0525ffdf6e0f6ba1b8ef5",
             ),
             (
                 5000,
-                "37aad05ef44b7ef121f3586c682c180f371a245914ce3c8fcf66c0f08b0a3c48",
+                "5fefb6e6dadda7ec447d61452ad5465aefee28f7fd61f4272180f2256827735b",
             ),
         ] {
             assert_eq!(content_id(&key, &input(len)).0, unhex(expected), "{len}");
@@ -106,18 +112,18 @@ mod tests {
         for (len, expected) in [
             (
                 0,
-                "94886f37a67e918acab4b18c38d64965650817df9657903e1563455ba485e6d1",
+                "0feba85ace114252fb7ffbd6e7a660416be9abbe3829d2d050a63c46cc01cf14",
             ),
             (
                 3,
-                "b6895cfbde6cbe5cd3d48089712af2cb364ec594a67a56b399218fda709e2b29",
+                "7b4573b5acb2a287a8b401c869f82220a566a2bbcc5d7d8f959ae9468e907e4e",
             ),
             (
                 5000,
-                "505034115797fd20976802c98a50873b0fde55c77393aa1491e956b3ac9ef175",
+                "4a731fbdc85a2b21f326d2e52ae79fedfe1f7f63ec03fc7ff3c15de4cae12039",
             ),
         ] {
-            assert_eq!(entry_hash(&input(len)).0, unhex(expected), "{len}");
+            assert_eq!(hash_unsigned(&input(len)).0, unhex(expected), "{len}");
         }
     }
 }

@@ -2,6 +2,31 @@
 //!
 //! Nothing here reads the disk, the network or the clock. Random bytes come from
 //! the caller, except in [`DeviceSecret::sign`].
+//!
+//! # Reading an entry
+//!
+//! 1. [`wire::decode_raw`] checks the length of the entry and reads it with its header.
+//! 2. [`verify_entry`] checks who wrote it. The caller takes the public keys of the
+//!    author from the group. An entry of an unknown author is dropped, and asked for again
+//!    when the group changes.
+//! 3. The caller decides whether entries of this author count, looking at
+//!    [`VerifiedEntry::header`]. Only administrators and members write entries, and a
+//!    removed device may have written more of them after its removal.
+//! 4. [`ChainVerifier::accept`] checks the place of the entry in its log. An accepted
+//!    entry has its number for good, whatever happens next.
+//! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
+//!    the entry waits, and so do the later entries of this log.
+//!
+//! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
+//! one, so the signatures cannot be skipped. A blind node has no keys and stops after
+//! step 4. Because a full device does not open an entry before that step, both of them see
+//! the same logs.
+//!
+//! An error in the first two steps says nothing about the device in the header, because
+//! anyone can write any bytes. Such an entry is dropped. A later error is the fault of
+//! the author, and skipping the entry would make devices disagree about the folder. So
+//! step 3 has to come first: nothing that a removed device writes, not even an unknown
+//! operation, may stop the folder.
 
 mod aead;
 mod check;
@@ -12,14 +37,15 @@ mod kdf;
 mod suite;
 mod wrap;
 
-pub use aead::{open, seal};
 pub use device::{DevicePublic, DeviceSecret, HybridSignature, verify};
-pub use entry::{ChainError, ChainVerifier, open_entry, seal_entry};
+pub use entry::{ChainError, ChainVerifier, VerifiedEntry, open_entry, seal_entry, verify_entry};
 pub use hash::{chunk_id, content_id, entry_hash};
-pub use kdf::{auth_key, folder_key};
+pub use kdf::{auth_key, epoch_id, folder_key};
 pub use suite::{AuthKey, ChunkIdKey, EpochSecret, FolderKey, SUITE_V1};
 pub use wrap::{WrappedKey, wrap_key};
 pub use x_wing::CryptoRng;
+/// The traits that a source of random bytes implements to become a [`CryptoRng`].
+pub use x_wing::kem::common::rand_core;
 pub use zeroize::Zeroizing;
 
 use wire::WireError;
@@ -33,6 +59,10 @@ pub enum CryptoError {
     Open,
     #[error("the signature is not valid")]
     Signature,
+    #[error("the entry names another device as its author")]
+    WrongAuthor,
+    #[error("the key belongs to another folder or epoch than the entry")]
+    WrongKey,
     #[error("the public key is damaged or weak")]
     BadPublicKey,
     #[error("unknown algorithm suite {0}")]

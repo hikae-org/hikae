@@ -22,7 +22,7 @@ case $target in
     # A little over the limits of the format. Mutations seldom make an input this
     # long, so the seed inputs include some at the limits and just above.
     decode_raw) max_len=262400 ;;
-    decode_body) max_len=261376 ;;
+    decode_body) max_len=258304 ;;
     # A step of this input takes a few bytes, and a longer list of entries
     # mostly costs time.
     chain_accept) max_len=2048 ;;

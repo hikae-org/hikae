@@ -18,8 +18,9 @@ pub(crate) struct Field<'a> {
 enum Value<'a> {
     Number(u64),
     Bytes(&'a [u8]),
-    /// A 32-bit or 64-bit value. The format does not use them.
-    Fixed,
+    Fixed64(u64),
+    /// The format does not use 32-bit values.
+    Fixed32,
 }
 
 impl<'a> Fields<'a> {
@@ -35,12 +36,15 @@ impl<'a> Fields<'a> {
         }
         let value = match key & 7 {
             0 => Value::Number(self.number()?),
-            1 => self.bytes(8).map(|_| Value::Fixed)?,
+            1 => {
+                let bytes = self.bytes(8)?.try_into().expect("8 bytes were asked for");
+                Value::Fixed64(u64::from_le_bytes(bytes))
+            }
             2 => {
                 let len = self.number()?;
                 Value::Bytes(self.bytes(len)?)
             }
-            5 => self.bytes(4).map(|_| Value::Fixed)?,
+            5 => self.bytes(4).map(|_| Value::Fixed32)?,
             _ => return Err(WireError::Malformed),
         };
         Ok(Field { number, value })
@@ -86,6 +90,13 @@ impl<'a> Field<'a> {
     pub fn u64(self) -> Option<u64> {
         match self.value {
             Value::Number(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    pub fn fixed64(self) -> Option<u64> {
+        match self.value {
+            Value::Fixed64(number) => Some(number),
             _ => None,
         }
     }
@@ -185,6 +196,10 @@ impl<T> Slot<T> {
         Ok(value)
     }
 
+    pub fn optional(self) -> Option<T> {
+        self.value
+    }
+
     pub fn or_zero(self) -> T
     where
         T: Default,
@@ -199,7 +214,8 @@ pub(crate) fn check_distinct<T, K: Ord>(
     name: &'static str,
     key: impl Fn(&T) -> K,
 ) -> Result<(), WireError> {
-    // Sorting references takes less memory than the items took on the wire.
+    // An item takes at least two bytes on the wire and a reference takes eight, so this
+    // needs at most four times the length of the list.
     let mut sorted: Vec<&T> = items.iter().collect();
     sorted.sort_unstable_by_key(|item| key(item));
     if sorted.windows(2).any(|pair| key(pair[0]) == key(pair[1])) {

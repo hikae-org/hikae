@@ -4,7 +4,9 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 
 use crate::CryptoError;
-use crate::suite::FolderKey;
+
+// Not public: with these, a caller could decrypt an entry without checking who wrote
+// it.
 
 /// Returns the ciphertext followed by a 16-byte tag. `aad` is authenticated but
 /// not included.
@@ -15,27 +17,14 @@ use crate::suite::FolderKey;
 /// # Panics
 ///
 /// If `plain` is longer than the cipher allows, about 256 GiB.
-pub fn seal(key: &FolderKey, nonce: &[u8; 24], aad: &[u8], plain: &[u8]) -> Vec<u8> {
-    seal_with(&key.0, nonce, aad, plain)
-}
-
-/// Returns nothing of the plaintext unless all of it is authentic.
-pub fn open(
-    key: &FolderKey,
-    nonce: &[u8; 24],
-    aad: &[u8],
-    cipher: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    open_with(&key.0, nonce, aad, cipher)
-}
-
-pub(crate) fn seal_with(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], plain: &[u8]) -> Vec<u8> {
     XChaCha20Poly1305::new(key.into())
         .encrypt(nonce.into(), Payload { msg: plain, aad })
         .expect("the message is shorter than 256 GiB")
 }
 
-pub(crate) fn open_with(
+/// Returns nothing of the plaintext unless all of it is authentic.
+pub(crate) fn open(
     key: &[u8; 32],
     nonce: &[u8; 24],
     aad: &[u8],
@@ -57,9 +46,7 @@ mod tests {
     #[test]
     fn published_xchacha_vectors() {
         // A.3.1, the AEAD.
-        let key = FolderKey(unhex(
-            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        ));
+        let key = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
         let nonce = unhex("404142434445464748494a4b4c4d4e4f5051525354555657");
         let aad: [u8; 12] = unhex("50515253c0c1c2c3c4c5c6c7");
         let plain: [u8; 114] = unhex(
@@ -82,9 +69,7 @@ mod tests {
         assert_eq!(open(&key, &nonce, &aad, &sealed), Ok(plain.to_vec()));
 
         // A.3.2.2, the stream cipher from block 1, where the AEAD starts too.
-        let key = FolderKey(unhex(
-            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        ));
+        let key = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
         let nonce = unhex("404142434445464748494a4b4c4d4e4f5051525354555658");
         let plain: [u8; 304] = unhex(
             "\
@@ -121,8 +106,8 @@ mod tests {
     const AAD: &[u8] = b"associated data that is longer than one block";
     const PLAIN: &[u8] = b"a message long enough to need more than one block of the stream cipher";
 
-    fn key() -> FolderKey {
-        FolderKey(std::array::from_fn(|i| i as u8))
+    fn key() -> [u8; 32] {
+        std::array::from_fn(|i| i as u8)
     }
 
     #[test]
@@ -134,7 +119,7 @@ mod tests {
         let flip = |bytes: &mut [u8], bit: usize| bytes[bit / 8] ^= 1 << (bit % 8);
         for bit in 0..8 * 32 {
             let mut key = key();
-            flip(&mut key.0, bit);
+            flip(&mut key, bit);
             let result = open(&key, &NONCE, AAD, &sealed);
             assert_eq!(result, Err(CryptoError::Open), "key bit {bit}");
         }

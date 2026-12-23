@@ -23,6 +23,7 @@ message Record {
     NewEpoch new_epoch = 6;
     SetRelay set_relay = 7;
     AccessList access_list = 8;
+    CloseLog close_log = 9;
   }
 }
 
@@ -46,27 +47,47 @@ message AddMember {
   Role role = 2;
 }
 
+// Makes a member an administrator or an administrator a member. A device cannot get or
+// lose any other role.
 message SetRole {
   bytes device = 1; // 32 bytes
-  Role role = 2;
+  Role role = 2; // ROLE_ADMIN or ROLE_MEMBER
 }
 
 message RemoveMember {
   bytes device = 1; // 32 bytes
-  // Later entries of the removed device are discarded.
+  // Later entries of the removed device are discarded, and so are its logs that are not
+  // named here.
   repeated LastEntry last_entries = 2;
+}
+
+// Ends one log at the named entry. Later entries of this log are discarded. Unlike
+// RemoveMember, it does not touch the other logs of the device.
+message CloseLog {
+  bytes folder = 1; // 16 bytes
+  bytes device = 2; // 32 bytes
+  fixed64 incarnation = 3;
+  uint64 seq = 4; // 0 if no entry of this log counts
+  bytes hash = 5; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
 // Every folder has its own log for each device and incarnation.
 message LastEntry {
   bytes folder = 1; // 16 bytes
-  uint32 incarnation = 2;
-  uint64 seq = 3;
+  fixed64 incarnation = 2;
+  uint64 seq = 3; // 0 if no entry of this log counts
+  bytes hash = 4; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
+// A device that does not know the suite or the format level asks the user for an update.
 message NewEpoch {
   uint32 number = 1;
-  repeated Envelope envelopes = 2; // one for each full member and the recovery key
+  bytes hash = 2; // epoch hash, 32 bytes, as in the headers of entries
+  // Newer kinds of fields and operations are written only when every device can read
+  // them. An administrator raises the level after updating all devices.
+  uint32 format_level = 3;
+  uint32 suite = 4; // algorithm suite of the entries in this epoch
+  repeated Envelope envelopes = 5; // one for each full member and the recovery key
 }
 
 // The epoch secret, encrypted for one recipient.
@@ -88,6 +109,8 @@ message SetRelay {
 
 // What a blind node or a relay needs to know about the group.
 message AccessList {
-  repeated bytes devices = 1; // device IDs that may connect, 32 bytes each
+  // Devices that may connect. A blind node needs the ML-DSA-65 keys to check the
+  // signatures of entries.
+  repeated PublicKeys devices = 1;
   repeated PublicKeys admins = 2; // whose signatures to accept
 }

@@ -13,6 +13,8 @@
 
 mod mutator;
 
+mod signing;
+
 use std::alloc::System;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,12 +23,15 @@ use crypto::{ChainError, ChainVerifier, CryptoError, SUITE_V1, entry_hash};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use wire::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS};
 use wire::{
-    ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES,
-    MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, Op, RawEntry, VersionId,
+    ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, MAX_BODY_BYTES,
+    MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, NodeId, Op, RawEntry, VersionId, WireError,
     decode_body, decode_header, decode_raw, encode_body, encode_header, encode_raw,
+    encode_unsigned,
 };
 
 pub use mutator::mutate;
+pub use signing::device;
+use signing::{device_id, sign, verify};
 
 #[global_allocator]
 static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -58,26 +63,74 @@ pub fn within_limit<T>(code: impl FnOnce() -> T) -> T {
 /// Reads the input as an entry and, on its own, as a header. A blind node reads
 /// headers without the rest.
 ///
-/// An accepted entry must encode to the same bytes. Returns whether the input is
-/// an accepted entry.
+/// An entry of a wrong length is refused before anything else is looked at, and the
+/// fuzzer would seldom keep the length. So such an input is also read once more after
+/// [`fitted`].
+///
+/// An accepted entry must encode to the same bytes. Returns whether the input is an
+/// accepted entry, after `fitted` if it was needed.
 pub fn check_decode_raw(data: &[u8]) -> bool {
     if let Ok(header) = within_limit(|| decode_header(data)) {
         assert_eq!(decode_header(&encode_header(&header)), Ok(header));
         check_numbers(data, &header);
     }
+    if !SIZES.contains(&data.len()) {
+        let result = within_limit(|| decode_raw(data));
+        assert_eq!(result, Err(WireError::EntrySize));
+        return check_entry(&fitted(data));
+    }
+    check_entry(data)
+}
+
+/// The lengths of an entry, written here once more.
+const SIZES: [usize; 4] = [4 << 10, 16 << 10, 64 << 10, 256 << 10];
+
+fn check_entry(data: &[u8]) -> bool {
     let Ok((raw, header)) = within_limit(|| decode_raw(data)) else {
         return false;
     };
-    assert!(
-        data.len() <= MAX_ENTRY_BYTES,
-        "an entry over the limit passed"
-    );
+    assert!(SIZES.contains(&data.len()), "a wrong length passed");
     assert!(
         within_limit(|| encode_raw(&raw)) == data,
         "an accepted entry has one encoding"
     );
     assert_eq!(decode_header(&raw.header_bytes), Ok(header));
+    // The entry hash covers all but the two signatures, which come last. Each of them has
+    // a byte for its number and two or less for its length.
+    let signatures = data
+        .strip_prefix(&encode_unsigned(&raw)[..])
+        .expect("an entry begins with what is signed");
+    assert!(signatures.starts_with(&[0x22, 64]) && signatures[2..].starts_with(&raw.ed25519));
+    assert!(signatures[66..].starts_with(&[0x2a, 0xed, 0x19]) && signatures[69..] == raw.mldsa65);
     true
+}
+
+/// Makes the input as long as the smallest entry that can hold it, by putting zeros into
+/// the first field 3, the ciphertext. All other bytes stay. If there is no such field, it
+/// is added at the end.
+pub fn fitted(data: &[u8]) -> Vec<u8> {
+    let (start, end) = mutator::field_with_bytes(data, 3).unwrap_or((data.len(), data.len()));
+    let rest = [&data[..start], &data[end..]];
+    let len = rest.concat().len();
+    SIZES
+        .iter()
+        .find_map(|size| {
+            let zeros = content_len(size.checked_sub(len)?)?;
+            let mut field = vec![3 << 3 | 2];
+            mutator::write_number(zeros as u64, &mut None, &mut field);
+            field.resize(field.len() + zeros, 0);
+            Some([rest[0], &field, rest[1]].concat())
+        })
+        .unwrap_or_else(|| data.to_vec())
+}
+
+/// How many bytes a field holds if the whole field takes `size` bytes: one for its number,
+/// one to three for the length, and the rest.
+fn content_len(size: usize) -> Option<usize> {
+    (1..=3).find_map(|field| {
+        let len = size.checked_sub(1 + field)?;
+        (length_of_length(len) == field).then_some(len)
+    })
 }
 
 /// Compares the numbers of a header with the ones in its bytes. The parser is
@@ -104,10 +157,16 @@ fn check_numbers(bytes: &[u8], header: &EntryHeader) {
 fn field(mut bytes: &[u8], wanted: u128) -> (u128, &[u8]) {
     while !bytes.is_empty() {
         let key = number(&mut bytes);
-        let value = number(&mut bytes);
-        let content = match key & 7 {
-            0 => &[],
-            2 => bytes.split_off(..value as usize).unwrap(),
+        let (value, content) = match key & 7 {
+            0 => (number(&mut bytes), &[][..]),
+            1 => {
+                let value = bytes.split_off(..8).unwrap().try_into().unwrap();
+                (u64::from_le_bytes(value).into(), &[][..])
+            }
+            2 => {
+                let len = number(&mut bytes);
+                (len, bytes.split_off(..len as usize).unwrap())
+            }
             kind => panic!("a field of kind {kind} was accepted"),
         };
         if key >> 3 == wanted {
@@ -140,8 +199,15 @@ pub fn check_decode_body(data: &[u8]) -> bool {
     };
     assert!(data.len() <= MAX_BODY_BYTES, "a body over the limit passed");
     assert!(body.ops.len() <= MAX_OPS_PER_ENTRY, "too many operations");
-    check_logs(&body.deps);
-    body.ops.iter().for_each(check_limits);
+    let logs: BTreeSet<_> = body
+        .deps
+        .iter()
+        .map(|LogHead { entry, .. }| (entry.device, entry.incarnation))
+        .collect();
+    assert_eq!(logs.len(), body.deps.len(), "a log is named twice");
+    for (place, op) in body.ops.iter().enumerate() {
+        check_limits(place, op);
+    }
 
     let bytes = within_limit(|| encode_body(&body));
     // Otherwise a body that is read could be too long to be sealed again.
@@ -153,16 +219,10 @@ pub fn check_decode_body(data: &[u8]) -> bool {
     true
 }
 
-fn check_logs(entries: &[EntryRef]) {
-    let logs: BTreeSet<_> = entries
-        .iter()
-        .map(|entry| (entry.device, entry.incarnation))
-        .collect();
-    assert_eq!(logs.len(), entries.len(), "a log is named twice");
-}
-
-fn check_limits(op: &Op) {
-    let name = |name: &str| {
+fn check_limits(place: usize, op: &Op) {
+    let node = |node: &NodeId| assert_ne!(node.0, [0; 16], "the root is not a node");
+    let placed = |node: &NodeId, parent: &NodeId, name: &str| {
+        assert_ne!(node, parent, "a node inside itself");
         assert!(name.len() <= MAX_NAME_BYTES, "a name over the limit");
         assert!(!matches!(name, "" | "." | ".."), "a reserved name");
         assert!(!name.contains(['/', '\0']), "a forbidden character");
@@ -175,24 +235,43 @@ fn check_limits(op: &Op) {
             );
         }
     };
-    let versions = |base: &[VersionId]| {
-        let versions: BTreeSet<_> = base
-            .iter()
-            .map(|version| {
-                let entry = version.entry;
-                (entry.device, entry.incarnation, entry.seq, version.op)
-            })
-            .collect();
-        assert_eq!(versions.len(), base.len(), "a version is named twice");
+    let versions = |versions: &[VersionId]| {
+        let mut seen = BTreeSet::new();
+        for version in versions {
+            let (entry, op) = match version {
+                VersionId::SameEntry { op } => {
+                    assert!(usize::from(*op) < place, "a later operation is named");
+                    (None, op)
+                }
+                VersionId::OtherEntry { hash, op } => (Some(hash), op),
+            };
+            assert!(usize::from(*op) < MAX_OPS_PER_ENTRY, "no such operation");
+            assert!(seen.insert((entry, op)), "a version is named twice");
+        }
     };
     match op {
-        Op::Create { name: n, .. } | Op::Move { name: n, .. } => name(n),
+        Op::Create {
+            node: n,
+            parent,
+            name,
+            ..
+        }
+        | Op::Move {
+            node: n,
+            parent,
+            name,
+        } => {
+            node(n);
+            placed(n, parent, name);
+        }
         Op::Put {
+            node: n,
             base,
             manifest,
             mtime,
             ..
         } => {
+            node(n);
             versions(base);
             assert!(
                 mtime.nanos < 1_000_000_000,
@@ -203,34 +282,80 @@ fn check_limits(op: &Op) {
                     assert!(rows.len() <= MAX_INLINE_MANIFEST_ROWS, "too many rows");
                     chunks(rows);
                 }
-                Manifest::Segmented(segments) => chunks(segments),
+                Manifest::Segmented { segments, size } => check_segments(segments, *size),
             }
         }
-        Op::Delete { base, .. } => versions(base),
-        Op::Ack { heads } => check_logs(heads),
-        Op::PackAdded { chunks: rows, .. } => chunks(rows),
-        _ => {}
+        Op::Delete { node: n, base } => {
+            node(n);
+            versions(base);
+        }
+        Op::PackAdded { chunks: rows, .. } => {
+            chunks(rows);
+            let ids: BTreeSet<_> = rows.iter().map(|row| row.id).collect();
+            assert_eq!(ids.len(), rows.len(), "a chunk is twice in a pack");
+        }
+        Op::Pin { node: n, version } => {
+            node(n);
+            versions(&[*version]);
+        }
+        Op::Unpin { node: n, pins } => {
+            node(n);
+            versions(pins);
+            assert!(!pins.is_empty(), "no pin is named");
+        }
+        Op::PackRetired { .. } | Op::Ack { .. } => {}
     }
 }
 
-/// Reads the input as a list of entries, gives them to one [`ChainVerifier`] in
-/// order and returns its answers. Each answer is compared with a model, and an
-/// entry that is not added must leave the verifier as it was.
+/// A row is 36 bytes. Only the last segment may have fewer than 64 rows.
+fn check_segments(segments: &[ChunkRef], size: u64) {
+    let mut all_rows = 0;
+    for (i, segment) in segments.iter().enumerate() {
+        let least = if i + 1 == segments.len() { 1 } else { 64 };
+        let rows = segment.len / 36;
+        assert_eq!(rows * 36, segment.len, "a row is cut");
+        assert!((least..=1024).contains(&rows), "{rows} rows in a segment");
+        all_rows += u64::from(rows);
+    }
+    assert!(segments.len() >= 2, "too few segments");
+    assert!(all_rows > 1024, "the rows fit into the operation");
+    let most = all_rows * u64::from(MAX_CHUNK_BYTES);
+    assert!((all_rows..=most).contains(&size), "an impossible size");
+}
+
+/// Why an entry was not added, by the step that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The author in the header is not shown to have written it.
+    Author(CryptoError),
+    Chain(ChainError),
+}
+
+/// Reads the input as a list of entries. Each of them goes through [`verify_entry`] and
+/// then to one [`ChainVerifier`], as a blind node would do it. Returns the answers. Each
+/// answer is compared with a model, and an entry that is not added must leave the
+/// verifier as it was.
 ///
-/// The entries are built here, so that the fuzzer gets to the checks of numbers,
-/// hashes and epochs without having to find a hash by chance. Every step starts
-/// with a byte that selects its kind, and a byte missing at the end reads as 0.
+/// The entries are built and signed here, so that the fuzzer gets to the checks of
+/// numbers, hashes and epochs without having to find a hash or a signature by chance.
+/// Every step starts with a byte that selects its kind, and a byte missing at the end
+/// reads as 0.
 ///
-/// - 0 or 1 (modulo 4), an entry with a new header. The next seven bytes choose
+/// - 0 or 1 (modulo 4), an entry with a new header. The next eight bytes choose
 ///   the log, the number, the previous hash, the epoch, the size, the byte that
-///   fills the ciphertext and the suite.
-/// - 2, an entry with a header from the input. The next bytes are a flag, the
+///   fills the ciphertext, the suite and the device that signs.
+/// - 2, an entry with a header from the input. The next bytes are the flags, the
 ///   size, the fill byte, the length of the header (two bytes, little-endian)
-///   and the header. With an odd flag, `prev_hash` is replaced by the hash of
-///   the last entry of that log.
-/// - 3, an earlier entry again. The next bytes choose the entry and the bit to
-///   change in it, if any.
-pub fn check_chain(data: &[u8]) -> Vec<Result<Hash32, ChainError>> {
+///   and the header. The device in the header is replaced by one that is known here,
+///   unless the second lowest flag is set. With the lowest flag, `prev_hash` is replaced
+///   by the hash of the last entry of that log. Both keep the other bytes as they are.
+///   The device in the header signs, if it is known.
+/// - 3, an earlier entry again. The next bytes choose the entry, the part of it to
+///   change, if any, the bit in that part, and with an odd number that the author signs
+///   the result.
+///
+/// [`verify_entry`]: crypto::verify_entry
+pub fn check_chain(data: &[u8]) -> Vec<Result<Hash32, Refusal>> {
     let mut input = Input(data);
     let mut chain = ChainVerifier::default();
     let mut model = Model::default();
@@ -240,15 +365,24 @@ pub fn check_chain(data: &[u8]) -> Vec<Result<Hash32, ChainError>> {
     let mut state = format!("{chain:?}");
     while !input.0.is_empty() {
         let raw = match input.byte() % 4 {
-            0 | 1 => built(&mut input, &model, &sent),
-            2 => given(&mut input, &model),
-            _ => match again(&mut input, &sent) {
+            0 | 1 => built(&mut input, &mut model, &sent),
+            2 => given(&mut input, &mut model),
+            _ => match again(&mut input, &mut model, &sent) {
                 Some(raw) => raw,
                 None => continue,
             },
         };
-        let answer = within_limit(|| chain.accept(&raw));
-        let (expected, added) = model.accept(&raw);
+        let answer = match verify(&raw) {
+            Ok(entry) => within_limit(|| chain.accept(&entry)).map_err(Refusal::Chain),
+            Err(error) => Err(Refusal::Author(error)),
+        };
+        let (expected, added) = match model.author(&raw) {
+            Ok(header) => {
+                let (expected, added) = model.accept(entry_hash(&raw), &header);
+                (expected.map_err(Refusal::Chain), added)
+            }
+            Err(error) => (Err(Refusal::Author(error)), false),
+        };
         assert_eq!(answer, expected, "entry {}", answers.len());
         let after = format!("{chain:?}");
         if !added {
@@ -288,15 +422,18 @@ impl<'a> Input<'a> {
 /// The hash that stands for the previous entry in the first entry of a log.
 const NO_ENTRY: Hash32 = Hash32([0; 32]);
 
+/// Folder, device and incarnation.
+type Log = (FolderId, DeviceId, u64);
+
 /// A few logs, so that entries often meet in one of them.
-fn log_of(byte: u8) -> (FolderId, DeviceId, u32) {
+fn log_of(byte: u8) -> Log {
     let folder = FolderId([byte & 1; 16]);
-    let device = DeviceId([(byte >> 1 & 3) % 3; 32]);
-    let incarnation = [0, 1, u32::MAX][usize::from(byte >> 3 & 3) % 3];
+    let device = device_id(byte >> 1 & 3);
+    let incarnation = [1, 2, u64::MAX][usize::from(byte >> 3 & 3) % 3];
     (folder, device, incarnation)
 }
 
-fn built(input: &mut Input, model: &Model, sent: &[RawEntry]) -> RawEntry {
+fn built(input: &mut Input, model: &mut Model, sent: &[RawEntry]) -> RawEntry {
     let log = log_of(input.byte());
     let (last, linked) = model.last(log);
     let seq = match input.byte() % 9 {
@@ -314,7 +451,7 @@ fn built(input: &mut Input, model: &Model, sent: &[RawEntry]) -> RawEntry {
         2 => NO_ENTRY,
         // The hash of some earlier entry, or one bit off the right one.
         _ => match sent.get(usize::from(prev >> 2)) {
-            Some(raw) => entry_hash(&encode_raw(raw)),
+            Some(raw) => entry_hash(raw),
             None => {
                 let mut hash = linked;
                 hash.0[usize::from(prev >> 2) % 32] ^= 1;
@@ -324,7 +461,10 @@ fn built(input: &mut Input, model: &Model, sent: &[RawEntry]) -> RawEntry {
     };
     let epoch = input.byte();
     let epoch = EpochId {
-        number: [0, 1, 2, u32::MAX][usize::from(epoch & 3)],
+        number: match epoch {
+            240.. => 0,
+            _ => [1, 2, 3, u32::MAX][usize::from(epoch & 3)],
+        },
         hash: Hash32([epoch >> 2 & 3; 32]),
     };
     let size = input.byte();
@@ -344,44 +484,80 @@ fn built(input: &mut Input, model: &Model, sent: &[RawEntry]) -> RawEntry {
         prev_hash,
         epoch,
     };
-    entry(encode_header(&header), size, fill)
+    let mut raw = entry(encode_header(&header), size, fill);
+    // Mostly the author. Another device may sign too, but that does not count.
+    let signer = match input.byte() {
+        byte @ 240.. => device_id(byte - 240),
+        _ => log.1,
+    };
+    model.sign(signer, &mut raw);
+    raw
 }
 
-fn given(input: &mut Input, model: &Model) -> RawEntry {
-    let link = input.byte() % 2 == 1;
+fn given(input: &mut Input, model: &mut Model) -> RawEntry {
+    let flags = input.byte();
     let size = input.byte();
     let fill = input.byte();
     let len = u16::from_le_bytes([input.byte(), input.byte()]);
     let mut header_bytes = input.bytes(len.into()).to_vec();
-    if link && let Ok(mut header) = decode_header(&header_bytes) {
-        let log = (header.folder, header.entry.device, header.entry.incarnation);
-        header.prev_hash = model.last(log).1;
-        header_bytes = encode_header(&header);
+    if flags & 2 == 0
+        && let Ok(header) = decode_header(&header_bytes)
+    {
+        let device = header.entry.device;
+        replace(&mut header_bytes, &device.0, device_id(device.0[0]).0);
     }
-    entry(header_bytes, size, fill)
+    let header = decode_header(&header_bytes);
+    if flags & 1 == 1
+        && let Ok(header) = &header
+    {
+        let last = model.last(log_in(header)).1;
+        replace(&mut header_bytes, &header.prev_hash.0, last.0);
+    }
+    let mut raw = entry(header_bytes, size, fill);
+    if let Ok(header) = header {
+        model.sign(header.entry.device, &mut raw);
+    }
+    raw
 }
 
-fn again(input: &mut Input, sent: &[RawEntry]) -> Option<RawEntry> {
+fn replace(bytes: &mut [u8], old: &[u8; 32], new: [u8; 32]) {
+    let place = bytes.windows(32).position(|window| window == old);
+    let place = place.expect("an accepted header has these bytes in it");
+    bytes[place..place + 32].copy_from_slice(&new);
+}
+
+fn log_in(header: &EntryHeader) -> Log {
+    (header.folder, header.entry.device, header.entry.incarnation)
+}
+
+fn again(input: &mut Input, model: &mut Model, sent: &[RawEntry]) -> Option<RawEntry> {
     let index = usize::from(input.byte());
-    let change = input.byte();
+    let part = input.byte();
+    let bit = usize::from(input.byte());
+    let signs = input.byte() % 2 == 1;
     let mut raw = sent.get(index.checked_rem(sent.len())?)?.clone();
-    let place = usize::from(change >> 2);
-    let flip = |bytes: &mut [u8]| {
-        if let Some(len) = std::num::NonZeroUsize::new(bytes.len()) {
-            bytes[place % len] ^= 1 << (place % 8);
-        }
+    let part: &mut [u8] = match part % 6 {
+        0 => &mut [],
+        1 => &mut raw.ciphertext,
+        2 => &mut raw.nonce,
+        3 => &mut raw.header_bytes,
+        4 => &mut raw.ed25519,
+        _ => &mut raw.mldsa65,
     };
-    match change % 4 {
-        0 => {}
-        1 => flip(&mut raw.ciphertext),
-        2 => flip(&mut raw.nonce),
-        _ => flip(&mut raw.header_bytes),
+    // Bytes from the beginning and from the end, whatever the length.
+    if let Some(last) = part.len().checked_sub(1) {
+        let place = (bit / 16).min(last);
+        let place = if bit & 8 == 0 { place } else { last - place };
+        part[place] ^= 1 << (bit % 8);
+    }
+    if signs && let Ok(header) = decode_header(&raw.header_bytes) {
+        model.sign(header.entry.device, &mut raw);
     }
     Some(raw)
 }
 
-/// An entry with junk for a ciphertext, as long as `size` selects. The chain
-/// does not decrypt, so it cannot tell the difference.
+/// An entry with junk for a ciphertext and for the signatures, as long as `size`
+/// selects. The chain does not decrypt, so it cannot tell the difference.
 fn entry(header_bytes: Vec<u8>, size: u8, fill: u8) -> RawEntry {
     const KIB: usize = 1024;
     // Mostly the smallest size, which is the fastest to hash, two larger ones
@@ -396,18 +572,18 @@ fn entry(header_bytes: Vec<u8>, size: u8, fill: u8) -> RawEntry {
     // Each field takes a byte for its number, then its length, then its bytes.
     let header = 1 + length_of_length(header_bytes.len()) + header_bytes.len();
     let nonce = 1 + 1 + 24;
-    let len = (1..=3)
-        .filter_map(|field| {
-            let len = size.checked_sub(header + nonce + 1 + field)?;
-            (length_of_length(len) == field).then_some(len)
-        })
-        .next()
+    let signatures = 1 + 1 + 64 + 1 + 2 + 3309;
+    let len = size
+        .checked_sub(header + nonce + signatures)
+        .and_then(content_len)
         // No entry of this size holds such a header.
         .unwrap_or(16);
     RawEntry {
         header_bytes,
         nonce: [fill; 24],
         ciphertext: vec![fill; len],
+        ed25519: [fill; 64],
+        mldsa65: [fill; 3309],
     }
 }
 
@@ -416,16 +592,18 @@ fn length_of_length(len: usize) -> usize {
     (len.max(1).ilog2() / 7 + 1) as usize
 }
 
-/// What a chain verifier has to do, written the plainest way: every accepted
-/// entry of a log is kept, so its number is its place in the list.
+/// What the checks have to do, written the plainest way: every accepted entry of a log
+/// is kept, so its number is its place in the list, and so are all signatures that count.
 #[derive(Default)]
 struct Model {
-    logs: BTreeMap<(FolderId, DeviceId, u32), Vec<(Hash32, EpochId)>>,
+    logs: BTreeMap<Log, Vec<(Hash32, EpochId)>>,
+    /// Entry hashes with the signatures of their authors.
+    signed: BTreeSet<(Hash32, [u8; 64], [u8; 3309])>,
 }
 
 impl Model {
     /// The number and the hash of the last entry of a log, or zeros.
-    fn last(&self, log: (FolderId, DeviceId, u32)) -> (u64, Hash32) {
+    fn last(&self, log: Log) -> (u64, Hash32) {
         match self.logs.get(&log) {
             Some(entries) => (
                 entries.len() as u64,
@@ -435,26 +613,39 @@ impl Model {
         }
     }
 
-    /// The expected answer, and whether the entry is added.
-    fn accept(&mut self, raw: &RawEntry) -> (Result<Hash32, ChainError>, bool) {
-        let refuse = |error| (Err(error), false);
-        let header = match decode_header(&raw.header_bytes) {
-            Ok(header) => header,
-            Err(error) => return refuse(CryptoError::Header(error).into()),
-        };
+    /// Signs the entry, if `signer` is known here.
+    fn sign(&mut self, signer: DeviceId, raw: &mut RawEntry) {
+        let hash = entry_hash(raw);
+        let author = decode_header(&raw.header_bytes).map(|header| header.entry.device);
+        if sign(signer, hash, raw) && author == Ok(signer) {
+            self.signed.insert((hash, raw.ed25519, raw.mldsa65));
+        }
+    }
+
+    /// The header, if the device in it wrote the entry.
+    fn author(&self, raw: &RawEntry) -> Result<EntryHeader, CryptoError> {
+        if !SIZES.contains(&encode_raw(raw).len()) {
+            return Err(CryptoError::EntrySize);
+        }
+        let header = decode_header(&raw.header_bytes).map_err(CryptoError::Header)?;
         if header.suite != SUITE_V1 {
-            return refuse(CryptoError::UnknownSuite(header.suite).into());
+            return Err(CryptoError::UnknownSuite(header.suite));
         }
-        let bytes = encode_raw(raw);
-        if ![4, 16, 64, 256]
-            .map(|kib| kib * 1024)
-            .contains(&bytes.len())
-        {
-            return refuse(CryptoError::EntrySize.into());
+        if (0..3).all(|device| header.entry.device != device_id(device)) {
+            return Err(CryptoError::WrongAuthor);
         }
-        let log = (header.folder, header.entry.device, header.entry.incarnation);
+        let signatures = (entry_hash(raw), raw.ed25519, raw.mldsa65);
+        if !self.signed.contains(&signatures) {
+            return Err(CryptoError::Signature);
+        }
+        Ok(header)
+    }
+
+    /// The expected answer, and whether the entry is added.
+    fn accept(&mut self, hash: Hash32, header: &EntryHeader) -> (Result<Hash32, ChainError>, bool) {
+        let refuse = |error| (Err(error), false);
+        let log = log_in(header);
         let (last, last_hash) = self.last(log);
-        let hash = entry_hash(&bytes);
         let seq = header.entry.seq;
         if seq < last {
             return refuse(ChainError::Old);

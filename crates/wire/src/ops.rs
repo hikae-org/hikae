@@ -1,7 +1,10 @@
 //! Operations of the entry log.
 
-use crate::ids::{DeviceId, EntryRef, Hash32, NodeId, VersionId};
-use crate::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_NAME_BYTES};
+use crate::ids::{DeviceId, Hash32, NodeId, VersionId};
+use crate::limits::{
+    MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_NAME_BYTES, MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS,
+    SEGMENT_ROW_BYTES,
+};
 use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
 use crate::{WireError, proto};
 
@@ -17,7 +20,6 @@ pub enum Op {
     Put {
         node: NodeId,
         base: Vec<VersionId>,
-        content_id: Hash32,
         manifest: Manifest,
         mtime: Mtime,
         exec: bool,
@@ -40,10 +42,20 @@ pub enum Op {
         storage_node: DeviceId,
         pack_id: Hash32,
     },
-    /// The last entry of each log that the device has applied.
-    Ack { heads: Vec<EntryRef> },
+    /// The author has applied everything that its log and all `deps` in it cover.
+    Ack {
+        /// Hash of the state of the group that the author knows. How it is computed is
+        /// not defined yet.
+        group: Hash32,
+    },
     /// Keeps a version in the history.
     Pin { node: NodeId, version: VersionId },
+    /// Cancels earlier pins.
+    Unpin {
+        node: NodeId,
+        /// The [`Pin`](Op::Pin) operations, not the versions they keep.
+        pins: Vec<VersionId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +80,11 @@ pub enum Manifest {
     /// The chunks themselves. An empty file has none.
     Inline(Vec<ChunkRef>),
     /// Chunks that hold the rows of a longer manifest.
-    Segmented(Vec<ChunkRef>),
+    Segmented {
+        segments: Vec<ChunkRef>,
+        /// Size of the file in bytes. It has to match the rows once they are loaded.
+        size: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +107,31 @@ impl Op {
                 6 => decode_pack_retired,
                 7 => decode_ack,
                 8 => decode_pin,
+                9 => decode_unpin,
                 _ => return Err(WireError::UnknownOp),
             };
             op.message(field, decode)?;
         }
         op.required()
+    }
+
+    /// Rejects an operation that names itself or a later operation of its own entry.
+    /// `place` is its position there.
+    pub(crate) fn check_versions(&self, place: usize) -> Result<(), WireError> {
+        let (versions, name) = match self {
+            Self::Put { base, .. } | Self::Delete { base, .. } => (&base[..], "base"),
+            Self::Pin { version, .. } => (std::slice::from_ref(version), "version"),
+            Self::Unpin { pins, .. } => (&pins[..], "pins"),
+            _ => return Ok(()),
+        };
+        let is_late = |version: &VersionId| match version {
+            VersionId::SameEntry { op } => usize::from(*op) >= place,
+            VersionId::OtherEntry { .. } => false,
+        };
+        if versions.iter().any(is_late) {
+            return Err(WireError::BadValue(name));
+        }
+        Ok(())
     }
 
     pub(crate) fn to_proto(&self) -> proto::Op {
@@ -121,14 +157,12 @@ impl Op {
             Self::Put {
                 node,
                 base,
-                content_id,
                 manifest,
                 mtime,
                 exec,
             } => Kind::Put(proto::Put {
                 node: node.0.to_vec(),
                 base: versions_to_proto(base),
-                content_id: content_id.0.to_vec(),
                 manifest: Some(manifest.to_proto()),
                 mtime_s: mtime.secs,
                 mtime_ns: mtime.nanos,
@@ -159,16 +193,37 @@ impl Op {
                 storage_node: storage_node.0.to_vec(),
                 pack_id: pack_id.0.to_vec(),
             }),
-            Self::Ack { heads } => Kind::Ack(proto::Ack {
-                heads: heads.iter().map(|head| head.to_proto()).collect(),
+            Self::Ack { group } => Kind::Ack(proto::Ack {
+                group: group.0.to_vec(),
             }),
             Self::Pin { node, version } => Kind::Pin(proto::Pin {
                 node: node.0.to_vec(),
                 version: Some(version.to_proto()),
             }),
+            Self::Unpin { node, pins } => Kind::Unpin(proto::Unpin {
+                node: node.0.to_vec(),
+                pins: versions_to_proto(pins),
+            }),
         };
         proto::Op { kind: Some(kind) }
     }
+}
+
+/// The node an operation changes. The root of a folder never changes.
+fn changed_node(node: Slot<[u8; 16]>) -> Result<NodeId, WireError> {
+    let node = NodeId(node.required()?);
+    if node == NodeId::ROOT {
+        return Err(WireError::BadValue("node"));
+    }
+    Ok(node)
+}
+
+fn parent_of(node: NodeId, parent: Slot<[u8; 16]>) -> Result<NodeId, WireError> {
+    let parent = NodeId(parent.required()?);
+    if parent == node {
+        return Err(WireError::BadValue("parent"));
+    }
+    Ok(parent)
 }
 
 fn decode_create(bytes: &[u8]) -> Result<Op, WireError> {
@@ -186,9 +241,10 @@ fn decode_create(bytes: &[u8]) -> Result<Op, WireError> {
             _ => return Err(field.unknown()),
         }
     }
+    let node = changed_node(node)?;
     Ok(Op::Create {
-        node: NodeId(node.required()?),
-        parent: NodeId(parent.required()?),
+        node,
+        parent: parent_of(node, parent)?,
         name: name.required()?,
         kind: match kind.required_nonzero()? {
             1 => NodeKind::File,
@@ -202,7 +258,6 @@ fn decode_create(bytes: &[u8]) -> Result<Op, WireError> {
 fn decode_put(bytes: &[u8]) -> Result<Op, WireError> {
     let mut node = Slot::new("node");
     let mut base = Vec::new();
-    let mut content_id = Slot::new("content_id");
     let mut manifest = Slot::new("manifest");
     let mut secs = Slot::new("mtime_s");
     let mut nanos = Slot::new("mtime_ns");
@@ -212,7 +267,6 @@ fn decode_put(bytes: &[u8]) -> Result<Op, WireError> {
         match field.number {
             1 => node.scalar(field, Field::array)?,
             2 => base.push(VersionId::decode(field.element("base")?)?),
-            3 => content_id.scalar(field, Field::array)?,
             4 => manifest.message(field, decode_inline_manifest)?,
             5 => manifest.message(field, decode_segmented_manifest)?,
             6 => secs.scalar(field, Field::i64)?,
@@ -225,9 +279,8 @@ fn decode_put(bytes: &[u8]) -> Result<Op, WireError> {
     }
     check_distinct(&base, "base", VersionId::clone)?;
     Ok(Op::Put {
-        node: NodeId(node.required()?),
+        node: changed_node(node)?,
         base,
-        content_id: Hash32(content_id.required()?),
         manifest: manifest.required()?,
         mtime: Mtime {
             secs: secs.or_zero(),
@@ -250,9 +303,10 @@ fn decode_move(bytes: &[u8]) -> Result<Op, WireError> {
             _ => return Err(field.unknown()),
         }
     }
+    let node = changed_node(node)?;
     Ok(Op::Move {
-        node: NodeId(node.required()?),
-        parent: NodeId(parent.required()?),
+        node,
+        parent: parent_of(node, parent)?,
         name: name.required()?,
     })
 }
@@ -270,7 +324,7 @@ fn decode_delete(bytes: &[u8]) -> Result<Op, WireError> {
     }
     check_distinct(&base, "base", VersionId::clone)?;
     Ok(Op::Delete {
-        node: NodeId(node.required()?),
+        node: changed_node(node)?,
         base,
     })
 }
@@ -288,6 +342,7 @@ fn decode_pack_added(bytes: &[u8]) -> Result<Op, WireError> {
             _ => return Err(field.unknown()),
         }
     }
+    check_distinct(&chunks, "chunks", |chunk| chunk.id)?;
     Ok(Op::PackAdded {
         storage_node: DeviceId(storage_node.required()?),
         pack_id: Hash32(pack_id.required()?),
@@ -313,16 +368,17 @@ fn decode_pack_retired(bytes: &[u8]) -> Result<Op, WireError> {
 }
 
 fn decode_ack(bytes: &[u8]) -> Result<Op, WireError> {
-    let mut heads = Vec::new();
+    let mut group = Slot::new("group");
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
-            1 => heads.push(EntryRef::decode(field.element("heads")?)?),
+            1 => group.scalar(field, Field::array)?,
             _ => return Err(field.unknown()),
         }
     }
-    check_distinct(&heads, "heads", EntryRef::log)?;
-    Ok(Op::Ack { heads })
+    Ok(Op::Ack {
+        group: Hash32(group.required()?),
+    })
 }
 
 fn decode_pin(bytes: &[u8]) -> Result<Op, WireError> {
@@ -337,8 +393,29 @@ fn decode_pin(bytes: &[u8]) -> Result<Op, WireError> {
         }
     }
     Ok(Op::Pin {
-        node: NodeId(node.required()?),
+        node: changed_node(node)?,
         version: version.required()?,
+    })
+}
+
+fn decode_unpin(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut node = Slot::new("node");
+    let mut pins = Vec::new();
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => node.scalar(field, Field::array)?,
+            2 => pins.push(VersionId::decode(field.element("pins")?)?),
+            _ => return Err(field.unknown()),
+        }
+    }
+    if pins.is_empty() {
+        return Err(WireError::MissingField("pins"));
+    }
+    check_distinct(&pins, "pins", VersionId::clone)?;
+    Ok(Op::Unpin {
+        node: changed_node(node)?,
+        pins,
     })
 }
 
@@ -362,9 +439,10 @@ impl Manifest {
             Self::Inline(chunks) => proto::put::Manifest::Inline(proto::InlineManifest {
                 chunks: chunks_to_proto(chunks),
             }),
-            Self::Segmented(segments) => {
+            Self::Segmented { segments, size } => {
                 proto::put::Manifest::Segmented(proto::SegmentedManifest {
                     segments: chunks_to_proto(segments),
+                    size: *size,
                 })
             }
         }
@@ -373,27 +451,56 @@ impl Manifest {
 
 fn decode_inline_manifest(bytes: &[u8]) -> Result<Manifest, WireError> {
     check_count(bytes, 1, "manifest rows", MAX_INLINE_MANIFEST_ROWS)?;
-    decode_rows(bytes, "chunks").map(Manifest::Inline)
-}
-
-fn decode_segmented_manifest(bytes: &[u8]) -> Result<Manifest, WireError> {
-    let segments = decode_rows(bytes, "segments")?;
-    if segments.is_empty() {
-        return Err(WireError::MissingField("segments"));
-    }
-    Ok(Manifest::Segmented(segments))
-}
-
-fn decode_rows(bytes: &[u8], name: &'static str) -> Result<Vec<ChunkRef>, WireError> {
-    let mut rows = Vec::new();
+    let mut chunks = Vec::new();
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
-            1 => rows.push(ChunkRef::decode(field.element(name)?)?),
+            1 => chunks.push(ChunkRef::decode(field.element("chunks")?)?),
             _ => return Err(field.unknown()),
         }
     }
-    Ok(rows)
+    Ok(Manifest::Inline(chunks))
+}
+
+fn decode_segmented_manifest(bytes: &[u8]) -> Result<Manifest, WireError> {
+    let mut segments = Vec::new();
+    let mut size = Slot::new("size");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => segments.push(ChunkRef::decode(field.element("segments")?)?),
+            2 => size.scalar(field, Field::u64)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    if segments.is_empty() {
+        return Err(WireError::MissingField("segments"));
+    }
+    let size = size.required_nonzero()?;
+    let rows = segment_rows(&segments).ok_or(WireError::BadValue("segments"))?;
+    // Every row is a chunk of at least one byte.
+    if size < rows || size > rows * u64::from(MAX_CHUNK_BYTES) {
+        return Err(WireError::BadValue("size"));
+    }
+    Ok(Manifest::Segmented { segments, size })
+}
+
+/// Counts the rows of all segments, or returns nothing if the rule for cutting a
+/// manifest never gives segments of these lengths.
+fn segment_rows(segments: &[ChunkRef]) -> Option<u64> {
+    let mut total = 0;
+    for (i, segment) in segments.iter().enumerate() {
+        let len = segment.len as usize;
+        let rows = len / SEGMENT_ROW_BYTES;
+        let is_last = i + 1 == segments.len();
+        let fewest = if is_last { 1 } else { MIN_SEGMENT_ROWS };
+        if !len.is_multiple_of(SEGMENT_ROW_BYTES) || !(fewest..=MAX_SEGMENT_ROWS).contains(&rows) {
+            return None;
+        }
+        total += rows;
+    }
+    // A single segment cannot get past this either.
+    (total > MAX_INLINE_MANIFEST_ROWS).then_some(total as u64)
 }
 
 impl ChunkRef {
