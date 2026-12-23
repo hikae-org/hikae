@@ -51,7 +51,14 @@ impl From<OpId> for VersionId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Order {
     /// The logical time of the entry: one more than the largest time among the entries it
-    /// follows, and 1 if there are none.
+    /// follows, and 1 if there are none. For an entry in `deps` that does not act, the acting
+    /// entries of its log with smaller numbers stand in.
+    ///
+    /// So an acting entry has a larger time than all acting entries that its author had seen. There
+    /// is one exception: a log has a fork, some entries have not arrived, and the entries that
+    /// stand in for others would make a circle together with real names. Those are left out, and an
+    /// older name or place can win until the missing entries arrive. This does not change which
+    /// versions are closed.
     pub time: u64,
     pub at: EntryRef,
     /// Decides between two branches of one log.

@@ -69,8 +69,9 @@ message RemoveMember {
 // Closes one log at the named entry. This does not change which entries count, not even for
 // those after the named one. It only means that other logs do not wait for entries of this
 // log any more, and that its forks and its damaged and missing entries do not hold back
-// cleaning up. An entry that counts and waits for an epoch secret or for an update of the
-// program still does, until it is read. After a fork, the named entry can be on any branch.
+// cleaning up. An entry that waits for an epoch secret or for an update of the program still
+// does until it is read, if it counts or also waits for the entry before it. After a fork, the
+// named entry can be on any branch.
 // Unlike RemoveMember, this does not touch the other logs of the device. See "Ends of logs" in
 // entry.proto.
 message CloseLog {

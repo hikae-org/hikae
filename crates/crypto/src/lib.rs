@@ -26,9 +26,10 @@
 //!    of its author. It also does not notice that the previous hash is the one of an entry in
 //!    another log. The answer is then the same as for a missing entry or another branch.
 //! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
-//!    the entry waits, and so do the later entries of its branch. If it counts, no checkpoint is
-//!    made and nothing is cleaned up until it is read, even if its log is closed, because it is
-//!    not known which chunks it needs.
+//!    the entry waits, and so do the later entries of its branch. If it counts or also waits for
+//!    the entry before it, no checkpoint is made and nothing is cleaned up until it is read, even
+//!    if its log is closed, because it is not known which chunks it needs. In a log of a removed
+//!    device, an entry that does not count does this only for a time, see `proto/entry.proto`.
 //!
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after

@@ -598,7 +598,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 94] = [
+const NAMES: [&str; 96] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -693,9 +693,11 @@ const NAMES: [&str; 94] = [
     "answer_outlives_a_second_removal",
     "kept_folder_stays",
     "unread_entry_of_a_removed_device_stops_nothing",
+    "circle_can_hide_who_was_later",
+    "removed_voucher_is_replaced_by_another",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 21] = [
+const TWICE: [&str; 22] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -717,11 +719,13 @@ const TWICE: [&str; 21] = [
     "settle_leaves_the_stop",
     "answer_outlives_a_second_removal",
     "kept_folder_stays",
+    "circle_can_hide_who_was_later",
 ];
 /// Each of these stands for three.
-const THRICE: [&str; 2] = [
+const THRICE: [&str; 3] = [
     "every_kind_of_lost_change_is_reported",
     "unread_entry_of_a_removed_device_stops_nothing",
+    "removed_voucher_is_replaced_by_another",
 ];
 
 #[test]
@@ -730,7 +734,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 94);
+    assert_eq!(BTreeSet::from(NAMES).len(), 96);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,

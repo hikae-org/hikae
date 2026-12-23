@@ -150,6 +150,11 @@ pub fn all() -> Vec<Scenario> {
         unread_entry_of_a_removed_device_stops_nothing(),
         locked_entry_of_a_removed_device_stops_nothing(),
         vouched_entry_in_a_newer_format_is_shown(),
+        circle_can_hide_who_was_later(),
+        later_rename_wins_without_a_circle(),
+        vouched_edit_counts(),
+        removed_voucher_does_not_count(),
+        removed_voucher_is_replaced_by_another(),
     ]
 }
 
@@ -2726,4 +2731,94 @@ fn vouched_entry_in_a_newer_format_is_shown() -> Scenario {
     e.stop(x2, Stop::NewerFormat);
     e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
     e.done("unread_entry_of_a_removed_device_stops_nothing")
+}
+
+/// Y has a fork, and only the branch with Y:1b is here. X:1 names the other one, and B:1 names X:2.
+fn renames_around_a_fork() -> (Story, [StepNo; 5]) {
+    let (mut s, a1) = start();
+    let y1a = s.write(Y, None, &[], vec![]);
+    let y2a = s.write(Y, Some(y1a), &[], vec![]);
+    let x1 = s.write(X, None, &[a1, y2a], vec![rename(F, ROOT, "old.txt")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let b1 = s.write(B, None, &[a1, x2], vec![rename(F, ROOT, "new.txt")]);
+    let y1b = s.write(Y, None, &[a1, b1], vec![]);
+    s.cut_log(X, Some(x1));
+    s.cut_log(Y, Some(y1b));
+    s.lose(y1a);
+    s.lose(y2a);
+    (s, [a1, x1, x2, b1, y1b])
+}
+
+/// Y:1b would stand in for Y:2a, and X:1 for X:2. With the real names, this makes a circle. So
+/// neither does, and B:1 is not later than X:1, although its author had seen X:1.
+fn circle_can_hide_who_was_later() -> Scenario {
+    let (mut s, [a1, x1, x2, b1, y1b]) = renames_around_a_fork();
+    s.lose(x2);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 2), (y1b, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.closed(Y, &[y1b]);
+    e.file(F, (a1, 0), "old.txt", &[(a1, 1)]);
+    e.done("circle_can_hide_who_was_later")
+}
+
+/// Now B:1 names an entry that is here.
+fn later_rename_wins_without_a_circle() -> Scenario {
+    let (s, [a1, x1, x2, b1, y1b]) = renames_around_a_fork();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4), (y1b, 5)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x2]);
+    e.closed(Y, &[y1b]);
+    e.file(F, (a1, 0), "new.txt", &[(a1, 1)]);
+    e.done("circle_can_hide_who_was_later")
+}
+
+/// X was removed, and Y:1 vouches for its edit.
+fn edit_with_a_voucher() -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    s.cut_device(X.0, &[]);
+    let y1 = s.write(Y, None, &[a1, x1], vec![]);
+    (s, [a1, x1, y1])
+}
+
+fn vouched_edit_counts() -> Scenario {
+    let (s, [a1, x1, y1]) = edit_with_a_voucher();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (y1, 3)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.log(Y, &[y1]);
+    e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
+    e.done("removed_voucher_is_replaced_by_another")
+}
+
+/// Y was removed too, so nobody vouches for X:1 any more.
+fn removed_voucher_does_not_count() -> Scenario {
+    let (mut s, [a1, x1, _]) = edit_with_a_voucher();
+    s.cut_device(Y.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("removed_voucher_is_replaced_by_another")
+}
+
+/// B had applied both entries, so B:1 vouches for them.
+fn removed_voucher_is_replaced_by_another() -> Scenario {
+    let (mut s, [a1, x1, y1]) = edit_with_a_voucher();
+    s.cut_device(Y.0, &[]);
+    let b1 = s.write(B, None, &[a1, x1, y1], vec![]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (y1, 3), (b1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.closed(Y, &[y1]);
+    e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
+    e.done("removed_voucher_is_replaced_by_another")
 }

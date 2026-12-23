@@ -166,7 +166,8 @@
 // limit, and other logs go on. If a log has an end, others may not have to wait for its
 // entries, see "Ends of logs" below. While an entry that counts waits for an epoch secret,
 // no checkpoint is made and nothing is cleaned up, even if its log is closed: it is not
-// known which chunks the entry needs.
+// known which chunks the entry needs. The same is true if the entry does not count yet
+// because it also waits for the entry before it.
 //
 // An item of `deps` names an entry only if the log, the number and the hash all fit. If
 // one of them does not, there is no such entry, and the item is treated like a missing
@@ -222,7 +223,7 @@
 //
 // - In a log of a device that is not removed, all accepted entries. CloseLog does not
 //   change this. It only ends the waiting for this log and allows cleaning up, unless an
-//   entry that counts there cannot be read yet, see below.
+//   entry there cannot be read yet, see below.
 // - In a log of a removed device, an entry that every RemoveMember record of this device
 //   covers. A record covers the entries that it names and those before them, found
 //   through prev_hash. A named entry that is missing covers nothing yet.
@@ -277,16 +278,22 @@
 // secret, or for an update of the program because it has an unknown field or operation. The user
 // sees this if the entry before it is applied or if it is the first entry of its log.
 //
-// Closing a log also does not allow cleaning up while an entry that counts there waits for an
-// epoch secret or for an update. No checkpoint is made and nothing is cleaned up until the entry
-// is read, because it is not known which chunks it needs. The user is told which entry it is,
-// even if its log does not show it as a stop. If nobody can read it, remove the device: the
-// RemoveMember record names only applied entries, so the entry does not count any more.
+// Closing a log also does not allow cleaning up while an entry there waits for an epoch secret or
+// for an update, if it counts or also waits for the entry before it. No checkpoint is made and
+// nothing is cleaned up until the entry is read, because it is not known which chunks it needs.
+// The user is told which entry it is, even if its log does not show it as a stop.
+//
+// If nobody can read the entry, remove the device. The RemoveMember record names only applied
+// entries, so the entry does not count any more, unless another entry vouches for it. If one
+// does, there is no time limit: cleaning up has to wait until the entry is read or the device
+// that vouches for it is removed too.
 //
 // An entry of a removed device that does not count and waits for an epoch secret or for an
-// update holds this back for 30 days. They begin on the day when this device learns of the first
-// removal of that device. It does not matter when the entry arrives, because otherwise a thief
-// could hold back cleaning up forever.
+// update holds back cleaning up for 30 days only. They begin on the day when this device learns
+// of the removal of that device. If the entry still counted after that, they begin on the day
+// when this device learns of the removal that ended this. It does not matter when the entry
+// arrives, because otherwise a thief could hold back cleaning up forever. A damaged entry does not
+// do this at all, because nobody will ever read it.
 //
 // What else is different after a removal:
 //
