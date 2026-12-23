@@ -4,7 +4,7 @@ Hikae has no releases yet, and its protocol and cryptography have not been exter
 
 ## Reporting a vulnerability
 
-Please do not open a public issue. Write to [security@hikae.org](mailto:security@hikae.org).
+Please do not open a public issue. Write to [security@oddbench.org](mailto:security@oddbench.org).
 
 Include what you can of the following:
 
