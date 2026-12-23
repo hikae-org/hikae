@@ -123,8 +123,8 @@ fn reference_uses_only_shared_types() {
     if src.join("reference").exists() {
         not_shared_in(&src.join("reference"), &mut found);
     }
-    // The reference may use these two, so they must not hand on anything else either.
-    for file in ["story.rs", "scenarios.rs"] {
+    // The reference may use these, so they must not hand on anything else either.
+    for file in ["story.rs", "scenarios.rs", "random.rs"] {
         let source = fs::read_to_string(src.join(file)).expect("source file");
         found.extend(not_shared(&source, false));
     }
@@ -167,7 +167,7 @@ fn not_shared(source: &str, may_use_super: bool) -> Vec<String> {
             }
             "crate" => {
                 leads_to(after, |name| {
-                    ["reference", "story", "scenarios"].contains(&name)
+                    ["reference", "story", "scenarios", "random"].contains(&name)
                 }) || (before.ends_with('(') && after.starts_with(')'))
             }
             "super" => may_use_super && leads_to(after, |name| name != "super"),

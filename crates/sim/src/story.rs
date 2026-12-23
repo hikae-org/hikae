@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crypto::{SUITE_V1, entry_hash};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, Op, RawEntry,
-    VersionId, decode_body, encode_body, encode_header,
+    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, NodeId,
+    NodeKind, Op, RawEntry, VersionId, decode_body, encode_body, encode_header,
 };
 
 const FOLDER: FolderId = FolderId([0xf0; 16]);
@@ -146,7 +146,7 @@ impl Story {
         })
     }
 
-    fn add(&mut self, action: Action) -> StepNo {
+    pub(crate) fn add(&mut self, action: Action) -> StepNo {
         self.steps.push(Some(Step {
             action,
             lost: false,
@@ -198,50 +198,129 @@ impl Story {
     /// log before its first entry.
     pub fn without(&self, step: StepNo) -> Self {
         let mut story = self.clone();
-        let Some(removed) = story.steps[step.0].take() else {
-            return story;
-        };
-        let before = match removed.action {
-            Action::Write(entry) => entry.prev,
-            Action::CutLog { .. } | Action::CutDevice { .. } => None,
-        };
+        if let Some(removed) = story.steps[step.0].take() {
+            let before = match removed.action {
+                Action::Write(entry) => entry.prev,
+                Action::CutLog { .. } | Action::CutDevice { .. } => None,
+            };
+            story.forget(step, None, before);
+        }
+        story
+    }
+
+    /// Takes one operation out of an entry. What names it goes too, as in
+    /// [`without`](Self::without).
+    pub(crate) fn without_op(&self, step: StepNo, op: u16) -> Self {
+        let mut story = self.clone();
+        story.forget(step, Some(op), None);
+        story
+    }
+
+    /// Adds a step that was taken out. So the steps after it keep their numbers, and with them
+    /// their hashes.
+    pub fn skip(&mut self) {
+        self.steps.push(None);
+    }
+
+    /// Forgets a step that is gone, whose place `before` takes, or only one operation of it.
+    fn forget(&mut self, step: StepNo, gone: Option<u16>, before: Option<StepNo>) {
         // For every step, the new places of its operations.
-        let mut places: Vec<Vec<Option<u16>>> = vec![vec![]; story.steps.len()];
-        for no in 0..story.steps.len() {
-            let Some(Step { action, .. }) = &mut story.steps[no] else {
+        let mut places: Vec<Vec<Option<u16>>> = vec![vec![]; self.steps.len()];
+        for no in 0..self.steps.len() {
+            let Some(Step { action, .. }) = &mut self.steps[no] else {
                 continue;
             };
-            match action {
-                Action::CutLog { at, .. } => *at = at.filter(|at| *at != step),
-                Action::CutDevice { at, .. } => at.retain(|at| *at != step),
-                Action::Write(entry) => {
-                    if entry.prev == Some(step) {
-                        entry.prev = before;
-                    }
-                    if let Body::Readable { deps, ops, .. } = &mut entry.body {
-                        deps.retain(|(dep, _)| *dep != step);
-                        for mut op in std::mem::take(ops) {
-                            let stays = retain_versions(&mut op, |version| match version {
-                                VersionId::SameEntry { op } => {
-                                    new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
-                                }
-                                VersionId::OtherEntry { hash, op } => match step_of(hash) {
-                                    None => Some(version),
-                                    Some(target) if target == step => None,
-                                    Some(target) => new_place(&places[target.0], op)
-                                        .map(|op| VersionId::OtherEntry { hash, op }),
-                                },
-                            });
-                            places[no].push(stays.then_some(ops.len() as u16));
-                            if stays {
-                                ops.push(op);
-                            }
+            if gone.is_none() {
+                match action {
+                    Action::CutLog { at, .. } => *at = at.filter(|at| *at != step),
+                    Action::CutDevice { at, .. } => at.retain(|at| *at != step),
+                    Action::Write(entry) => {
+                        if entry.prev == Some(step) {
+                            entry.prev = before;
+                        }
+                        if let Body::Readable { deps, .. } = &mut entry.body {
+                            deps.retain(|(dep, _)| *dep != step);
                         }
                     }
                 }
             }
+            let Action::Write(Write {
+                body: Body::Readable { ops, .. },
+                ..
+            }) = action
+            else {
+                continue;
+            };
+            for mut op in std::mem::take(ops) {
+                let is_gone = no == step.0 && gone == Some(places[no].len() as u16);
+                let stays = !is_gone
+                    && retain_versions(&mut op, |version| match version {
+                        VersionId::SameEntry { op } => {
+                            new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
+                        }
+                        VersionId::OtherEntry { hash, op } => match step_of(hash) {
+                            None => Some(version),
+                            Some(target) if target == step && gone.is_none() => None,
+                            Some(target) => new_place(&places[target.0], op)
+                                .map(|op| VersionId::OtherEntry { hash, op }),
+                        },
+                    });
+                places[no].push(stays.then_some(ops.len() as u16));
+                if stays {
+                    ops.push(op);
+                }
+            }
         }
-        story
+    }
+
+    /// The same steps without gaps between their numbers. The hashes change with the numbers.
+    pub(crate) fn renumbered(&self) -> Self {
+        let numbers = self.numbers();
+        let new = |step: &StepNo| StepNo(numbers.binary_search(step).expect("the step is there"));
+        let mut steps: Vec<Option<Step>> =
+            self.steps.iter().filter(|s| s.is_some()).cloned().collect();
+        for step in steps.iter_mut().flatten() {
+            match &mut step.action {
+                Action::CutLog { at, .. } => *at = at.as_ref().map(new),
+                Action::CutDevice { at, .. } => at.iter_mut().for_each(|at| *at = new(at)),
+                Action::Write(entry) => {
+                    entry.prev = entry.prev.as_ref().map(new);
+                    let Body::Readable { deps, ops, .. } = &mut entry.body else {
+                        continue;
+                    };
+                    deps.iter_mut().for_each(|(dep, _)| *dep = new(dep));
+                    for op in ops {
+                        retain_versions(op, |old| match old {
+                            VersionId::OtherEntry { hash, op } => {
+                                Some(step_of(hash).map_or(old, |step| version(new(&step), op)))
+                            }
+                            VersionId::SameEntry { .. } => Some(old),
+                        });
+                    }
+                }
+            }
+        }
+        Self { steps }
+    }
+
+    /// All steps that were not taken out.
+    pub fn numbers(&self) -> Vec<StepNo> {
+        let numbers = 0..self.steps.len();
+        numbers
+            .filter(|no| self.steps[*no].is_some())
+            .map(StepNo)
+            .collect()
+    }
+
+    /// Every device about which there is a removal.
+    pub fn removed(&self) -> BTreeSet<DeviceId> {
+        let steps = self.steps.iter().flatten();
+        steps
+            .filter_map(|step| match step.action {
+                Action::CutDevice { device, .. } => Some(device),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Everything that has arrived, in the order in which it was written.
@@ -256,48 +335,51 @@ impl Story {
     /// The input that each step stands for. Lost steps are here too.
     pub fn numbered(&self) -> BTreeMap<StepNo, Input> {
         let mut inputs = BTreeMap::new();
-        for (no, step) in self.steps.iter().enumerate() {
-            let Some(step) = step else { continue };
-            let input = match &step.action {
-                Action::Write(entry) => Input::Entry(build_entry(no, entry, &inputs)),
-                Action::CutLog { log, at } => Input::Cut(Cut::Log {
-                    log: *log,
-                    end: at.map(|at| end_at(&inputs, at)),
-                }),
-                Action::CutDevice { device, at } => {
-                    let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
-                    for at in at {
-                        let (_, incarnation) = self.entry(*at).log;
-                        logs.entry(incarnation)
-                            .or_default()
-                            .insert(end_at(&inputs, *at));
-                    }
-                    Input::Cut(Cut::Device {
-                        device: *device,
-                        logs,
-                    })
-                }
-            };
-            inputs.insert(StepNo(no), input);
+        for step in self.numbers() {
+            inputs.insert(step, self.input(step, &inputs));
         }
         inputs
     }
 
-    fn step(&self, step: StepNo) -> &Step {
+    /// The input of one step. `earlier` has those of all steps before it.
+    pub(crate) fn input(&self, step: StepNo, earlier: &BTreeMap<StepNo, Input>) -> Input {
+        match &self.step(step).action {
+            Action::Write(entry) => Input::Entry(build_entry(step.0, entry, earlier)),
+            Action::CutLog { log, at } => Input::Cut(Cut::Log {
+                log: *log,
+                end: at.map(|at| end_at(earlier, at)),
+            }),
+            Action::CutDevice { device, at } => {
+                let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
+                for at in at {
+                    let (_, incarnation) = self.entry(*at).log;
+                    logs.entry(incarnation)
+                        .or_default()
+                        .insert(end_at(earlier, *at));
+                }
+                Input::Cut(Cut::Device {
+                    device: *device,
+                    logs,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn step(&self, step: StepNo) -> &Step {
         self.steps
             .get(step.0)
             .and_then(Option::as_ref)
             .unwrap_or_else(|| panic!("{step:?} does not exist"))
     }
 
-    fn entry(&self, step: StepNo) -> &Write {
+    pub(crate) fn entry(&self, step: StepNo) -> &Write {
         match &self.step(step).action {
             Action::Write(entry) => entry,
             other => panic!("{step:?} is not an entry: {other:?}"),
         }
     }
 
-    fn entry_mut(&mut self, step: StepNo) -> &mut Write {
+    pub(crate) fn entry_mut(&mut self, step: StepNo) -> &mut Write {
         match self.steps.get_mut(step.0) {
             Some(Some(Step {
                 action: Action::Write(entry),
@@ -321,8 +403,19 @@ pub fn version(step: StepNo, op: u16) -> VersionId {
     }
 }
 
+/// The ID of a node, for histories that are made up. A real one is random except for the kind.
+pub const fn node_id(number: u8, kind: NodeKind) -> NodeId {
+    let mut id = [number; 16];
+    id[15] = match kind {
+        NodeKind::File => 1,
+        NodeKind::Dir => 2,
+        NodeKind::Symlink => 3,
+    };
+    NodeId(id)
+}
+
 /// `None` if this is a real hash.
-fn step_of(hash: Hash32) -> Option<StepNo> {
+pub(crate) fn step_of(hash: Hash32) -> Option<StepNo> {
     let number = hash.0.strip_prefix(&STEP_TAG)?;
     let number = u64::from_be_bytes(number.try_into().expect("8 bytes are left"));
     Some(StepNo(number as usize))
