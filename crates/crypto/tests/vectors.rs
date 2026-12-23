@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
@@ -196,13 +196,49 @@ fn crypto_error(error: CryptoError) -> String {
     }
 }
 
-fn chain_error(error: ChainError) -> &'static str {
-    match error {
-        ChainError::Gap => "gap",
-        ChainError::Fork => "fork",
-        ChainError::BadPrevHash => "previous hash",
-        ChainError::OlderEpoch => "older epoch",
-        other => panic!("no words for {other:?}"),
+type Accepted = BTreeMap<Hash32, EntryHeader>;
+
+fn by_hash<'a>(vectors: impl IntoIterator<Item = &'a Value>) -> Accepted {
+    let hash = |vector: &Value| Hash32(array(&vector["hash"]));
+    let vectors = vectors.into_iter();
+    vectors
+        .map(|vector| (hash(vector), header(vector)))
+        .collect()
+}
+
+/// Checks the place of an entry as `proto/entry.proto` says, with the words of the file for
+/// an error. A [`ChainVerifier`] cannot do all of this: it follows one branch of a log and
+/// never compares an entry with those of other logs.
+fn check_place(header: &EntryHeader, accepted: &Accepted) -> Result<(), &'static str> {
+    let is_first = header.prev_hash == Hash32([0; 32]);
+    if is_first != (header.entry.seq == 1) {
+        return Err("first entry");
+    }
+    if is_first {
+        return Ok(());
+    }
+    let before = accepted.get(&header.prev_hash).ok_or("gap")?;
+    let log = |header: &EntryHeader| (header.folder, header.entry.log());
+    if log(before) != log(header) {
+        return Err("another log");
+    }
+    if header.entry.seq - 1 != before.entry.seq {
+        return Err("number");
+    }
+    if header.epoch < before.epoch {
+        return Err("older epoch");
+    }
+    Ok(())
+}
+
+/// What a [`ChainVerifier`] says about the entries of the file with this error.
+fn chain_error(place_error: &str) -> ChainError {
+    match place_error {
+        // It knows no entry of the new log yet.
+        "gap" | "another log" => ChainError::Gap,
+        "first entry" | "number" => ChainError::BadPrevHash,
+        "older epoch" => ChainError::OlderEpoch,
+        other => panic!("unknown error {other}"),
     }
 }
 
@@ -311,6 +347,8 @@ fn vectors_v1_stable() {
     let vectors = list("entries");
     assert_eq!(vectors.len(), 10);
 
+    // The last entry stands alone: no entry of the file is the one before it.
+    let all = by_hash(vectors.iter().chain(list("other_branches")));
     let mut chain = ChainVerifier::default();
     let mut sizes = vec![];
     for (i, vector) in vectors.iter().enumerate() {
@@ -344,6 +382,13 @@ fn vectors_v1_stable() {
                 Err(ChainError::Gap)
             };
             assert_eq!(chain.accept(&entry), expected, "{name}");
+            let place = check_place(entry.header(), &all);
+            let expected = if i + 1 < vectors.len() {
+                Ok(())
+            } else {
+                Err("gap")
+            };
+            assert_eq!(place, expected, "{name}");
         }
         sizes.push(number(&vector["size"]));
     }
@@ -354,11 +399,12 @@ fn vectors_v1_stable() {
 
 #[test]
 fn rejected_entries_are_refused_at_their_step() {
-    let vectors = list("rejected_entries");
-    assert!(!vectors.is_empty());
-    for vector in vectors {
+    let mut wrong_places = BTreeSet::new();
+    for vector in list("rejected_entries") {
         let name = text(&vector["name"]);
-        let (mut chain, _) = chain_of(vector);
+        let (mut chain, accepted) = chain_of(vector);
+        let accepted = accepted.iter().map(|entry| (entry.hash(), *entry.header()));
+        let accepted = accepted.collect();
         let bytes = encode_raw(&assembled(vector));
         let mut refused = || {
             let raw = match decode_raw(&bytes) {
@@ -369,8 +415,12 @@ fn rejected_entries_are_refused_at_their_step() {
                 Ok(entry) => entry,
                 Err(error) => return (3, crypto_error(error)),
             };
-            if let Err(error) = chain.accept(&entry) {
-                return (5, chain_error(error).into());
+            let place = check_place(entry.header(), &accepted);
+            let expected = place.map(|()| entry.hash()).map_err(chain_error);
+            assert_eq!(chain.accept(&entry), expected, "{name}");
+            if let Err(error) = place {
+                wrong_places.insert(error);
+                return (5, error.into());
             }
             let error = open_entry(&key(vector), &entry).expect_err(name);
             (7, crypto_error(error))
@@ -378,6 +428,8 @@ fn rejected_entries_are_refused_at_their_step() {
         let expected = (number(&vector["step"]), text(&vector["error"]).to_owned());
         assert_eq!(refused(), expected, "{name}");
     }
+    let all = ["another log", "first entry", "gap", "number", "older epoch"];
+    assert_eq!(wrong_places, BTreeSet::from(all));
 }
 
 #[test]
@@ -391,11 +443,54 @@ fn unusual_entries_are_accepted() {
         let (raw, _) = decode_raw(&bytes).unwrap();
         let entry = verify_entry(&AUTHOR.public, raw).unwrap();
         assert_eq!(chain.accept(&entry), Ok(entry.hash()), "{name}");
+        let accepted = by_hash(&list("entries")[..number(&vector["after"]) as usize]);
+        assert_eq!(check_place(entry.header(), &accepted), Ok(()), "{name}");
         let body = open_entry(&key(vector), &entry);
         let expected = decode_body(&body_bytes(vector)).map_err(CryptoError::Body);
         assert_eq!(body, expected, "{name}");
         assert!(body.is_ok(), "{name}");
     }
+}
+
+/// The place of an entry depends only on the entry that its `prev_hash` names. A
+/// [`ChainVerifier`] follows one branch, so each branch gets its own here.
+#[test]
+fn entries_of_other_branches_are_right() {
+    let first_branch = list("entries");
+    let vectors = list("other_branches");
+    let hash = |vector: &Value| Hash32(array(&vector["hash"]));
+    let all: BTreeMap<_, _> = first_branch
+        .iter()
+        .chain(vectors)
+        .map(|vector| (hash(vector), vector))
+        .collect();
+    let accepted = by_hash(all.values().copied());
+    let mut continued = 0;
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        assert_eq!(check_place(&header(vector), &accepted), Ok(()), "{name}");
+        let mut branch = vec![vector];
+        while let Some(before) = all.get(&header(branch.last().unwrap()).prev_hash) {
+            branch.push(before);
+        }
+        let mut chain = ChainVerifier::default();
+        for vector in branch.iter().rev() {
+            let entry = verify_entry(&AUTHOR.public, assembled(vector)).unwrap();
+            assert_eq!(chain.accept(&entry), Ok(entry.hash()), "{name}");
+            let body = open_entry(&key(vector), &entry);
+            let expected = decode_body(&body_bytes(vector)).map_err(CryptoError::Body);
+            assert_eq!(body, expected, "{name}");
+        }
+
+        // The number belongs to another entry of the first branch.
+        let taken = &first_branch[number(&vector["seq"]) as usize - 1];
+        assert_eq!(number(&taken["seq"]), number(&vector["seq"]), "{name}");
+        assert_ne!(hash(taken), hash(vector), "{name}");
+        let before = branch.get(1);
+        continued += usize::from(before.is_some_and(|before| vectors.contains(before)));
+    }
+    assert!(continued > 0, "no branch has a second entry");
+    assert!(vectors.len() > continued);
 }
 
 #[test]

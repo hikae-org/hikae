@@ -11,39 +11,43 @@
 //!    an unknown folder or author is dropped, and asked for again when the list of folders
 //!    or devices changes.
 //! 3. The caller decides whether the entry counts, looking at [`VerifiedEntry::header`].
-//!    Only administrators and members write entries. A log has an end if it was closed or
-//!    its device was removed. Then only the entry named as the end and those before it,
-//!    found through `prev_hash`, count. All others are dropped, even accepted ones.
-//! 4. [`ChainVerifier::accept`] checks the place of the entry in its log. An accepted
-//!    entry keeps its number, whatever the next steps say. Only the end of its log can take
-//!    the number away.
+//!    Only administrators and members write entries. If the author has been removed from the
+//!    group, an entry counts only if all records about the removal cover it, or if an entry
+//!    of a device that is not removed names it, or a later entry of its branch, in `deps`. If
+//!    it does not count, it is kept but not applied, because such `deps` may still arrive.
+//!    `proto/entry.proto` has all rules about the ends of logs. No code applies them yet.
+//! 4. The place of the entry is checked against the entry that its `prev_hash` names. An
+//!    entry in a wrong place is not accepted: for all other rules it does not exist. It stops
+//!    nothing, and there is no need to keep it. The user is told. A fork is not an error: a
+//!    log can have several branches, and all of them count. But no checkpoint is made and
+//!    nothing is cleaned up until the log is closed. [`ChainVerifier::accept`] does this
+//!    check for one branch of each log. It refuses the entries of all other branches, even if
+//!    nothing is wrong with them. The caller must not take that for a fault of the entry or
+//!    of its author. It also does not notice that the previous hash is the one of an entry in
+//!    another log. The answer is then the same as for a missing entry or another branch.
 //! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
-//!    the entry waits, and so do the later entries of this log.
-//! 6. The caller checks that each number in `deps` is higher than the last one that an
-//!    earlier entry of this log named for the same log. That takes the earlier entries, so
-//!    it is the task of the `model` crate.
+//!    the entry waits, and so do the later entries of its branch.
 //!
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after
-//! step 4. Because a full device does not open an entry before that step, both of them see
-//! the same logs. Only the ends of logs are unknown to a blind node, so it keeps all
-//! branches of a fork.
+//! step 4. An entry that cannot be opened stays in its log, so both kinds of devices see the
+//! same logs. A blind node does not know the ends of logs and keeps all entries of removed
+//! devices.
 //!
 //! An error in the first two steps says nothing about the device in the header, because
-//! anyone can write any bytes. Such an entry is dropped. A later error is the fault of
+//! anyone can write any bytes. Such an entry is dropped. An error in step 5 is the fault of
 //! the author. The entry is not skipped, because that would make devices disagree about
-//! the folder. Its log stops, but the folder does not:
+//! the folder. Its branch of the log stops, but the folder does not:
 //!
-//! - The entry, the later ones in its log and all entries that depend on them are not
-//!   applied. After a fork, the entry that was accepted first stays in force.
-//! - Entries of other logs are applied, and the device publishes its own changes. If the
-//!   log is its own, it goes on in a new incarnation.
+//! - The entry, the later ones in its branch and all entries that depend on them are not
+//!   applied.
+//! - Entries of other branches and other logs are applied, and the device publishes its own
+//!   changes. If the log is its own, it goes on in a new incarnation.
 //! - No checkpoint is made and nothing is cleaned up until the log is closed or the
 //!   program is updated. The user sees the error all this time.
 //!
-//! Step 3 comes before all these errors, so nothing that a removed device writes after its
-//! removal can stop a log for good, not even an unknown operation. While the named end of
-//! the log is missing, such an entry can stop this log, but only until the end arrives.
+//! Once the entries named in the removal of a device are here, nothing in its logs can make
+//! other logs wait, not even an unknown operation.
 
 mod aead;
 mod check;

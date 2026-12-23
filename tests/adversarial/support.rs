@@ -193,7 +193,7 @@ pub const NONCE: [u8; 24] = [7; 24];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    // The entry is not in its log.
+    // The entry was not added to its log. If it is `NotNext`, it may belong to another branch.
     UnknownAuthor,
     NotVerified(CryptoError),
     NotNext(ChainError),
@@ -204,11 +204,12 @@ pub enum Refusal {
     Behind,
 }
 
-/// Stores entries and has no keys to open them.
+/// Stores entries and has no keys to open them. After a fork, it goes on with the branch that
+/// came first, because [`ChainVerifier`] follows only one. A real node has to keep them all.
 pub struct BlindNode {
     members: BTreeMap<DeviceId, DevicePublic>,
     chain: ChainVerifier,
-    /// Every entry that has taken its number.
+    /// The accepted entries. Each log has one branch here.
     pub logs: BTreeMap<(FolderId, EntryRef), Hash32>,
 }
 

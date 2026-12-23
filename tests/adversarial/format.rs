@@ -83,11 +83,15 @@ fn any_order_of_delivery_gives_the_same_logs() {
 /// A removed device has the secret of epoch 1 and a copy of every log. Here it even has
 /// the keys of the phone, because it is the phone itself. For the new epoch, see
 /// [`entry_without_the_secret_of_its_epoch_stops_only_its_log`].
+///
+/// The rule about epochs does not replace the end of the log, which the record about the
+/// removal names: the phone can still start another branch from an older entry.
 #[test]
-fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
+fn removed_device_cannot_go_on_after_an_entry_in_a_newer_epoch() {
     let [old, new] = [1, 2].map(Epoch::new);
     let mut phone = Author::new(PHONE, 1);
     let first = phone.write(&old, &rename("before"));
+    let mut other_branch = phone.clone();
     let second = phone.write(&new, &rename("after"));
 
     let mut removed = Reader::new(&[old]);
@@ -101,6 +105,17 @@ fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
     let refusal = Refusal::NotNext(ChainError::OlderEpoch);
     assert_eq!(member.receive(&forged), Err(refusal));
 
+    // Here the epoch is as old as that of the entry before it, so this entry breaks no
+    // rule. The reader does not take it only because it follows one branch of a log.
+    let forged = other_branch.write(&old, &rename("forged"));
+    assert_eq!(
+        member.receive(&forged),
+        Err(Refusal::NotNext(ChainError::Fork))
+    );
+    let mut other_member = Reader::new(&[old, new]);
+    other_member.receive(&first).unwrap();
+    assert!(other_member.receive(&forged).is_ok());
+
     assert!(member.receive(&phone.write(&new, &rename("next"))).is_ok());
 }
 
@@ -108,10 +123,10 @@ fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
 /// about its removal is still on the way, so its entries count. It names the new epoch
 /// anyway, which everyone can see in the headers of others, and signs that itself.
 ///
-/// The entry takes its number: a blind node cannot notice anything, and full devices must
-/// have the same log as the blind node. They cannot open it, and nothing in this log may
-/// be applied after it. Entries of other logs are accepted and opened as before. Telling
-/// the user is not the task of this reader.
+/// The entry stays in its log: a blind node cannot notice anything, and full devices must
+/// have the same log as the blind node. They cannot open it, and nothing that comes after it
+/// in its branch may be applied. Entries of other logs are accepted and opened as before.
+/// Telling the user is not the task of this reader.
 #[test]
 fn entry_without_the_secret_of_its_epoch_stops_only_its_log() {
     let [old, new] = [1, 2].map(Epoch::new);
@@ -153,7 +168,8 @@ fn entry_without_the_secret_of_its_epoch_stops_only_its_log() {
     expected.sort();
     assert_eq!(applied, expected);
 
-    // The log cannot go around the bad entry: its number is taken for both.
+    // Another branch may go around the bad entry. The reader and the blind node here both
+    // stay with the branch that they have, so they still agree.
     let mut other = Author::new(PHONE, 1);
     other.write(&old, &rename("before"));
     let instead = other.write(&new, &rename("instead"));

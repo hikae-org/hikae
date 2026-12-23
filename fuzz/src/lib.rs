@@ -23,7 +23,7 @@ use crypto::{ChainError, ChainVerifier, CryptoError, SUITE_V1, entry_hash};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use wire::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS};
 use wire::{
-    ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, MAX_BODY_BYTES,
+    ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES,
     MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, NodeId, Op, RawEntry, VersionId, WireError,
     decode_body, decode_header, decode_raw, encode_body, encode_header, encode_raw,
     encode_unsigned,
@@ -233,12 +233,9 @@ pub fn check_decode_body(data: &[u8]) -> bool {
     };
     assert!(data.len() <= MAX_BODY_BYTES, "a body over the limit passed");
     assert!(body.ops.len() <= MAX_OPS_PER_ENTRY, "too many operations");
-    let logs: BTreeSet<_> = body
-        .deps
-        .iter()
-        .map(|LogHead { entry, .. }| (entry.device, entry.incarnation))
-        .collect();
-    assert_eq!(logs.len(), body.deps.len(), "a log is named twice");
+    // Two entries of one log are fine: after a fork, it has several last entries.
+    let entries: BTreeSet<_> = body.deps.iter().map(|head| head.hash).collect();
+    assert_eq!(entries.len(), body.deps.len(), "an entry is named twice");
     for (place, op) in body.ops.iter().enumerate() {
         check_limits(place, op);
     }
@@ -368,9 +365,9 @@ pub enum Refusal {
 }
 
 /// Reads the input as a list of entries. Each of them goes through [`verify_entry`] and
-/// then to one [`ChainVerifier`], as a blind node would do it. Returns the answers. Each
-/// answer is compared with a model, and an entry that is not added must leave the
-/// verifier as it was.
+/// then to one [`ChainVerifier`], which follows one branch of each log. Returns the
+/// answers. Each answer is compared with a model, and an entry that is not added must leave
+/// the verifier as it was.
 ///
 /// The entries are built and signed here, so that the fuzzer gets to the checks of
 /// numbers, hashes and epochs without having to find a hash or a signature by chance.
@@ -630,6 +627,7 @@ fn length_of_length(len: usize) -> usize {
 
 /// What the checks have to do, written the plainest way: every accepted entry of a log
 /// is kept, so its number is its place in the list, and so are all signatures that count.
+/// Like the verifier, this knows one branch of each log.
 #[derive(Default)]
 struct Model {
     logs: BTreeMap<Log, Vec<(Hash32, EpochId)>>,

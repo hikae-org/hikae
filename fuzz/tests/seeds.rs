@@ -397,6 +397,41 @@ fn chain_seed_without_a_header() {
     write("chain_accept", "seed-no-header", &steps);
 }
 
+/// After a fork, the verifier follows the branch that came first.
+#[test]
+fn chain_seed_with_two_branches() {
+    // Selects the hash of an earlier entry of the input as the previous one.
+    let after = |index: u8| index << 2 | 3;
+    let steps = [
+        built(0, NEXT, LINKED, 0, SMALL, 1),
+        built(0, NEXT, LINKED, 0, SMALL, 2),
+        // Another second entry, and the one after it.
+        built(0, SAME, after(0), 0, SMALL, 3),
+        built(0, NEXT, after(2), 0, SMALL, 4),
+        // The first branch goes on.
+        built(0, NEXT, LINKED, 0, SMALL, 5),
+        again(2, UNCHANGED, 0, 0),
+        again(3, UNCHANGED, 0, 0),
+    ]
+    .concat();
+    let outcomes = check_chain(&steps);
+    let errors: Vec<_> = outcomes.iter().map(|outcome| outcome.err()).collect();
+    let chain = |error| Some(Refusal::Chain(error));
+    assert_eq!(
+        errors,
+        [
+            None,
+            None,
+            chain(ChainError::Fork),
+            chain(ChainError::BadPrevHash),
+            None,
+            chain(ChainError::Old),
+            chain(ChainError::Fork),
+        ]
+    );
+    write("chain_accept", "seed-two-branches", &steps);
+}
+
 /// Each kind of answer is reached, so the fuzzer does not have to find a valid
 /// hash by chance.
 #[test]

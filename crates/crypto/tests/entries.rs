@@ -327,6 +327,7 @@ fn entries_that_others_reject_are_not_sealed() {
         },
         hash: SOME_HASH,
     };
+    // The same hash under another number is still the same entry.
     let mut later = dep;
     later.entry.seq = 9;
     let repeated = EntryBody {
@@ -800,20 +801,53 @@ fn bad_body_of_a_genuine_entry_fails() {
     }
 }
 
+/// After a fork, an author that has seen both branches names the last entry of each.
+#[test]
+fn every_branch_of_a_log_in_deps() {
+    let mut forked = header(1, NO_HASH);
+    forked.entry.device = LAPTOP.public.id();
+    let [one, two] = [1, 2].map(|fill| LogHead {
+        entry: forked.entry,
+        hash: entry_hash(&junk_of(&LAPTOP, &forked, fill)),
+    });
+    let body_with = |deps| EntryBody {
+        deps,
+        ..small_body()
+    };
+    let header = header(1, NO_HASH);
+    let both = body_with(vec![one, two]);
+    assert_eq!(open_genuine(&seal_with(&key(), &header, &both)), Ok(both));
+
+    let mut one_later = one;
+    one_later.entry.seq = 2;
+    let error = Err(CryptoError::Body(WireError::DuplicateItem("deps")));
+    for deps in [vec![one, two, one], vec![one, two, one_later]] {
+        let bad = body_with(deps);
+        let sealed = seal_entry(&key(), &PHONE.secret, &header, &bad, NONCE);
+        assert_eq!(sealed.map(drop), error);
+        let marked = [encode_body(&bad), vec![0x80]].concat();
+        let opened = open_genuine(&seal_filled(&header, &marked, 4 * KIB));
+        assert_eq!(opened.map(drop), error);
+    }
+}
+
 /// An entry must not wait for its own log.
 #[test]
 fn own_log_in_deps_fails() {
     let mut header = header(5, SOME_HASH);
     header.entry.incarnation = 3;
-    let head = |entry| LogHead {
+    let head = |entry, hash| LogHead {
         entry,
-        hash: SOME_HASH,
+        hash: Hash32([hash; 32]),
     };
     let own = header.entry;
     let mut other_device = own;
     other_device.device.0[31] ^= 1;
-    let others = [2, 4].map(|incarnation| head(EntryRef { incarnation, ..own }));
-    let others = [&others[..], &[head(other_device)]].concat();
+    let others = [2, 4].map(|incarnation| {
+        let entry = EntryRef { incarnation, ..own };
+        head(entry, incarnation as u8)
+    });
+    let others = [&others[..], &[head(other_device, 6)]].concat();
     let body_with = |deps| EntryBody {
         deps,
         ..small_body()
@@ -828,7 +862,7 @@ fn own_log_in_deps_fails() {
     for seq in [1, 4, 5, 6, u64::MAX] {
         for place in 0..=others.len() {
             let mut deps = others.clone();
-            deps.insert(place, head(EntryRef { seq, ..own }));
+            deps.insert(place, head(EntryRef { seq, ..own }, 8));
             let bad = body_with(deps);
             let result = seal_entry(&key(), &PHONE.secret, &header, &bad, NONCE);
             assert_eq!(result, Err(error), "sealing, {seq} at {place}");
@@ -909,6 +943,41 @@ fn fork_and_gap_detected() {
         next.prev_hash.0[31] ^= 1;
         assert_eq!(chain.accept(&junk(&next, 1)), Err(ChainError::BadPrevHash));
     }
+}
+
+/// The verifier goes on with the branch that it has accepted. The other branch is right
+/// too, but the answers do not show it.
+#[test]
+fn another_branch_is_not_followed() {
+    let first = junk(&header(1, NO_HASH), 1);
+    let branch = |fill| {
+        let mut prev_hash = first.hash();
+        [2, 3, 4].map(|seq| {
+            let entry = junk(&header(seq, prev_hash), fill);
+            prev_hash = entry.hash();
+            entry
+        })
+    };
+    let (one, two) = (branch(2), branch(3));
+    let other_first = junk(&header(1, NO_HASH), 4);
+
+    let mut chain = ChainVerifier::default();
+    assert!(chain.accept(&first).is_ok());
+    assert_eq!(chain.accept(&other_first), Err(ChainError::Fork));
+    assert!(chain.accept(&one[0]).is_ok());
+    assert_eq!(chain.accept(&other_first), Err(ChainError::Old));
+    assert_eq!(chain.accept(&two[0]), Err(ChainError::Fork));
+    assert_eq!(chain.accept(&two[1]), Err(ChainError::BadPrevHash));
+    assert_eq!(chain.accept(&two[2]), Err(ChainError::Gap));
+    assert!(chain.accept(&one[1]).is_ok());
+    assert_eq!(chain.accept(&two[0]), Err(ChainError::Old));
+
+    // A verifier that starts with the other branch accepts all of it.
+    let mut chain = ChainVerifier::default();
+    for entry in [&first, &two[0], &two[1], &two[2]] {
+        assert_eq!(chain.accept(entry), Ok(entry.hash()));
+    }
+    assert_eq!(chain.accept(&one[2]), Err(ChainError::Fork));
 }
 
 #[test]

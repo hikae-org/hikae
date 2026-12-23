@@ -141,22 +141,18 @@ pub fn verify_entry(author: &DevicePublic, raw: RawEntry) -> Result<VerifiedEntr
 /// Decrypts an entry and checks all of its contents. Its place in the log is the task of
 /// [`ChainVerifier`].
 ///
-/// Before the call, check that entries of the author still count and add the entry to its
-/// log. The documentation of the [crate] shows the whole order. An error here is not a
-/// reason to skip the entry:
+/// Before the call, check that the entry counts and add it to its log. The documentation of
+/// the [crate] shows the whole order. An error here is not a reason to skip the entry:
 ///
 /// - [`CryptoError::WrongKey`] is a mistake of the caller. The entry was not looked at.
 /// - Any other error is the fault of the author, who has signed these bytes. The entry
-///   keeps its number and stops its log: neither it nor a later entry of this log may be
-///   applied, nor an entry that depends on them. With
+///   stays in its log and stops its branch: neither it nor a later entry of this branch may
+///   be applied, nor an entry that depends on them. With
 ///   [`WireError::UnknownOp`] or [`WireError::UnknownField`] inside
 ///   [`CryptoError::Body`], the author probably has a newer version of the program.
 ///
 /// If an entry breaks several rules, the error is about the first of them: the key, the
 /// encryption, the padding, the body.
-///
-/// Not checked here: whether the numbers in `deps` are higher than those that earlier
-/// entries of the log named. That takes the earlier entries.
 pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, CryptoError> {
     let VerifiedEntry { raw, header, .. } = entry;
     check_key(key, header)?;
@@ -164,18 +160,30 @@ pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, C
     read_body(unpad(&plain)?, header)
 }
 
-/// Checks that the entries of each log follow each other without gaps and forks, and
-/// that their epoch never goes back. Needs no keys, so a blind node can use it too.
+/// Follows one branch of each log. Checks that its entries come one after another without
+/// gaps, and that their epoch never goes back. Needs no keys, so a blind node can use it too.
 ///
 /// A log belongs to one folder, one device and one incarnation of that device.
 ///
+/// # Only one branch
+///
+/// A log can fork, and then all of its branches count. This type does not do that part of
+/// the format. It goes on with the branch whose entry came first, and refuses the entries of
+/// all others. For such an entry, [`ChainError::Fork`] means "this is another branch", not
+/// "this entry is wrong". Other entries of that branch can also give
+/// [`ChainError::BadPrevHash`], [`ChainError::Gap`] or [`ChainError::Old`]. None of these
+/// errors says whether the entry has the right place on its own branch. To check that takes
+/// the entry named by its `prev_hash`, and this type does not keep it.
+///
+/// So two devices that receive the branches in a different order accept different entries.
+/// Do not decide with this type alone which entries are kept, sent or applied.
+///
 /// # What an accepted entry proves
 ///
-/// The device in the header wrote this entry and all entries before it in the log, in
-/// this order. So [`ChainError::Fork`] and [`ChainError::BadPrevHash`] are the doing of
-/// that device or of someone who has its secret keys. They do not show ill will: a
-/// device restored from a backup writes the same numbers again if it does not start a new
-/// incarnation.
+/// The device in the header wrote this entry and all entries before it in this branch, in
+/// this order. So a fork is the doing of that device or of someone who has its secret keys.
+/// It does not show ill will: a device restored from a backup writes the same numbers again
+/// if it does not start a new incarnation.
 ///
 /// # What it does not prove
 ///
@@ -183,12 +191,11 @@ pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, C
 ///   folder key nobody sees that.
 /// - That the epoch in the header is real. Only [`open_entry`] compares it with a secret.
 /// - That the log is complete: newer entries may be withheld.
-/// - That the entry stays in the log. If the log gets an end, accepted entries can be
-///   dropped, and this type cannot take them back.
-/// - That entries of the device still count. After a removal, the device can continue its
-///   own logs or start new ones, in an old epoch too. The epoch rule stops this only in
-///   logs that already have an entry in a newer epoch. It does not replace a decision
-///   about the last entry that counts.
+/// - That the entry counts. After a removal, accepted entries of the device may not count any
+///   more, and this type cannot take them back. The device can also continue its own logs or
+///   start new ones, in an old epoch too. The epoch rule stops this only after an entry in a
+///   newer epoch: the device can still start another branch before that entry. The rule does
+///   not replace the record about the removal.
 ///
 /// # Memory
 ///
@@ -204,7 +211,7 @@ pub struct ChainVerifier {
 /// Folder, device and incarnation.
 type Log = (FolderId, DeviceId, u64);
 
-/// The last accepted entry of a log.
+/// The last accepted entry of a log, on the only branch that is followed.
 #[derive(Debug, Clone, Copy)]
 struct Last {
     seq: u64,
@@ -212,32 +219,39 @@ struct Last {
     epoch: EpochId,
 }
 
-/// Why an entry was not added to its log.
+/// Why an entry was not added to the branch that a [`ChainVerifier`] follows. Except for
+/// [`OlderEpoch`](Self::OlderEpoch), the entry can still be right on another branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChainError {
-    /// Accept the missing entries first, then this one again.
+    /// If the entry belongs to the branch that is followed, accept the missing entries first,
+    /// then this one again. That does not help an entry of another branch.
     #[error("entries before this one are missing")]
     Gap,
-    /// The accepted entry stays in force. Store the other branch too: it takes both of them
-    /// to find the last entry that they share, where the log is closed.
+    /// This is another branch of the log, which is not an error of the format. The entry has
+    /// the number of the last accepted one and another hash. Keep it: all branches count, but
+    /// this verifier follows only one. It has not checked the place of the entry on its own
+    /// branch.
     #[error("a different entry with this number was accepted before")]
     Fork,
-    /// For the first entry of a log, the hash must be all zeros.
+    /// The entry before it may be on another branch. The number 1 and a hash of zeros are only
+    /// right together, so an entry with just one of them can never be accepted.
     #[error("the entry names a different previous entry")]
     BadPrevHash,
     /// Not a failure by itself: an old entry may simply arrive again. Its hash is no
     /// longer known here, so the caller has to compare [`VerifiedEntry::hash`] with the
-    /// stored entry of this number. If they differ, it is a fork.
+    /// stored entries of this number. If it differs from all of them, it is on another branch.
     #[error("the entry is older than the last accepted one")]
     Old,
+    /// The entry follows the last accepted one, so it can never be accepted, on any branch.
     /// Epochs are ordered by number and then by hash.
     #[error("the entry uses an older epoch than the entry before it")]
     OlderEpoch,
 }
 
 impl ChainVerifier {
-    /// Adds the next entry to its log and returns the hash of the entry.
+    /// Adds the next entry to the branch that is followed and returns the hash of the entry.
+    /// The first entry of a log that is accepted starts this branch.
     ///
     /// The last accepted entry may arrive again: that changes nothing and gives the same
     /// hash. It may come with other signatures, because they are not part of the hash. An
@@ -301,8 +315,9 @@ fn check_key(key: &FolderKey, header: &EntryHeader) -> Result<(), CryptoError> {
 }
 
 /// Rejects a body that names the log of its own entry in `deps`. An entry follows
-/// the earlier entries of its log anyway, and with a later one or itself it would
-/// wait forever.
+/// the earlier entries of its branch anyway, and with a later one or itself it would
+/// wait forever. An author that wants to name another branch of its log does that in a new
+/// incarnation.
 fn read_body(bytes: &[u8], header: &EntryHeader) -> Result<EntryBody, CryptoError> {
     let body = decode_body(bytes).map_err(CryptoError::Body)?;
     let own = header.entry.log();

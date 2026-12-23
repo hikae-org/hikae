@@ -33,7 +33,8 @@ pub struct RawEntry {
 /// The decrypted content of an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryBody {
-    /// The last entries of other logs that the author had already seen.
+    /// The last entries of other logs that the author had already seen. After a fork, there
+    /// can be one for each branch of a log.
     pub deps: Vec<LogHead>,
     /// Clock of the author, for display only.
     pub wall_time_ms: i64,
@@ -168,7 +169,8 @@ pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
             _ => return Err(field.unknown()),
         }
     }
-    check_distinct(&deps, "deps", |dep| dep.entry.log())?;
+    // The hash names the entry. After a fork, one log can have several entries here.
+    check_distinct(&deps, "deps", |dep| dep.hash)?;
     Ok(EntryBody {
         deps,
         wall_time_ms: wall_time_ms.or_zero(),
