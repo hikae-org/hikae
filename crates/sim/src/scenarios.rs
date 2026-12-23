@@ -2221,7 +2221,7 @@ fn reader_counts_through_unreadable_entries() -> Scenario {
 }
 
 fn entry_before_the_settled_one_is_reported() -> Scenario {
-    let (s, [a1, x1, b1]) = settle_across_a_locked_entry(1);
+    let (s, [a1, x1, b1]) = settle_across_a_locked_entry(2);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
     let offered = e.head(x1);
