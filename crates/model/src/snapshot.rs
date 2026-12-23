@@ -209,10 +209,10 @@ pub enum Notice {
     ///
     /// The message ends when the last entry of the chain acts, or when every version that a
     /// `Put` of the chain makes and no later `Put` or `Delete` of the chain names in `base` is
-    /// there again: the same node has a
-    /// version with the same manifest from an acting entry that the entry with the lost version
-    /// does not cover. If the chain begins after a missing entry, accepted entries of the log
-    /// with a smaller number than the entry with the lost version are taken as covered too. If it has no such versions, only the first
-    /// case ends the message.
+    /// there again: the same node has a version with the same manifest from an acting entry
+    /// that the entry with the lost version does not cover. If the chain begins after a missing
+    /// entry, accepted entries of the log with a smaller number than the entry with the lost
+    /// version are taken as covered too. If it has no such versions, only the first case ends
+    /// the message.
     Recoverable(LogHead),
 }
