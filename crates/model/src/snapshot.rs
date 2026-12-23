@@ -4,15 +4,15 @@
 //!
 //! - An entry is *accepted* once the entry before it is accepted and its place in the log is
 //!   right. The first entry of a log has none before it.
+//! - A cut *covers* the entries that it names and those before them, as far as they are accepted.
 //! - An accepted entry *counts* if its device was not removed, if all removals of its device
 //!   cover it, or if an entry of a device that was not removed vouches for it.
 //! - An entry *acts* if it counts, can be read, does not wait for anything, and the entry
 //!   before it acts. Only then do its operations change the folder.
-//! - An entry *covers* itself, the entries before it, all entries that it or those name in
-//!   `deps`, and the entries before these. The `deps` of other logs do not add anything.
-//! - The author of an entry *had seen* what the entry covers. For `base`, `Pin` and `Unpin`,
-//!   this includes the entries that stand in for a named entry that does not act, even those
-//!   that are left out of the logical time because of a circle.
+//! - A log *has gone past its cuts* if it has an acting entry that none of them covers.
+//!
+//! A name in `base`, `Pin` or `Unpin` has an effect if it names an operation of the right kind on
+//! the same node, in an entry that acts. It does not matter whether `deps` name that entry.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,14 +99,16 @@ pub enum LogEnd {
 /// unreadable content, then `Dependencies`.
 ///
 /// A closed log shows only `Dependencies` and `Locked`. For the others,
-/// [`Notice::Recoverable`] tells what is lost.
+/// [`Notice::Recoverable`] tells what is lost. But a log that has gone past its cuts shows all of
+/// them again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
-    /// The entry before this one is missing or in a wrong place. So this one is not accepted,
-    /// but it is shown anyway. Only the first such entry of a branch is.
+    /// The entry before this one is missing or in a wrong place, or it belongs to another log and
+    /// is not accepted. So this one is not accepted either, but it is shown anyway. Only the first
+    /// such entry of a branch is.
     ///
     /// The name comes from this entry alone: the same log, the number before its own, and its
-    /// `prev_hash`. Not used for a removed device or a closed log.
+    /// `prev_hash`. Not used for a removed device.
     Previous(LogHead),
     /// The names in `deps` of this entry that make it wait, exactly as they are there. These
     /// entries do not act, whether they have arrived or not, and no cut of their logs is here.
@@ -141,17 +143,20 @@ pub enum Misplaced {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeView {
     pub id: NodeId,
-    /// `None` if no acting entry creates the node.
+    /// As the ID tells it. `None` if no acting entry creates the node.
     pub kind: Option<NodeKind>,
-    /// The smallest `Create` of the node, which also decides its kind.
+    /// The smallest `Create` of the node. No other one can give it a place.
     pub created: Option<Order>,
-    /// The parent and the name, before any rule about how names are shown. The parent can be
-    /// unknown or not a folder.
+    /// The parent and the name, before any rule about how names are shown. The parent can be a
+    /// folder that nothing creates.
     pub place: Option<(NodeId, String)>,
     /// The versions that nothing has closed, the largest order first.
     pub versions: Vec<VersionView>,
     /// Whether the node has a version here or, if it is a folder, holds a shown node at any
     /// depth.
+    ///
+    /// A folder that nothing creates is not shown. The nodes in it are shown as if they had no
+    /// parent, so they do not keep any folder above it.
     pub shown: bool,
 }
 
@@ -175,26 +180,31 @@ pub struct FileVersion {
 /// Something that the user has to know. What a branch waits for is in [`LogView::stops`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Notice {
-    /// This `Move` would have put a node into itself, so it was skipped. A `Create` that would
-    /// do so only gives the node no place, see `NoParent`. There is no message about a second
-    /// `Create` of a node either.
+    /// This `Move` would have put a node into itself, so it was skipped. All places count for this,
+    /// also those of folders that nothing creates, because their `Create` can arrive later.
+    ///
+    /// If the smallest `Create` would do so, no `Create` gives the node a place, see `NoParent`.
+    /// There is no message about a second `Create` of a node either.
     MoveSkipped(OpId),
-    /// This `Put` writes into a folder, or its target of a symbolic link has a wrong form.
-    NoEffect(OpId),
-    /// A shown node that nothing creates.
+    /// A shown file or symbolic link that nothing creates.
     NoCreate(NodeId),
-    /// A shown node that was created, but has no place, or its parent is not a folder.
+    /// A shown node that was created, but has no place. Or any shown node, created or not, that lies
+    /// in a folder that nothing creates. So a node can have both this message and `NoCreate`.
     NoParent(NodeId),
     /// All versions of the node are closed, at least one of them by a `Delete`. And there is an
-    /// acting rename, not a skipped one, that is not covered by any entry whose `Delete` closed
-    /// a version of the node. It does not matter whether the node is shown.
+    /// acting rename, not a skipped one, that nobody had seen whose `Delete` closed a version of
+    /// the node. It does not matter whether the node is shown.
+    ///
+    /// The author of a `Delete` had seen a rename if its entry, or one before it on its branch, is
+    /// in the log of the rename and has the same number or a larger one, or names such an entry in
+    /// `deps`. The branches of a log are not told apart here.
     RenamedAndDeleted(NodeId),
     /// Two different entries of this log that count, readable or not, have the same number. Not
     /// shown once the log is closed.
     Forked(LogId),
     /// This `Delete` of a removed device has no effect until the user confirms it. At least one
     /// version that it would close is still there. As for any `Delete`, that is a version of
-    /// the same node, from an acting entry that its author had seen.
+    /// the same node from an acting entry.
     UnconfirmedDelete(OpId),
     /// This `Unpin` of a removed device has no effect until the user confirms it. At least one
     /// pin that it would cancel is still in force. The conditions are the same as for a
@@ -208,11 +218,9 @@ pub enum Notice {
     /// chain, a missing one does.
     ///
     /// The message ends when the last entry of the chain acts, or when every version that a
-    /// `Put` of the chain makes and no later `Put` or `Delete` of the chain names in `base` is
-    /// there again: the same node has a version with the same manifest from an acting entry
-    /// that the entry with the lost version does not cover. If the chain begins after a missing
-    /// entry, accepted entries of the log with a smaller number than the entry with the lost
-    /// version are taken as covered too. If it has no such versions, only the first case ends
-    /// the message.
+    /// `Put` of the chain makes is named in `base` by a `Put` or `Delete` of the same node, from
+    /// this chain or from an acting entry. A `Delete` of the chain is enough even if it would have
+    /// no effect. A `Delete` of an acting entry is not enough while it is unconfirmed. If the
+    /// chain has no `Put`, only the first case ends the message.
     Recoverable(LogHead),
 }

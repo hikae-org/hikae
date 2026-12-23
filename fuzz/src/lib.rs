@@ -253,9 +253,12 @@ pub fn check_decode_body(data: &[u8]) -> bool {
 }
 
 fn check_limits(place: usize, op: &Op) {
-    let node = |node: &NodeId| assert_ne!(node.0, [0; 16], "the root is not a node");
+    // The last byte is the kind: a file, a folder or a symbolic link.
+    let node = |node: &NodeId| assert!(matches!(node.0[15], 1..=3), "a node of no kind");
     let placed = |node: &NodeId, parent: &NodeId, name: &str| {
         assert_ne!(node, parent, "a node inside itself");
+        let is_folder = parent.0 == [0; 16] || parent.0[15] == 2;
+        assert!(is_folder, "a parent that is not a folder");
         assert!(name.len() <= MAX_NAME_BYTES, "a name over the limit");
         assert!(!matches!(name, "" | "." | ".."), "a reserved name");
         assert!(!name.contains(['/', '\0']), "a forbidden character");
@@ -287,7 +290,6 @@ fn check_limits(place: usize, op: &Op) {
             node: n,
             parent,
             name,
-            ..
         }
         | Op::Move {
             node: n,
@@ -305,6 +307,12 @@ fn check_limits(place: usize, op: &Op) {
             ..
         } => {
             node(n);
+            assert_ne!(n.0[15], 2, "a folder with contents");
+            if n.0[15] == 3 {
+                let is_target = matches!(manifest, Manifest::Inline(rows)
+                    if matches!(rows[..], [ChunkRef { len: 1..=4095, .. }]));
+                assert!(is_target, "not the target of a link");
+            }
             versions(base);
             assert!(
                 mtime.nanos < 1_000_000_000,

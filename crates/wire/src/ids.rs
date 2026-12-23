@@ -1,6 +1,7 @@
 //! Identifiers. Their order is the order the synchronization rules use.
 
 use crate::limits::MAX_OPS_PER_ENTRY;
+use crate::ops::NodeKind;
 use crate::reader::{Field, Fields, Slot};
 use crate::{WireError, proto};
 
@@ -8,6 +9,9 @@ use crate::{WireError, proto};
 pub struct FolderId(pub [u8; 16]);
 
 /// A file, a folder or a symbolic link. It survives renames.
+///
+/// The first 15 bytes are random, the last one is the kind. So a node never becomes something
+/// else, whatever other devices write about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub [u8; 16]);
 
@@ -15,6 +19,17 @@ impl NodeId {
     /// The root of a folder. It can only be a parent: no operation creates, moves or
     /// deletes it.
     pub const ROOT: Self = Self([0; 16]);
+
+    /// `None` if this is not an ID of a node. No entry that was read has such an ID.
+    pub fn kind(self) -> Option<NodeKind> {
+        match self.0[15] {
+            1 => Some(NodeKind::File),
+            2 => Some(NodeKind::Dir),
+            3 => Some(NodeKind::Symlink),
+            _ if self == Self::ROOT => Some(NodeKind::Dir),
+            _ => None,
+        }
+    }
 }
 
 /// The Ed25519 public key of a device.
@@ -44,6 +59,10 @@ pub struct LogHead {
 }
 
 /// The operation that created a version, or a [`Pin`](crate::ops::Op::Pin).
+///
+/// A version is a [`Put`](crate::ops::Op::Put) or any [`Create`](crate::ops::Op::Create) of a
+/// folder. The entry does not have to be in [`EntryBody::deps`](crate::entry::EntryBody::deps).
+/// A name of anything else has no effect, which is not an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VersionId {
     /// An earlier operation of the entry that holds this ID. An entry cannot contain

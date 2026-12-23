@@ -30,7 +30,6 @@ fn create(name: &str) -> Op {
         node: FILE,
         parent: NodeId::ROOT,
         name: name.to_owned(),
-        kind: NodeKind::File,
     }
 }
 
@@ -521,7 +520,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 55] = [
+const NAMES: [&str; 67] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -533,10 +532,10 @@ const NAMES: [&str; 55] = [
     "earlier_move_makes_room",
     "rename_and_edit_both_apply",
     "rename_of_a_deleted_file_is_reported",
-    "unseen_version_is_not_closed",
+    "named_version_is_closed_without_deps",
     "smallest_create_counts",
     "unknown_parent_is_reported",
-    "put_into_a_folder_has_no_effect",
+    "put_into_a_folder_is_damaged",
     "missing_dependency_waits",
     "broken_entry_stops_only_its_log",
     "broken_branch_does_not_stop_the_other",
@@ -575,13 +574,28 @@ const NAMES: [&str; 55] = [
     "only_a_missing_entry_splits_a_chain",
     "one_republished_version_is_not_enough",
     "entry_after_a_refused_one_waits",
-    "unconfirmed_deletion_counts_only_seen_versions",
+    "every_unconfirmed_deletion_is_reported",
     "node_without_create_is_reported",
+    "foreign_create_changes_only_the_place",
+    "log_that_goes_past_its_end_stops_visibly",
+    "lost_version_has_to_be_named",
+    "node_without_a_create_keeps_its_folder",
+    "folder_without_a_create_is_not_a_parent",
+    "branch_stays_in_its_log",
+    "deletion_before_an_unaccepted_end_counts",
+    "every_create_of_a_folder_is_a_version",
+    "smallest_create_in_a_circle_gives_no_place",
+    "closed_log_shows_every_later_stop",
+    "circle_through_a_folder_without_create_is_skipped",
+    "chain_of_folders_keeps_its_message",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 2] = [
+const TWICE: [&str; 5] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
+    "log_that_goes_past_its_end_stops_visibly",
+    "lost_version_has_to_be_named",
+    "closed_log_shows_every_later_stop",
 ];
 
 #[test]
@@ -590,7 +604,7 @@ fn scenarios_are_listed() {
     assert_eq!(names.len(), NAMES.len() + TWICE.len());
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 55);
+    assert_eq!(BTreeSet::from(NAMES).len(), 67);
 }
 
 /// Does not check the rules, only slips of the pen that would make an expected state
@@ -605,9 +619,11 @@ fn expected_states_are_well_formed() {
     } in scenarios::all()
     {
         let mut heads = BTreeSet::new();
+        let mut before = BTreeMap::new();
         for input in &inputs {
             let Input::Entry(entry) = input else { continue };
             assert!(heads.insert(entry.head()), "{name}: an entry twice");
+            before.insert(entry.hash, entry.prev_hash);
             if let Content::Opened(body) = &entry.content {
                 assert_eq!(decode_body(&encode_body(body)).as_ref(), Ok(body), "{name}");
             }
@@ -622,7 +638,14 @@ fn expected_states_are_well_formed() {
                 assert_eq!(head.entry.log(), *log, "{name}");
                 assert!(heads.contains(head), "{name}: {head:?} has not arrived");
             }
-            assert!(view.missing_ends.is_disjoint(&heads), "{name}");
+            // If a named entry has arrived, one before it has not.
+            for end in &view.missing_ends {
+                let mut hash = end.hash;
+                while let Some(prev) = before.get(&hash) {
+                    hash = *prev;
+                }
+                assert_ne!(hash, Hash32([0; 32]), "{name}: {end:?} is not missing");
+            }
             let has_cut = inputs.iter().any(|input| match input {
                 Input::Entry(_) => false,
                 Input::Cut(Cut::Device { device, .. }) => *device == log.0,
@@ -632,7 +655,11 @@ fn expected_states_are_well_formed() {
         }
         for (id, node) in &expected.nodes {
             assert_eq!(*id, node.id, "{name}");
-            assert_eq!(node.kind.is_some(), node.created.is_some(), "{name}");
+            let kind = id.kind().expect("the ID of a node");
+            assert_eq!(node.kind, node.created.map(|_| kind), "{name}");
+            if let Some((parent, _)) = node.place {
+                assert_eq!(parent.kind(), Some(NodeKind::Dir), "{name}");
+            }
             assert!(
                 node.versions.is_sorted_by(|a, b| a.order > b.order),
                 "{name}: {id:?}"
@@ -643,7 +670,7 @@ fn expected_states_are_well_formed() {
                     op: version.order.op,
                 };
                 assert_eq!(version.id, id, "{name}");
-                let is_folder = node.kind == Some(NodeKind::Dir);
+                let is_folder = kind == NodeKind::Dir;
                 assert_eq!(version.file.is_none(), is_folder, "{name}");
             }
         }

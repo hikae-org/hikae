@@ -2,24 +2,25 @@
 
 use crate::ids::{DeviceId, Hash32, NodeId, VersionId};
 use crate::limits::{
-    MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_NAME_BYTES, MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS,
-    SEGMENT_ROW_BYTES,
+    MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_LINK_TARGET_BYTES, MAX_NAME_BYTES,
+    MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES,
 };
 use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
 use crate::{WireError, proto};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
+    /// If a node has several, only the smallest one can give it a place.
     Create {
         node: NodeId,
         parent: NodeId,
         name: String,
-        kind: NodeKind,
     },
-    /// New content that replaces the versions in `base`.
+    /// New content of a file or a symbolic link. It replaces the versions in `base`.
     Put {
         node: NodeId,
         base: Vec<VersionId>,
+        /// For a symbolic link, a single chunk that holds its target.
         manifest: Manifest,
         mtime: Mtime,
         exec: bool,
@@ -60,6 +61,7 @@ pub enum Op {
     },
 }
 
+/// What a node is. [`NodeId::kind`] tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     File,
@@ -140,21 +142,10 @@ impl Op {
         use proto::op::Kind;
 
         let kind = match self {
-            Self::Create {
-                node,
-                parent,
-                name,
-                kind,
-            } => Kind::Create(proto::Create {
+            Self::Create { node, parent, name } => Kind::Create(proto::Create {
                 node: node.0.to_vec(),
                 parent: parent.0.to_vec(),
                 name: name.clone(),
-                kind: match kind {
-                    NodeKind::File => proto::NodeKind::File,
-                    NodeKind::Dir => proto::NodeKind::Dir,
-                    NodeKind::Symlink => proto::NodeKind::Symlink,
-                }
-                .into(),
             }),
             Self::Put {
                 node,
@@ -214,7 +205,7 @@ impl Op {
 /// The node an operation changes. The root of a folder never changes.
 fn changed_node(node: Slot<[u8; 16]>) -> Result<NodeId, WireError> {
     let node = NodeId(node.required()?);
-    if node == NodeId::ROOT {
+    if node == NodeId::ROOT || node.kind().is_none() {
         return Err(WireError::BadValue("node"));
     }
     Ok(node)
@@ -222,7 +213,7 @@ fn changed_node(node: Slot<[u8; 16]>) -> Result<NodeId, WireError> {
 
 fn parent_of(node: NodeId, parent: Slot<[u8; 16]>) -> Result<NodeId, WireError> {
     let parent = NodeId(parent.required()?);
-    if parent == node {
+    if parent == node || parent.kind() != Some(NodeKind::Dir) {
         return Err(WireError::BadValue("parent"));
     }
     Ok(parent)
@@ -232,14 +223,12 @@ fn decode_create(bytes: &[u8]) -> Result<Op, WireError> {
     let mut node = Slot::new("node");
     let mut parent = Slot::new("parent");
     let mut name = Slot::new("name");
-    let mut kind = Slot::new("kind");
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
             1 => node.scalar(field, Field::array)?,
             2 => parent.scalar(field, Field::array)?,
             3 => name.message(field, decode_name)?,
-            4 => kind.scalar(field, Field::u32)?,
             _ => return Err(field.unknown()),
         }
     }
@@ -248,12 +237,6 @@ fn decode_create(bytes: &[u8]) -> Result<Op, WireError> {
         node,
         parent: parent_of(node, parent)?,
         name: name.required()?,
-        kind: match kind.required_nonzero()? {
-            1 => NodeKind::File,
-            2 => NodeKind::Dir,
-            3 => NodeKind::Symlink,
-            _ => return Err(WireError::BadValue("kind")),
-        },
     })
 }
 
@@ -280,10 +263,19 @@ fn decode_put(bytes: &[u8]) -> Result<Op, WireError> {
         }
     }
     check_distinct(&base, "base", VersionId::clone)?;
+    let node = changed_node(node)?;
+    let manifest = manifest.required()?;
+    match node.kind() {
+        Some(NodeKind::Dir) => return Err(WireError::BadValue("node")),
+        Some(NodeKind::Symlink) if !manifest.is_link_target() => {
+            return Err(WireError::BadValue("manifest"));
+        }
+        _ => {}
+    }
     Ok(Op::Put {
-        node: changed_node(node)?,
+        node,
         base,
-        manifest: manifest.required()?,
+        manifest,
         mtime: Mtime {
             secs: secs.or_zero(),
             nanos: nanos.or_zero(),
@@ -436,6 +428,11 @@ fn decode_name(bytes: &[u8]) -> Result<String, WireError> {
 }
 
 impl Manifest {
+    fn is_link_target(&self) -> bool {
+        matches!(self, Self::Inline(chunks)
+            if matches!(chunks[..], [ChunkRef { len: 1..=MAX_LINK_TARGET_BYTES, .. }]))
+    }
+
     fn to_proto(&self) -> proto::put::Manifest {
         match self {
             Self::Inline(chunks) => proto::put::Manifest::Inline(proto::InlineManifest {

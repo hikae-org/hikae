@@ -25,7 +25,7 @@
 // - A varint with more bytes than its value needs, whether it is a number, a field key or
 //   a length. In other words, only a varint of one byte can end with a zero byte.
 // - A number outside the range stated for the field. It is never cut to fit. A bool
-//   is 0 or 1, and an enum has one of the listed values.
+//   is 0 or 1.
 // - Bytes of another length than stated.
 // - A list that names an item twice, where the list says "at most once".
 //
@@ -34,7 +34,7 @@
 // A number that is absent reads as zero, and a zero that is written means the same as
 // an absent number. A list that is absent is empty. "Required" means:
 //
-// - for a number or an enum, that it is present and not zero;
+// - for a number, that it is present and not zero;
 // - for bytes, a string or a message, that it is present. The value may be all zeros,
 //   and a message may be empty if none of its own fields is required.
 //
@@ -147,7 +147,8 @@
 //       A prev_hash that names an accepted entry of another log is wrong too, not missing.
 //     - The epoch is not lower than the one of the entry before it. Epochs are compared by
 //       number and then by hash, byte by byte from the first.
-//     If the entry before it is not accepted yet, keep the entry and wait.
+//     If the entry before it is not accepted yet, keep the entry and wait. This is the same if
+//     that entry belongs to another log, so a branch never leaves its log.
 //     An entry with the hash of an accepted one is a repeat and changes nothing, even if its
 //     signatures are different.
 //     An entry that passes is accepted. It stays in the log, whatever the next steps say.
@@ -252,7 +253,10 @@
 //
 // Vouching does not help a damaged or lost entry, or those after it, because they cannot
 // be applied. The author writes their changes once more in a new incarnation. If this
-// is not done when the log is closed, the user is told and can restore them.
+// is not done when the log is closed, the user is told and can restore them. Whoever writes
+// the changes again also names the lost versions in `base`. So does a device whose new content
+// of a node is equal to a lost version of it. This tells all devices that nothing is missing
+// any more. In all other cases a lost version is not named.
 //
 // How to close a log:
 //
@@ -264,8 +268,10 @@
 // A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
 // then on, it does not hold back checkpoints and cleaning up. The user does not see its bad
 // entries, unknown operations and lost earlier entries as errors any more, but can restore
-// the changes. An entry that waits for its `deps` or for an epoch secret is shown as
-// before.
+// the changes. This is so while every applied entry of the log is covered by at least one
+// record about it. If the log has gone on after that, these errors are shown again. To end
+// this, close the log again at the last applied entry of every branch. An entry that waits
+// for its `deps` or for an epoch secret is always shown.
 //
 // What else is different after a removal:
 //
@@ -274,9 +280,10 @@
 // - A Delete of the removed device has an effect only if at least one RemoveMember record
 //   covers its entry. While no RemoveMember record is here for this log, it is enough that
 //   the number of the entry is lower than the number of an entry of this log that such a
-//   record names and that is missing. CloseLog does not matter for any of this. Otherwise
-//   the Delete has no effect, even if another entry vouches for its entry. The user is told.
-//   If the user confirms the deletion, a device writes its own Delete.
+//   record names and that is not accepted here. CloseLog does not matter for any of this.
+//   Otherwise the Delete has no effect, even if another entry vouches for its entry. The user
+//   is told. If the user confirms the deletion, a device writes its own Delete. It names only
+//   the versions that the first one would have deleted.
 // - The same holds for an Unpin of the removed device. Until the user confirms it, the
 //   version stays pinned.
 //
@@ -345,9 +352,13 @@ message LogHead {
   bytes hash = 2; // hash of this entry, 32 bytes, required
 }
 
-// Every `node` is an ID of 16 random bytes. 16 zero bytes stand for the root of the
-// folder. The root can only be a `parent`: an operation whose `node` is the root is an
-// error.
+// Every `node` and every `parent` is the ID of a node: 15 random bytes and then its kind,
+// which is 1 for a file, 2 for a directory and 3 for a symbolic link. Any other last byte is
+// an error. The kind is a part of the ID, so no operation can turn a node into something else.
+//
+// 16 zero bytes stand for the root of the folder. The root is a directory, but it can only be
+// a `parent`: an operation whose `node` is the root is an error. A `parent` that is not a
+// directory is an error too.
 message Op {
   // Required.
   oneof kind {
@@ -363,23 +374,30 @@ message Op {
   }
 }
 
+// A new file, directory or symbolic link.
+//
+// Several operations can create one node. Only the first of them gives the node its place, and
+// only if no Move before it did. If this would put the node into itself, none of them gives a
+// place. Which operation comes first is not described in this file: the order of `ops` is only
+// a part of it.
+//
 // Names are 1 to 1024 bytes of UTF-8 without "/" and the zero byte. "." and ".." are
 // not allowed.
 message Create {
+  // An earlier draft had the kind of the node here. It is in the ID of the node.
+  reserved 4;
   bytes node = 1; // 16 bytes, required
   bytes parent = 2; // 16 bytes, not the same as `node`, required
   string name = 3; // required
-  NodeKind kind = 4; // required
 }
 
-enum NodeKind {
-  NODE_KIND_UNSPECIFIED = 0;
-  NODE_KIND_FILE = 1;
-  NODE_KIND_DIR = 2;
-  NODE_KIND_SYMLINK = 3;
-}
-
-// New content of a file.
+// New content of a file, or the target of a symbolic link. A `node` that is a directory is
+// an error.
+//
+// The manifest of a symbolic link has to be `inline` with exactly one chunk of 1 to 4095
+// bytes, which are the target. Anything else is an error. A target with a zero byte is found
+// only when the chunk is loaded. It is damaged content: it is never written to the disk, and
+// the user is told.
 message Put {
   // An earlier draft had a content ID here. It is computed from the manifest.
   reserved 3;
@@ -395,6 +413,8 @@ message Put {
   bool exec = 8;
 }
 
+// A new name and place of a node. It has no effect if it would put the node into itself. All
+// places count for this, also those of directories without a Create.
 message Move {
   bytes node = 1; // 16 bytes, required
   bytes parent = 2; // 16 bytes, not the same as `node`, required
@@ -444,8 +464,10 @@ message Unpin {
 // `base` and Pin.version name a version, and `pins` name a Pin. A version is a Put or a
 // Create of a directory. Every Create of a directory is a version of it.
 //
-// A VersionId that names an operation of another kind or on another node has no effect.
-// This is not an error, even if both operations are in the same entry.
+// A VersionId has an effect if it names an operation of the right kind, on the same node and
+// in an entry that is applied. That entry does not have to be in `deps` or before one that
+// is: whoever knows its hash has seen it. Any other VersionId has no effect. This is not an
+// error, even if both operations are in the same entry.
 message VersionId {
   // Hash of the entry, exactly 32 bytes. Absent if the operation is in the same entry as
   // this VersionId, because an entry cannot contain its own hash. Present but empty is

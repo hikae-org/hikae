@@ -78,7 +78,7 @@ fn longest_lists_stay_within_the_limit() {
             }],
         )
     };
-    let node = NodeId([4; 16]);
+    let node = NodeId([1; 16]);
     let deleted = |n| {
         let base = (0..n).map(version).collect();
         body(vec![], vec![Op::Delete { node, base }])

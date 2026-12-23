@@ -339,7 +339,28 @@ fn entries_that_others_reject_are_not_sealed() {
         node: NodeId([1; 16]),
         version: VersionId::SameEntry { op: 0 },
     }]);
+    let create = |node: u8, parent: u8| {
+        body(vec![Op::Create {
+            node: NodeId([node; 16]),
+            parent: NodeId([parent; 16]),
+            name: "a".into(),
+        }])
+    };
+    let put = |node: u8, len| {
+        body(vec![Op::Put {
+            node: NodeId([node; 16]),
+            base: vec![],
+            manifest: Manifest::Inline(vec![ChunkRef { id: SOME_HASH, len }]),
+            mtime: Mtime { secs: 0, nanos: 0 },
+            exec: false,
+        }])
+    };
     for (bad, error) in [
+        (create(4, 2), WireError::BadValue("node")),
+        (create(1, 4), WireError::BadValue("parent")),
+        (create(1, 3), WireError::BadValue("parent")),
+        (put(2, 1), WireError::BadValue("node")),
+        (put(3, 4096), WireError::BadValue("manifest")),
         (repeated, WireError::DuplicateItem("deps")),
         (body(vec![rename("..".into())]), WireError::BadName),
         (own_version, WireError::BadValue("version")),

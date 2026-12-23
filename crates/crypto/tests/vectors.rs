@@ -246,7 +246,8 @@ fn chain_error(place_error: &str) -> ChainError {
 /// version.
 fn every_operation() -> EntryBody {
     let node = NodeId([1; 16]);
-    let parent = NodeId([2; 16]);
+    let folder = NodeId([2; 16]);
+    let link = NodeId([3; 16]);
     let storage_node = DeviceId([0x5a; 32]);
     let pack_id = Hash32([0x9a; 32]);
     let head = |incarnation, seq, hash| LogHead {
@@ -266,13 +267,12 @@ fn every_operation() -> EntryBody {
         id: Hash32([id; 32]),
         len,
     };
-    let create = |parent, name: &str, kind| Op::Create {
+    let create = |node, parent, name: &str| Op::Create {
         node,
         parent,
         name: name.into(),
-        kind,
     };
-    let put = |base, manifest, secs, nanos, exec| Op::Put {
+    let put = |node, base, manifest, secs, nanos, exec| Op::Put {
         node,
         base,
         manifest,
@@ -284,11 +284,12 @@ fn every_operation() -> EntryBody {
         deps: vec![head(1, 4, 0xe1), head(u64::MAX, u64::MAX, 0xe2)],
         wall_time_ms: -1,
         ops: vec![
-            create(NodeId::ROOT, "фото", NodeKind::Dir),
-            create(parent, "link", NodeKind::Symlink),
-            create(parent, "a.txt", NodeKind::File),
-            put(vec![], Manifest::Inline(vec![]), 0, 0, false),
+            create(folder, NodeId::ROOT, "фото"),
+            create(link, folder, "link"),
+            create(node, folder, "a.txt"),
+            put(node, vec![], Manifest::Inline(vec![]), 0, 0, false),
             put(
+                node,
                 vec![other(0xb0, 0), other(0xb0, 999)],
                 Manifest::Inline(vec![chunk(0x11, 1), chunk(0x12, 4_194_304)]),
                 -1,
@@ -296,6 +297,7 @@ fn every_operation() -> EntryBody {
                 true,
             ),
             put(
+                node,
                 vec![here(4), other(0xb0, 4)],
                 Manifest::Segmented {
                     segments: segments.map(|(id, rows)| chunk(id, rows * 36)).to_vec(),
@@ -327,7 +329,7 @@ fn every_operation() -> EntryBody {
                 group: Hash32([0x6a; 32]),
             },
             Op::Pin {
-                node,
+                node: folder,
                 version: here(0),
             },
             Op::Pin {
@@ -336,8 +338,16 @@ fn every_operation() -> EntryBody {
             },
             Op::Unpin {
                 node,
-                pins: vec![here(11), other(0xb0, 0)],
+                pins: vec![here(12), other(0xb0, 0)],
             },
+            put(
+                link,
+                vec![],
+                Manifest::Inline(vec![chunk(0x18, 4095)]),
+                0,
+                0,
+                false,
+            ),
         ],
     }
 }
