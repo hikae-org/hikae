@@ -47,7 +47,8 @@
 //!   changes. If the log is its own, it goes on in a new incarnation.
 //! - No checkpoint is made and nothing is cleaned up until the log is closed. If the entry
 //!   counts and has an unknown field or operation, this lasts until the program is updated and
-//!   can read it, even if the log is closed. The user sees the error all this time.
+//!   can read it, even if the log is closed. All this time the user is told which
+//!   entry holds this back.
 //!
 //! Once the entries named in the removal of a device are here, nothing in its logs can make
 //! other logs wait, not even an unknown operation.

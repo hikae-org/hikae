@@ -188,7 +188,7 @@
 // - No checkpoint is made and nothing is cleaned up until the log is closed. If the entry
 //   counts and has an unknown field or operation, closing the log is not enough: this lasts
 //   until the program is updated and can read the entry, because it is not known which
-//   chunks the entry needs. The user sees the error all this time.
+//   chunks the entry needs. All this time the user is told which entry holds this back.
 //
 //
 // FORKS
@@ -279,7 +279,8 @@
 //
 // Closing a log also does not allow cleaning up while an entry that counts there waits for an
 // epoch secret or for an update. No checkpoint is made and nothing is cleaned up until the entry
-// is read, because it is not known which chunks it needs.
+// is read, because it is not known which chunks it needs. The user is told which entry it is,
+// even if its log does not show it as a stop.
 //
 // What else is different after a removal:
 //
