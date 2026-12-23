@@ -21,5 +21,9 @@ wire.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 
+[[test]]
+name = "reference"
+required-features = ["reference"]
+
 [lints]
 workspace = true
