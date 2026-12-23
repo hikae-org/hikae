@@ -1183,7 +1183,7 @@ fn check_arrivals(table: &Table) {
 ///
 /// The only exception is a circle: links and replacements lead from the seen entry to the one that
 /// named it. That is the later entry or one before it on its branch. If several of them named it,
-/// they are all in the circle. See [`later_entry_has_a_later_time_in_a_circle`]. Without a fork,
+/// they are all in the circle. See [`circle_can_hide_who_was_later`]. Without a fork,
 /// there are no circles at all.
 #[test]
 fn later_entry_has_a_later_time() {
@@ -1270,7 +1270,7 @@ fn circle_with_one_replacement() -> Vec<Item> {
 /// missing, and Y:2 follows Y:1b. The same four entries arrive and name the same places. But X:1
 /// comes after Y:1b, and Y:1b after B:1, so there the name from X:1 is the right one.
 #[test]
-fn later_entry_has_a_later_time_in_a_circle() {
+fn circle_can_hide_who_was_later() {
     let list = items(&[
         (0, None, &[]),
         (1, None, &[]),
