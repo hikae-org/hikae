@@ -1,27 +1,29 @@
 //! Checks an end state against the history itself.
 //!
 //! Neither check computes the state. They ask what must never happen: that a change is gone and
-//! nobody is told, and that a removed device gets something in that no honest device had.
+//! nobody is told, and that a removed device gets something in that no honest device had applied.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Cut, End, Entry, Input};
+use model::input::{Content, Cut, End, Entry, Input, LogId};
 use model::snapshot::{Notice, OpId, Snapshot};
 use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
 use crate::deliver::{entries, received};
 use crate::generate::{Event, Run};
 
-/// The versions that are neither in the state nor closed, and about which the user is not told
-/// either.
+/// The changes that are gone although the user is not told and nobody has decided about them.
 ///
-/// `end` is the state of a device that was not removed, at the end of the history. Only versions
-/// in readable entries count that such a device has. Every operation that creates a folder is a
-/// version of it. It is not enough that equal contents are there: a version has to be named.
+/// `end` is the state of a device that was not removed, at the end of the history. Only readable
+/// entries count that such a device has.
 ///
-/// The versions of a chain that does not act are nobody's loss either if the chain has closed
-/// them itself. This has to be so in every chain that they belong to. The message about a chain
-/// ends when all of its contents are closed, and then its folders are not lost either.
+/// - If an entry acts, its versions have to be in the state, or an operation on the same node in an
+///   acting entry has to name them. Every `Create` of a folder is a version. It is not enough that
+///   equal contents are there. If the entry has a deletion or an unpinning that has no effect, the
+///   user has to be asked about it, whether the entry is settled or not.
+/// - If an entry does not act, but has changes, somebody has to have settled it, or there is a
+///   message about it, or its branch shows a stop. An entry in a wrong place is told about
+///   elsewhere, but this says nothing about those after it.
 pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
     let removed = run.story.removed();
     let left = run.devices().into_iter().filter(|id| !removed.contains(id));
@@ -32,29 +34,40 @@ pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
     let known = Known::new(&inputs);
     let acting = known.acting(end);
     let closed = known.closed(&acting, end);
-    let chains = known.chains(&acting);
+    let settled = known.settled(&acting);
 
     let mut lost = Vec::new();
     for entry in known.entries.values() {
+        if !acting.contains(&entry.hash) {
+            let is_explained = settled.contains(&entry.hash)
+                || known.refused.contains(&entry.hash)
+                || known.is_reported(entry, end);
+            if !is_explained {
+                let changes = ops(entry).filter(|(_, op)| is_change(op));
+                lost.extend(changes.map(|(id, _)| id));
+            }
+            continue;
+        }
+        let may_delete = known.may_delete(entry);
         for (id, change) in ops(entry) {
-            let (node, is_folder) = match change {
-                Op::Put { node, .. } => (*node, false),
-                Op::Create { node, .. } if node.kind() == Some(NodeKind::Dir) => (*node, true),
-                _ => continue,
-            };
-            let is_safe = if closed.contains(&(node, id)) {
-                true
-            } else if acting.contains(&entry.hash) {
-                is_open(end, node, id)
-            } else {
-                known.is_reported(entry, end)
-                    || chains
-                        .iter()
-                        .filter(|chain| chain.entries.contains(&entry.hash))
-                        .all(|chain| match is_folder {
-                            true => chain.is_over(&closed),
-                            false => chain.closed.contains(&(node, id)),
-                        })
+            let is_there =
+                |node, version| closed.contains(&(node, version)) || is_open(end, node, version);
+            let is_safe = match change {
+                Op::Put { node, .. } => is_there(*node, id),
+                Op::Create { node, .. } if node.kind() == Some(NodeKind::Dir) => {
+                    is_there(*node, id)
+                }
+                Op::Delete { .. } if !may_delete => {
+                    let mut waiting = named_by(id, change);
+                    end.notices.contains(&Notice::UnconfirmedDelete(id))
+                        || !waiting.any(|(node, version)| is_open(end, node, version))
+                }
+                Op::Unpin { .. } if !may_delete => {
+                    let mut waiting = named_by(id, change);
+                    end.notices.contains(&Notice::UnconfirmedUnpin(id))
+                        || !waiting.any(|(node, pin)| is_pinned(end, node, pin))
+                }
+                _ => true,
             };
             if !is_safe {
                 lost.push(id);
@@ -62,6 +75,19 @@ pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
         }
     }
     lost
+}
+
+/// Whether the operation changes something for the user.
+fn is_change(op: &Op) -> bool {
+    match op {
+        Op::Create { .. }
+        | Op::Put { .. }
+        | Op::Move { .. }
+        | Op::Delete { .. }
+        | Op::Pin { .. }
+        | Op::Unpin { .. } => true,
+        Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => false,
+    }
 }
 
 fn is_open(end: &Snapshot, node: NodeId, id: OpId) -> bool {
@@ -72,30 +98,19 @@ fn is_open(end: &Snapshot, node: NodeId, id: OpId) -> bool {
         .any(|version| version.id == id)
 }
 
-/// The entries and removals that somebody has.
+fn is_pinned(end: &Snapshot, node: NodeId, pin: OpId) -> bool {
+    let mut pins = end.pins.get(&node).into_iter().flatten();
+    pins.any(|(id, _)| *id == pin)
+}
+
+/// The entries and cuts that somebody has.
 struct Known<'a> {
     entries: BTreeMap<Hash32, &'a Entry>,
     accepted: BTreeSet<Hash32>,
     /// In a wrong place. For the rules, these do not exist.
     refused: BTreeSet<Hash32>,
     removals: Vec<(DeviceId, &'a BTreeMap<u64, BTreeSet<End>>)>,
-}
-
-/// The end of a branch that does not act, back to the last acting entry or to a missing one.
-struct Chain {
-    entries: BTreeSet<Hash32>,
-    contents: BTreeSet<(NodeId, OpId)>,
-    /// What its own operations close.
-    closed: BTreeSet<(NodeId, OpId)>,
-}
-
-impl Chain {
-    /// Whether nobody has to be told about the chain, as all of its contents are closed.
-    fn is_over(&self, closed: &BTreeSet<(NodeId, OpId)>) -> bool {
-        let mut contents = self.contents.iter();
-        !self.contents.is_empty()
-            && contents.all(|one| self.closed.contains(one) || closed.contains(one))
-    }
+    closings: Vec<(LogId, Option<End>)>,
 }
 
 impl<'a> Known<'a> {
@@ -104,11 +119,16 @@ impl<'a> Known<'a> {
             Input::Cut(Cut::Device { device, logs }) => Some((*device, logs)),
             _ => None,
         });
+        let closings = inputs.iter().filter_map(|input| match input {
+            Input::Cut(Cut::Log { log, end }) => Some((*log, *end)),
+            _ => None,
+        });
         let mut known = Self {
             entries: entries(inputs),
             accepted: BTreeSet::new(),
             refused: BTreeSet::new(),
             removals: removals.collect(),
+            closings: closings.collect(),
         };
         loop {
             let before = known.accepted.len() + known.refused.len();
@@ -203,7 +223,6 @@ impl<'a> Known<'a> {
         if removals.is_empty() || removals.iter().any(|ends| self.covers(ends, entry)) {
             return true;
         }
-        let is_here = |ends: &Vec<(u64, Option<&Entry>)>| ends.iter().all(|(_, end)| end.is_some());
         let mut ends = removals.iter().flatten();
         !removals.iter().any(is_here) && ends.any(|(seq, end)| end.is_none() && entry.at.seq < *seq)
     }
@@ -216,46 +235,86 @@ impl<'a> Known<'a> {
             for (id, change) in ops(entry) {
                 let is_unconfirmed = matches!(change, Op::Delete { .. })
                     && (!may_delete || end.notices.contains(&Notice::UnconfirmedDelete(id)));
-                if !is_unconfirmed {
-                    closed.extend(closed_by(id, change));
+                let closes = matches!(change, Op::Put { .. } | Op::Delete { .. });
+                if closes && !is_unconfirmed {
+                    closed.extend(named_by(id, change));
                 }
             }
         }
         closed
     }
 
-    /// All chains, whether anybody is told about them or not.
-    fn chains(&self, acting: &BTreeSet<Hash32>) -> Vec<Chain> {
-        let is_readable = |entry: &&Entry| matches!(entry.content, Content::Opened(_));
-        let is_stopped =
-            |entry: &&Entry| !acting.contains(&entry.hash) && !self.refused.contains(&entry.hash);
-        let back = |last: &Entry| self.branch(last.hash).take_while(is_stopped);
-        let readable = self
-            .entries
-            .values()
-            .copied()
-            .filter(is_readable)
-            .filter(is_stopped);
-        let readable: Vec<&Entry> = readable.collect();
-        let followed: BTreeSet<Hash32> = readable
-            .iter()
-            .flat_map(|last| back(last).skip(1))
+    /// What the acting entries of devices settle that are still members. The entries that a
+    /// `Settle` names are counted back from the last one, whether they can be read or not.
+    fn settled(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<Hash32> {
+        let mut settled = BTreeSet::new();
+        for entry in acting.iter().map(|hash| self.entries[hash]) {
+            if self.is_removed(entry.at.device) {
+                continue;
+            }
+            for (_, op) in ops(entry) {
+                let Op::Settle { last, count } = op else {
+                    continue;
+                };
+                // It does not have to be accepted: an entry before it may be missing.
+                let is_real = self.entries.get(&last.hash).map(|entry| entry.head()) == Some(*last)
+                    && !self.refused.contains(&last.hash);
+                if is_real {
+                    let named = self.branch(last.hash).take(*count as usize);
+                    settled.extend(named.map(|entry| entry.hash));
+                }
+            }
+        }
+        settled
+    }
+
+    fn is_removed(&self, device: DeviceId) -> bool {
+        self.removals.iter().any(|(removed, _)| *removed == device)
+    }
+
+    /// The entries that a device which has just this has applied.
+    fn applied(&self) -> BTreeSet<Hash32> {
+        let members = self.entries.values().copied();
+        let members = members.filter(|entry| !self.is_removed(entry.at.device));
+        let vouched: BTreeSet<Hash32> = members
+            .flat_map(|entry| self.vouched_by(entry))
             .map(|entry| entry.hash)
             .collect();
-        let ends = readable.iter().filter(|e| !followed.contains(&e.hash));
-        ends.map(|last| {
-            let changes = || back(last).flat_map(ops);
-            let contents = changes().filter_map(|(id, op)| match op {
-                Op::Put { node, .. } => Some((*node, id)),
-                _ => None,
-            });
-            Chain {
-                entries: back(last).map(|entry| entry.hash).collect(),
-                contents: contents.collect(),
-                closed: changes().flat_map(|(id, op)| closed_by(id, op)).collect(),
+        let counting = self.accepted.iter().map(|hash| self.entries[hash]);
+        let counting: Vec<&Entry> = counting
+            .filter(|entry| matches!(entry.content, Content::Opened(_)))
+            .filter(|entry| vouched.contains(&entry.hash) || self.is_kept(entry))
+            .collect();
+        let mut applied: BTreeSet<Hash32> = BTreeSet::new();
+        loop {
+            let before = applied.len();
+            for entry in &counting {
+                let follows = entry.at.seq == 1 || applied.contains(&entry.prev_hash);
+                let has = |dep: &LogHead| {
+                    let named = self.named(dep);
+                    named.is_some_and(|named| applied.contains(&named.hash))
+                        || self.has_an_end(&dep.entry)
+                };
+                if follows && deps(entry).iter().all(has) {
+                    applied.insert(entry.hash);
+                }
             }
-        })
-        .collect()
+            if applied.len() == before {
+                return applied;
+            }
+        }
+    }
+
+    /// Whether nothing waits for the entries of this log, because one of its ends is here.
+    fn has_an_end(&self, at: &EntryRef) -> bool {
+        let mut closings = self.closings.iter().filter(|(log, _)| *log == at.log());
+        self.removals_of(at).any(|ends| is_here(&ends))
+            || closings.any(|(_, end)| {
+                end.is_none_or(|End { seq, hash }| {
+                    let entry = EntryRef { seq, ..*at };
+                    self.named(&LogHead { entry, hash }).is_some()
+                })
+            })
     }
 
     /// Whether the user learns that this entry does not act.
@@ -266,15 +325,8 @@ impl<'a> Known<'a> {
             Notice::Recoverable(last) => self.branch(last.hash).any(|e| e.hash == entry.hash),
             _ => false,
         });
-        // The rest of the branch waits with the entry that has stopped. The user also sees an
-        // entry in a wrong place, but not in the state.
-        let is_refused = |entry: &Entry| {
-            self.refused.contains(&entry.hash) || self.refused.contains(&entry.prev_hash)
-        };
-        is_offered
-            || self
-                .branch(entry.hash)
-                .any(|entry| stops(entry) || is_refused(entry))
+        // The rest of the branch waits with the entry that has stopped.
+        is_offered || self.branch(entry.hash).any(stops)
     }
 
     /// Whether the entry and all before it can be read.
@@ -291,6 +343,11 @@ impl<'a> Known<'a> {
             .filter_map(|dep| self.named(dep))
             .flat_map(|named| self.branch(named.hash))
     }
+}
+
+/// Whether all entries that a removal names in a log are accepted here.
+fn is_here(ends: &Vec<(u64, Option<&Entry>)>) -> bool {
+    ends.iter().all(|(_, end)| end.is_some())
 }
 
 fn deps(entry: &Entry) -> &[LogHead] {
@@ -310,10 +367,12 @@ fn ops(entry: &Entry) -> impl Iterator<Item = (OpId, &Op)> {
     ids.zip(ops)
 }
 
-/// What the operation closes if it has an effect, each with the node it is about.
-fn closed_by(id: OpId, op: &Op) -> impl Iterator<Item = (NodeId, OpId)> {
+/// The versions or pins that the operation takes away if it has an effect, each with the node it is
+/// about.
+fn named_by(id: OpId, op: &Op) -> impl Iterator<Item = (NodeId, OpId)> {
     let (node, base) = match op {
         Op::Put { node, base, .. } | Op::Delete { node, base } => (*node, &base[..]),
+        Op::Unpin { node, pins } => (*node, &pins[..]),
         _ => (NodeId::ROOT, &[][..]),
     };
     base.iter().map(move |version| match *version {
@@ -326,7 +385,7 @@ fn closed_by(id: OpId, op: &Op) -> impl Iterator<Item = (NodeId, OpId)> {
 ///
 /// `end` is the state of a device that was not removed, at the end of the history. An entry is
 /// fine if all removals of its device cover it, as far as the devices know that are left.
-/// Otherwise some honest device must have had it at a moment when it counted there:
+/// Otherwise some honest device must have applied it at one of these moments:
 ///
 /// - The device did not know of a removal of the author, or all removals that it knew covered the
 ///   entry.
@@ -336,7 +395,7 @@ fn closed_by(id: OpId, op: &Op) -> impl Iterator<Item = (NodeId, OpId)> {
 /// Honest devices only name what acts for them. So if one of them vouches for an entry, this has
 /// to be true for it or for another honest device before it, and vouching itself is not a reason.
 ///
-/// Whether the entry waited for something else at that moment is not checked.
+/// It is not enough that the device had the entry: if this one still waited, it was not applied.
 pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
     let inputs = run.story.numbered();
     let removed = run.story.removed();
@@ -363,23 +422,21 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
             }
             let had = received(&inputs, &events[..count]);
             let had = Known::new(&had);
-            suspects.retain(|entry| !had_a_reason(&run.stolen, &had, entry));
+            let applied = had.applied();
+            suspects.retain(|entry| {
+                !applied.contains(&entry.hash) || !had_a_reason(&run.stolen, &had, entry)
+            });
         }
     }
     suspects.into_iter().map(Entry::head).collect()
 }
 
+/// Whether an entry that a device has applied is there because of its author, or of a thief.
 fn had_a_reason(stolen: &BTreeSet<DeviceId>, had: &Known, entry: &Entry) -> bool {
-    // Without everything before it, the device could not apply the entry.
-    if !had.accepted.contains(&entry.hash) || !had.can_be_read(entry) {
-        return false;
-    }
     if had.is_kept(entry) {
         return true;
     }
-    let is_member = |device: DeviceId| {
-        stolen.contains(&device) && !had.removals.iter().any(|(removed, _)| *removed == device)
-    };
+    let is_member = |device: DeviceId| stolen.contains(&device) && !had.is_removed(device);
     let members = had
         .entries
         .values()
