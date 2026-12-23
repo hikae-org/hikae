@@ -158,6 +158,14 @@ pub fn all() -> Vec<Scenario> {
         vouched_edit_counts(),
         removed_voucher_does_not_count(),
         removed_voucher_is_replaced_by_another(),
+        count_includes_entries_without_operations(),
+        one_change_of_a_file_is_enough(),
+        removal_closes_the_log_too(),
+        everything_after_a_missing_entry_is_lost(),
+        last_settled_entry_may_be_locked(),
+        entry_without_operations_does_not_split_a_chain(),
+        waiting_entry_is_not_lost(),
+        question_stays_until_every_pin_is_gone(),
     ]
 }
 
@@ -2809,4 +2817,130 @@ fn removed_voucher_is_replaced_by_another() -> Scenario {
     e.closed(Y, &[y1]);
     e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
     e.done("removed_voucher_is_replaced_by_another")
+}
+
+/// B:1 settles X:3 and X:2, although X:2 has nothing to restore. So X:1 is still reported.
+fn count_includes_entries_without_operations() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x3, 2)]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("count_includes_entries_without_operations")
+}
+
+/// An `Ack` cannot be restored, but the rename next to it can.
+fn one_change_of_a_file_is_enough() -> Scenario {
+    let (mut s, a1) = start();
+    let ack = Op::Ack {
+        group: Hash32([1; 32]),
+    };
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt"), ack]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("one_change_of_a_file_is_enough")
+}
+
+/// The removal covers X:3, but X:3 cannot act after the damaged X:2. X is closed, so the user sees
+/// what is lost and not where the log has stopped.
+fn removal_closes_the_log_too() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.unreadable(X, Some(x1), Content::Damaged);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
+    s.cut_device(X.0, &[x3]);
+
+    let mut e = only_an_empty_x1(&s, a1, x1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("removal_closes_the_log_too")
+}
+
+/// X:2 is not the only one that cannot act without X:1. Nobody removed X.
+fn everything_after_a_missing_entry_is_lost() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
+    s.lose(x1);
+    s.cut_log(X, None);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("everything_after_a_missing_entry_is_lost")
+}
+
+/// The author of B:1 could read X:2.
+fn last_settled_entry_may_be_locked() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.unreadable(X, Some(x1), Content::Locked);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2, 2)]);
+    s.cut_device(X.0, &[]);
+
+    let e = only_the_start_and_b1(&s, a1, b1);
+    e.done_in_any_order("last_settled_entry_may_be_locked")
+}
+
+fn entry_without_operations_does_not_split_a_chain() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("entry_without_operations_does_not_split_a_chain")
+}
+
+/// X:1 counts and will act once C:1 is here.
+fn waiting_entry_is_not_lost() -> Scenario {
+    let (mut s, a1) = start();
+    let c1 = s.write(C, None, &[], vec![]);
+    let x1 = s.write(X, None, &[a1, c1], vec![rename(F, ROOT, "b.txt")]);
+    s.lose(c1);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = only_the_start(&s, a1);
+    e.closed(X, &[]);
+    let missing = e.head(c1);
+    e.stop(x1, Stop::Dependencies(BTreeSet::from([missing])));
+    e.done("waiting_entry_is_not_lost")
+}
+
+/// B:1 vouches for X:1 and removes only one of the two pins that X:1 names. The user is still asked
+/// about the other one.
+fn question_stays_until_every_pin_is_gone() -> Scenario {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let a3 = s.write(A, Some(a2), &[], vec![pin(F, version(a1, 1))]);
+    let both = Op::Unpin {
+        node: F,
+        pins: vec![version(a2, 0), version(a3, 0)],
+    };
+    let x1 = s.write(X, None, &[a3], vec![both]);
+    let b1 = s.write(B, None, &[a3, x1], vec![unpin(F, version(a2, 0))]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2), (a3, 3), (x1, 4), (b1, 5)]);
+    e.log(A, &[a3]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let pinned = (e.id(a3, 0), e.id(a1, 1));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    let waiting = e.id(x1, 0);
+    e.notice(Notice::UnconfirmedUnpin(waiting));
+    e.done("question_stays_until_every_pin_is_gone")
 }
