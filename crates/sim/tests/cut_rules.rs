@@ -6,7 +6,7 @@
 //! from a few functions that are written from the specification for such masks, not from the
 //! reference.
 //!
-//! The ignored tests take minutes. To run them:
+//! The ignored tests take long. To run them:
 //! `cargo test --release -p hikae-sim --test cut_rules large -- --ignored`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,7 +147,8 @@ struct Space {
 
 impl Space {
     /// Calls `visit` for every history with exactly this many entries. Smaller ones appear when
-    /// some entries are missing.
+    /// some entries are missing. Some histories come more than once, with their entries in another
+    /// order.
     ///
     /// An entry can follow any earlier one of its log, so all forks are here. Of each other log, it
     /// names nothing, one entry, or two on different branches. Names that would add nothing,
@@ -835,7 +836,10 @@ fn cut_lists(history: &History, most: usize) -> Vec<Vec<SmallCut>> {
 
 /// An entry acts if it counts, can be read, follows an acting entry or none, and waits for nothing.
 /// It waits for a named entry that does not act, as long as no cut of the log of that entry is
-/// here.
+/// here. Nothing else is shown as waiting.
+///
+/// Other tests ask the reference what acts and what waits. They call this first, so that a wrong
+/// answer cannot make them skip something.
 fn check_what_acts(history: &History, here: Set, cuts: &[SmallCut], state: &State) {
     let counted = history.counted(here, cuts);
     for entry in members(here) {
@@ -848,16 +852,12 @@ fn check_what_acts(history: &History, here: Set, cuts: &[SmallCut], state: &Stat
             .fold(0, |set, named| set | one(named));
         let acts = has(state.acting, entry);
         assert_eq!(acts, can_act && awaited == 0, "{}", what());
-        if can_act && awaited != 0 {
-            let stops = &state.snapshot.logs[&history.logs[log]].stops;
-            let expected = Stop::Dependencies(history.heads(awaited));
-            assert_eq!(
-                stops.get(&history.head(entry)),
-                Some(&expected),
-                "{}",
-                what()
-            );
-        }
+        let view = state.snapshot.logs.get(&history.logs[log]);
+        let stop = view.and_then(|view| view.stops.get(&history.head(entry)));
+        let stop = stop.filter(|stop| matches!(stop, Stop::Dependencies(_)));
+        let expected = Stop::Dependencies(history.heads(awaited));
+        let expected = (can_act && awaited != 0).then_some(&expected);
+        assert_eq!(stop, expected, "{}", what());
     }
 }
 
@@ -939,11 +939,9 @@ fn removals_intersect() {
                 });
                 let what = || history.describe(here, &list);
                 assert_eq!(state.acting & !covered, 0, "{}", what());
-                // Some can still wait for another log of the device.
-                let stops = state.snapshot.logs.values().map(|log| log.stops.len());
-                if stops.sum::<usize>() == 0 {
-                    assert_eq!(state.acting, covered, "{}", what());
-                }
+                // Some can still wait for another log of the device. All others act.
+                assert_eq!(history.counted(here, &list), covered, "{}", what());
+                check_what_acts(&history, here, &list, &state);
                 let mut reversed = history.receive(here, &list);
                 reversed.reverse();
                 assert_eq!(run(&reversed), state.snapshot, "{}", what());
@@ -961,6 +959,7 @@ fn closing_changes_only_waiting() {
             let history = History::new(logs, items, own_files);
             for mut cuts in cut_lists(&history, 1) {
                 let before = Table::new(&history, &cuts);
+                before.check_what_acts();
                 let is_waiting: Vec<bool> = before.states.iter().map(State::is_waiting).collect();
                 let acting: Vec<Set> = before.states.iter().map(|state| state.acting).collect();
                 for log in 0..logs.len() {
@@ -1034,33 +1033,55 @@ fn check_uncounted(history: &History, cuts: &[SmallCut]) {
 fn misplaced_entry_changes_nothing() {
     let logs: &[LogId] = &[X, B, C];
     small(logs, 3).each_in_parallel(|items| {
-        for wrong in 0..items.len() {
-            for mistake in 0..4 {
-                let Some(history) = with_mistake(logs, items, wrong, mistake) else {
-                    continue;
-                };
-                for cuts in cut_lists(&history, 1) {
-                    for here in subsets(history.all() & !one(wrong)) {
-                        let inputs = history.receive(here | one(wrong), &cuts);
-                        // As long as the entry before it is missing, nobody knows that it is wrong.
-                        if !rejected(&inputs).contains_key(&history.head(wrong)) {
-                            continue;
-                        }
-                        assert_eq!(
-                            run(&inputs),
-                            run(&history.receive(here, &cuts)),
-                            "#{wrong} is in a wrong place: {}",
-                            history.describe(here, &cuts)
-                        );
+        for (wrong, mistake) in (0..items.len()).flat_map(|w| MISTAKES.map(|m| (w, m))) {
+            let Some(history) = with_mistake(logs, items, wrong, mistake) else {
+                continue;
+            };
+            let prev = history.items[wrong].prev;
+            // The number 1 and a previous entry do not go together, and this is seen at once.
+            let is_seen_at_once = prev.is_none() || matches!(mistake, Mistake::FirstNumber);
+            for cuts in cut_lists(&history, 1) {
+                for here in subsets(history.all() & !one(wrong)) {
+                    let inputs = history.receive(here | one(wrong), &cuts);
+                    // All else needs the entry before it. As long as this is not accepted,
+                    // nobody knows that the place is wrong.
+                    let is_known = is_seen_at_once
+                        || prev.is_some_and(|prev| has(history.accepted(here), prev));
+                    let what = || format!("#{wrong} {mistake:?} {}", history.describe(here, &cuts));
+                    if is_known {
+                        let without = run(&history.receive(here, &cuts));
+                        assert_eq!(run(&inputs), without, "{}", what());
                     }
+                    let refused = rejected(&inputs);
+                    let is_refused = refused.contains_key(&history.head(wrong));
+                    assert_eq!(is_refused, is_known, "{}", what());
                 }
             }
         }
     });
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Mistake {
+    /// The number does not fit the entry before it, or a first entry has a later number.
+    Number,
+    /// An entry with the number 1 after another one.
+    FirstNumber,
+    /// The epoch is older than that of the entry before it.
+    Epoch,
+    /// The entry before it is in another log.
+    OtherLog,
+}
+
+const MISTAKES: [Mistake; 4] = [
+    Mistake::Number,
+    Mistake::FirstNumber,
+    Mistake::Epoch,
+    Mistake::OtherLog,
+];
+
 /// `None` if the entry cannot have this mistake.
-fn with_mistake(logs: &[LogId], items: &[Item], wrong: usize, mistake: usize) -> Option<History> {
+fn with_mistake(logs: &[LogId], items: &[Item], wrong: usize, mistake: Mistake) -> Option<History> {
     let epoch = |number| EpochId {
         number,
         hash: Hash32([7; 32]),
@@ -1069,19 +1090,15 @@ fn with_mistake(logs: &[LogId], items: &[Item], wrong: usize, mistake: usize) ->
     let prev = items[wrong].prev;
     let number = history.entries[wrong].at.seq;
     match (mistake, prev) {
-        // The number does not fit the entry before it, or a first entry has a later number.
-        (0, _) => history.story.set_number(StepNo(wrong), number + 1),
-        // An entry with the number 1 after another one.
-        (1, Some(_)) => history.story.set_number(StepNo(wrong), 1),
-        // The epoch is older than that of the entry before it.
-        (2, Some(_)) => {
+        (Mistake::Number, _) => history.story.set_number(StepNo(wrong), number + 1),
+        (Mistake::FirstNumber, Some(_)) => history.story.set_number(StepNo(wrong), 1),
+        (Mistake::Epoch, Some(_)) => {
             for first in (0..items.len()).filter(|entry| items[*entry].prev.is_none()) {
                 history.story.set_epoch(StepNo(first), epoch(5));
             }
             history.story.set_epoch(StepNo(wrong), epoch(4));
         }
-        // The entry before it is in another log.
-        (3, None) => {
+        (Mistake::OtherLog, None) => {
             let other = (0..wrong).find(|entry| {
                 let item = items[*entry];
                 item.log != items[wrong].log
@@ -1134,7 +1151,9 @@ fn arrived_entry_cancels_nothing() {
         small(logs, 3).each_in_parallel(|items| {
             let mut history = History::new(logs, items, |entry| edits(items, entry, DELETIONS));
             for cuts in cut_lists(&history, 2) {
-                check_arrivals(&Table::new(&history, &cuts));
+                let table = Table::new(&history, &cuts);
+                table.check_what_acts();
+                check_arrivals(&table);
             }
             for cuts in cut_lists(&history, 1) {
                 let opened = Table::new(&history, &cuts);
@@ -1150,10 +1169,38 @@ fn arrived_entry_cancels_nothing() {
             }
         });
     }
+
+    // B:1 writes the file, X:1a deletes it, and B:2 vouches for X:1a. The removal of X names X:2b,
+    // which is missing, so the smaller number of X:1a is enough. Once X:2b arrives, it is on
+    // another branch, and the version of B:1 is back.
+    let list = items(&[
+        (1, None, &[]),
+        (0, None, &[]),
+        (0, None, &[0]),
+        (0, Some(1), &[]),
+        (1, Some(0), &[2]),
+    ]);
+    let history = History::new(&[X, B], &list, |entry| edits(&list, entry, DELETIONS));
+    let end = 3;
+    let cuts = [history.removal(X.0, one(end))];
+    let version = |entry: usize| OpId {
+        entry: history.entries[entry].hash,
+        op: 0,
+    };
+    let before = history.state(history.all() & !one(end), &cuts);
+    assert_eq!(before.acting, one(0) | one(2) | one(4));
+    assert_eq!(before.open_versions(), BTreeSet::from([version(4)]));
+    let after = history.state(history.all(), &cuts);
+    assert_eq!(after.acting, history.all());
+    let all = BTreeSet::from([version(0), version(end), version(4)]);
+    assert_eq!(after.open_versions(), all);
+    assert!(check_arrivals(&Table::new(&history, &cuts)) > 0);
 }
 
-fn check_arrivals(table: &Table) {
+/// Returns how often a `Delete` that was allowed by its number alone lost its effect.
+fn check_arrivals(table: &Table) -> u64 {
     let history = table.history;
+    let mut lost_effect = 0;
     for (here, state) in table.each() {
         for new in members(history.all() & !here) {
             let later_here = here | one(new);
@@ -1173,9 +1220,11 @@ fn check_arrivals(table: &Table) {
                         && !history.may_delete(entry, later_here, table.cuts)
                 });
                 assert!(deleted_by_number, "{}", what());
+                lost_effect += 1;
             }
         }
     }
+    lost_effect
 }
 
 /// If the author of an entry had seen another one and both act, the entry has a larger time. This
@@ -1207,6 +1256,7 @@ fn later_entry_has_a_later_time() {
 
 fn check_times(table: &Table) {
     let history = table.history;
+    table.check_what_acts();
     let has_fork = history.has_fork();
     for (here, state) in table.each() {
         let (times, reached) = history.times(state.acting);
@@ -1411,8 +1461,9 @@ fn active_versions_do_not_depend_on_time() {
                     check_versions(&history, &after, all, &cuts);
                     let has_unconfirmed =
                         members(after.acting).any(|entry| !history.may_delete(entry, all, &cuts));
-                    if (before.acting ^ after.acting) & !empty == 0 && !has_unconfirmed {
-                        compared.fetch_add(1, Ordering::Relaxed);
+                    let changed = before.acting ^ after.acting;
+                    if changed & !empty == 0 && !has_unconfirmed {
+                        compared.fetch_add(u64::from(changed != 0), Ordering::Relaxed);
                         assert_eq!(
                             before.open_versions(),
                             after.open_versions(),
@@ -1430,6 +1481,7 @@ fn active_versions_do_not_depend_on_time() {
 /// A version is there if its entry acts and no acting operation names it. A name from an entry that
 /// does not act closes nothing, and a name of a version that does not act closes nothing instead.
 fn check_versions(history: &History, state: &State, here: Set, cuts: &[SmallCut]) {
+    check_what_acts(history, here, cuts, state);
     let mut open = BTreeSet::new();
     for (entry, op) in members(state.acting).flat_map(|entry| history.ops(entry)) {
         if matches!(op, Op::Put { .. }) {
@@ -1535,9 +1587,10 @@ impl World {
 
     fn acting(&self, device: usize) -> Set {
         let device = &self.devices[device];
-        let acting = self.history.state_of(&device.got).acting;
-        assert_eq!(acting & !device.here, 0);
-        acting
+        let state = self.history.state_of(&device.got);
+        assert_eq!(state.acting & !device.here, 0);
+        check_what_acts(&self.history, device.here, &device.cuts, &state);
+        state.acting
     }
 
     fn receive(&mut self, device: usize, input: Input) {
@@ -1599,9 +1652,23 @@ impl World {
         self.write(device, ends & !named & !self.history.of_log(log))
     }
 
+    /// The last entries of the branches of removed devices that have acted here and do not act any
+    /// more. A removed device vouches for nothing.
     fn to_vouch(&self, device: usize) -> Set {
-        let ends = to_vouch(&self.devices[device].got, self.device_id(device));
-        self.history.find_all(&ends)
+        let Device { log, got, cuts, .. } = &self.devices[device];
+        let ends = self
+            .history
+            .find_all(&to_vouch(got, self.device_id(device)));
+        let of_removed = (0..self.history.logs.len())
+            .filter(|log| self.history.is_removed(*log, cuts))
+            .fold(0, |set, log| set | self.history.of_log(log));
+        let mut lost = self.devices[device].applied & !self.acting(device) & of_removed;
+        if self.history.is_removed(*log, cuts) {
+            lost = 0;
+        }
+        let expected = self.history.last_of_branches(lost);
+        assert_eq!(ends, expected, "{}", self.describe());
+        ends
     }
 
     /// A device does this after each delivery. As long as it knows no removal, there is nothing to
@@ -1741,11 +1808,13 @@ impl World {
         }
     }
 
-    /// Only a second stolen device can give the third reason. With one, the first two are enough.
+    /// With one stolen device, the first two reasons are enough. The third one is not asked.
     fn check_one_thief(&self) {
-        self.check_nothing_is_imposed();
-        let through_a_thief = self.applied(|honest| honest.applied_through_a_thief);
-        assert_eq!(through_a_thief, 0, "{}", self.describe());
+        let unaware = self.applied(|honest| honest.applied_unaware);
+        for device in self.honest() {
+            let imposed = self.brought_in(device) & !unaware;
+            assert_eq!(imposed, 0, "{}", self.describe());
+        }
     }
 }
 
@@ -2167,6 +2236,7 @@ fn check_deletions(items: &[Item], most: usize) {
                 cuts.extend(history.closings(1).into_iter().take(closings));
                 for here in subsets(history.all()).filter(|here| has(*here, 0)) {
                     let state = history.state(here, &cuts);
+                    check_what_acts(&history, here, &cuts, &state);
                     let what = || history.describe(here, &cuts);
                     for entry in members(state.acting & of_thief) {
                         let is_deleted = state.snapshot.nodes[&own(entry)].versions.is_empty();
@@ -2262,6 +2332,13 @@ fn restored_device_vouches_again() {
                         // The copy has the removal, but not what B wrote then.
                         assert_eq!(world.to_vouch(1), named.unwrap_or(0));
                         repeated.fetch_add(u64::from(vouched), Ordering::Relaxed);
+                        // The same if something else arrives before B looks.
+                        let mut world = world.clone();
+                        let other = world.write(0, 0);
+                        world.devices[1].here |= one(other);
+                        let other = Input::Entry(world.history.entries[other].clone());
+                        world.receive(1, other);
+                        assert_eq!(world.to_vouch(1), named.unwrap_or(0));
                     }
                     world.vouch(1);
                     world.hidden = all;
@@ -2274,6 +2351,14 @@ fn restored_device_vouches_again() {
         }
     });
     assert!(repeated.into_inner() > 10);
+
+    // B applies X:1 and learns that X was removed. C:1 arrives before B looks.
+    let list = items(&[(0, None, &[]), (1, None, &[])]);
+    let history = History::new(&[X, C], &list, own_files);
+    let [x1, c1] = [0, 1].map(|entry: usize| Input::Entry(history.entries[entry].clone()));
+    let got = [x1, history.removal(X.0, 0).input, c1];
+    assert_eq!(history.state_of(&got).acting, one(1));
+    assert_eq!(history.find_all(&to_vouch(&got, B.0)), one(0));
 }
 
 /// B vouches for X and is removed. C vouches for both and is removed too. A does it then.
@@ -2633,6 +2718,7 @@ fn every_create_keeps_the_folder() {
             });
             for here in subsets(history.all()) {
                 let state = history.state(here, &[]);
+                check_what_acts(&history, here, &[], &state);
                 let created = state.acting & 0b11;
                 let deleted = if has(state.acting, 2) { named } else { 0 };
                 let is_shown = state
@@ -2809,6 +2895,7 @@ fn check_covered(history: &History, cuts: &[SmallCut]) {
     for here in subsets(history.all()) {
         let inputs = history.receive(here, cuts);
         let state = history.state_of(&inputs);
+        check_what_acts(history, here, cuts, &state);
         for entry in members(history.all()) {
             let confirmed = covered(&inputs, history.entries[entry].hash);
             let confirmed = confirmed
@@ -3106,13 +3193,31 @@ fn check_histories(space: Space, most: usize) {
         for cuts in cut_lists(&history, most) {
             lists.fetch_add(1, Ordering::Relaxed);
             let table = Table::new(&history, &cuts);
-            table.check_what_acts();
-            check_arrivals(&table);
             check_times(&table);
+            check_arrivals(&table);
         }
     });
     let runs = RUNS.load(Ordering::Relaxed) - start;
-    println!("{shapes:?} histories, {lists:?} with cuts, {runs} states");
+    println!("{shapes:?} histories with repetitions, {lists:?} with cuts, {runs} states");
+}
+
+/// A `Delete` that was allowed by its number alone loses its effect when the end that the removal
+/// names arrives. This is rare, and smaller histories do not show it.
+#[test]
+#[ignore = "takes long in a debug build"]
+fn large_deletions_by_number() {
+    let lost_effect = AtomicU64::new(0);
+    small(&[X, B], 5).each_in_parallel(|items| {
+        let history = History::new(&[X, B], items, |entry| edits(items, entry, DELETIONS));
+        for removal in history.removals(X.0) {
+            let cuts = [removal];
+            let table = Table::new(&history, &cuts);
+            table.check_what_acts();
+            lost_effect.fetch_add(check_arrivals(&table), Ordering::Relaxed);
+        }
+    });
+    println!("{lost_effect:?} lost their effect, {RUNS:?} states");
+    assert!(lost_effect.into_inner() > 0);
 }
 
 /// Every log is closed. So all sets of 6 entries that have arrived act, and all circles are here.
@@ -3125,7 +3230,7 @@ fn large_circles() {
         let history = History::new(&[X, B, C], items, own_files);
         check_times(&Table::new(&history, &history.all_closed()));
     });
-    println!("{shapes:?} histories, {RUNS:?} states");
+    println!("{shapes:?} histories with repetitions, {RUNS:?} states");
 }
 
 #[test]
