@@ -2,6 +2,8 @@
 
 use icu_casemap::CaseMapper;
 use icu_normalizer::DecomposingNormalizerBorrowed;
+use icu_properties::CodePointSetData;
+use icu_properties::props::DefaultIgnorableCodePoint;
 
 /// The rules for the name of one file or folder. The length of a whole path is not limited here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,12 +12,16 @@ pub struct NameRules {
     pub case_insensitive: bool,
     /// A letter with an accent is the same as the letter followed by the accent.
     pub normalization_insensitive: bool,
+    /// Characters that are not visible do not count: a zero-width space, a soft hyphen, the joiner
+    /// inside an emoji. Unicode calls them default ignorable.
+    pub ignores_invisible: bool,
     /// The longest name in UTF-8.
     pub max_bytes: Option<usize>,
     /// The longest name in UTF-16, counted in units of two bytes.
     pub max_utf16: Option<usize>,
     pub forbidden: &'static [char],
-    /// No dot or space at the end, and no names of devices like `CON` and `nul.txt`.
+    /// No dot or space at the end, and no names of devices like `CON` and `nul.txt`. Long names also
+    /// have a second, short one, so `HIKAE~1` in the root is the service folder of the program.
     pub windows_names: bool,
 }
 
@@ -32,6 +38,7 @@ impl NameRules {
     pub const LINUX: Self = Self {
         case_insensitive: false,
         normalization_insensitive: false,
+        ignores_invisible: false,
         max_bytes: Some(255),
         max_utf16: None,
         forbidden: &['\0', '/'],
@@ -44,6 +51,7 @@ impl NameRules {
     pub const MACOS: Self = Self {
         case_insensitive: true,
         normalization_insensitive: true,
+        ignores_invisible: false,
         max_bytes: None,
         max_utf16: Some(255),
         forbidden: &['\0', '/'],
@@ -54,6 +62,7 @@ impl NameRules {
     pub const ANDROID: Self = Self {
         case_insensitive: true,
         normalization_insensitive: true,
+        ignores_invisible: true,
         max_bytes: Some(255),
         max_utf16: None,
         forbidden: FORBIDDEN,
@@ -63,6 +72,7 @@ impl NameRules {
     pub const WINDOWS: Self = Self {
         case_insensitive: true,
         normalization_insensitive: false,
+        ignores_invisible: false,
         max_bytes: None,
         max_utf16: Some(255),
         forbidden: FORBIDDEN,
@@ -78,7 +88,13 @@ impl NameRules {
             let nfd = DecomposingNormalizerBorrowed::new_nfd();
             key = nfd.normalize(&key).into_owned();
         }
-        // This comes second: folding turns the iota below a letter into a letter, and then other
+        // The kernel of Linux does this after it has put the accents in order. An invisible
+        // character between two accents still keeps them apart.
+        if self.ignores_invisible {
+            let invisible = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+            key.retain(|c| !invisible.contains(c));
+        }
+        // This comes last: folding turns the iota below a letter into a letter, and then other
         // marks can no longer be put in order around it.
         if self.case_insensitive {
             key = CaseMapper::new().fold_string(&key).into_owned();
@@ -86,9 +102,25 @@ impl NameRules {
         key
     }
 
+    /// Whether this name in the root could open the service folder of the program.
+    ///
+    /// The tree is the same everywhere and a disk can be moved to another device, so this
+    /// compares names like the least exact file system, whatever the rules are.
+    pub(super) fn is_service_folder(&self, name: &str) -> bool {
+        const LEAST_EXACT: NameRules = NameRules {
+            ignores_invisible: true,
+            ..NameRules::MACOS
+        };
+        let key = LEAST_EXACT.key(name);
+        key == ".hikae" || (self.windows_names && is_short_service_name(&key))
+    }
+
     /// Whether a file can have this name as it is.
     pub(super) fn allow(&self, name: &str) -> bool {
+        // Without the invisible characters, a name can be the one of the folder itself.
+        let is_folder = self.ignores_invisible && ["", ".", ".."].contains(&&*self.key(name));
         self.fit(name.len(), name.encode_utf16().count())
+            && !is_folder
             && !name.contains(self.forbidden)
             && !(self.windows_names && (name.ends_with(['.', ' ']) || is_device(name)))
     }
@@ -160,8 +192,14 @@ fn is_device(name: &str) -> bool {
         })
 }
 
-/// Whether a file system could take this name for the service folder of the program. The tree is
-/// the same everywhere, so this does not depend on the rules of one device.
-pub(super) fn is_service_folder(name: &str) -> bool {
-    NameRules::MACOS.key(name) == ".hikae"
+/// Windows gives a long name a second, short one: `HIKAE~1` for `.hikae`. If several names begin
+/// like this, it takes only two letters and four digits of a hash: `HI12AB~1`.
+fn is_short_service_name(key: &str) -> bool {
+    let Some((start, number)) = key.split_once('~') else {
+        return false;
+    };
+    let hash = start.strip_prefix("hi").unwrap_or_default();
+    let is_hash = hash.len() == 4 && hash.bytes().all(|digit| digit.is_ascii_hexdigit());
+    let is_number = !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit());
+    (start == "hikae" || is_hash) && is_number
 }

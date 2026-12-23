@@ -469,6 +469,7 @@ dependencies = [
  "hikae-wire",
  "icu_casemap",
  "icu_normalizer",
+ "icu_properties",
  "proptest",
 ]
 

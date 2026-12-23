@@ -17,4 +17,4 @@ mod versions;
 mod view;
 
 pub use state::{Changed, FolderState};
-pub use view::{NameRules, Shown, arrange};
+pub use view::{NameRules, Shown, Suffix};

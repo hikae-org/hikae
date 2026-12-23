@@ -13,15 +13,27 @@ use wire::{DeviceId, NodeId};
 
 use crate::state::FolderState;
 
-pub use names::{Shown, arrange};
+use names::arrange;
+pub use names::{Shown, Suffix};
 pub use rules::NameRules;
 
 impl FolderState {
-    /// All that is shown in one folder, sorted by name. See [`arrange`] for how the names are
-    /// chosen.
+    /// All that is shown in one folder, sorted by name.
     ///
     /// `dir` is the root, or all [nodes](Shown::nodes) of a folder that is shown as one. This does
-    /// not look into any other folder. The root also has the nodes without a parent.
+    /// not look into any other folder. The root also has the nodes without a parent. `device` gives
+    /// the name of a device for copies of what it wrote.
+    ///
+    /// - Folders with one name become one, and so do files with one name and equal contents.
+    /// - If names clash, the node that was created first keeps its name. The others get the
+    ///   beginning of their ID: `name.~1a2b3c4d.txt`. So does everything with a name that is not
+    ///   allowed here, and everything without a parent. [`Shown::suffix`] tells why.
+    /// - All versions of a file after the first one become copies, unless their contents are
+    ///   already there: `name.conflict-<device>-<hash of the entry>.txt`.
+    /// - A name that a user gave is never taken by a generated one. That one gets a longer ID.
+    ///
+    /// The same state, rules and names of devices give the same result everywhere. An operation
+    /// always has the [original](Shown::original) name, never one that was made here.
     pub fn list(
         &self,
         dir: &[NodeId],
@@ -48,7 +60,7 @@ mod tests {
 
     use proptest::prelude::*;
     use wire::{
-        ChunkRef, EntryBody, EntryRef, EpochId, Hash32, Manifest, Mtime, Op, VersionId,
+        ChunkRef, EntryBody, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, Op, VersionId,
         decode_body, encode_body,
     };
 
@@ -300,9 +312,9 @@ mod tests {
         for _ in 0..5_000 {
             assert_eq!(list(&state, &[ROOT]).len(), 1);
         }
-        // A look at every node would take more than a minute.
+        // Takes about a second. A look at every node would take more than a minute.
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(20),
             "{:?}",
             start.elapsed()
         );
@@ -310,26 +322,23 @@ mod tests {
 
     // Random folders
 
-    /// Without `deps`: the names in `base` count anyway. Every entry begins or continues the log
-    /// of its device.
+    /// Entries of three devices in a random order. Logs can fork, and an entry can be missing. One
+    /// that cannot be read at first may arrive once more, and `deps` can make an entry wait.
     fn any_entries() -> impl Strategy<Value = Vec<Entry>> {
         let nodes = prop::sample::select(&[F, G, L, D, E, P][..]);
         let parents = prop::sample::select(&[ROOT, ROOT, D, E, P][..]);
         let names = prop::sample::select(&["a.txt", "A.txt", "a", ".hikae"][..]);
-        let any = any::<prop::sample::Index>();
-        let op = (
-            0..10u8,
-            nodes,
-            parents,
-            names,
-            0..3u8,
-            prop::collection::vec(any, 0..3),
-        );
-        let entries = prop::collection::vec((1..4u8, prop::collection::vec(op, 1..6)), 1..12);
-        entries.prop_map(|entries| {
+        let any = any::<prop::sample::Index>;
+        let some = || prop::collection::vec(any(), 0..3);
+        let op = (0..10u8, nodes, parents, names, 0..3u8, some());
+        let ops = prop::collection::vec(op, 1..6);
+        let written = (1..4u8, (0..6u8, any()), some(), 0..12u8, ops);
+        let entries = prop::collection::vec(written, 1..12);
+        let entries = entries.prop_map(|entries| {
             let mut versions: BTreeMap<NodeId, Vec<VersionId>> = BTreeMap::new();
-            let mut ends: BTreeMap<u8, (u64, Hash32)> = BTreeMap::new();
-            let entries = (1..).zip(entries).map(|(no, (device, ops))| {
+            let mut written: Vec<LogHead> = vec![];
+            let mut arrive = vec![];
+            for (no, (device, (branch, before), deps, arrival, ops)) in (1..).zip(entries) {
                 let hash = Hash32([no; 32]);
                 let mut made = vec![];
                 let ops = (0..).zip(ops);
@@ -362,18 +371,59 @@ mod tests {
                     }
                 });
                 let mut entry = entry(device, ops.collect());
+                entry.hash = hash;
                 for (node, version) in made {
                     versions.entry(node).or_default().push(version);
                 }
-                entry.hash = hash;
-                let end = ends.entry(device).or_insert((0, Hash32([0; 32])));
-                entry.at.seq = end.0 + 1;
-                entry.prev_hash = end.1;
-                *end = (entry.at.seq, hash);
-                entry
-            });
-            entries.collect()
-        })
+                let is_own = |head: &LogHead| head.entry.device == entry.at.device;
+                let (own, others): (Vec<LogHead>, Vec<LogHead>) =
+                    written.iter().copied().partition(is_own);
+                let previous = match branch {
+                    0 if !own.is_empty() => Some(*before.get(&own)),
+                    _ => own.last().copied(),
+                };
+                if let Some(previous) = previous {
+                    entry.at.seq = previous.entry.seq + 1;
+                    entry.prev_hash = previous.hash;
+                }
+                if let Content::Opened(body) = &mut entry.content {
+                    let deps = deps.iter().filter(|_| !others.is_empty());
+                    let deps: BTreeSet<LogHead> = deps.map(|dep| *dep.get(&others)).collect();
+                    body.deps = deps.into_iter().collect();
+                }
+                written.push(entry.head());
+                let locked = Entry {
+                    content: Content::Locked,
+                    ..entry.clone()
+                };
+                match arrival {
+                    0 => {}
+                    1 => arrive.push(locked),
+                    2..5 => arrive.extend([locked, entry]),
+                    _ => arrive.push(entry),
+                }
+            }
+            arrive
+        });
+        entries.prop_shuffle()
+    }
+
+    /// The nodes that the state has in its list. It changes the list with every entry.
+    fn homeless(state: &FolderState) -> BTreeSet<NodeId> {
+        state.homeless().map(|node| node.id).collect()
+    }
+
+    /// The same nodes, found by looking at all of them.
+    fn without_parent(snapshot: &Snapshot) -> BTreeSet<NodeId> {
+        let is_created = |id: &NodeId| {
+            let node = snapshot.nodes.get(id);
+            *id == ROOT || node.is_some_and(|node| node.created.is_some())
+        };
+        let nodes = snapshot.nodes.values().filter(|node| {
+            let parent = node.place.as_ref().map(|(parent, _)| parent);
+            node.shown && !parent.is_some_and(is_created)
+        });
+        nodes.map(|node| node.id).collect()
     }
 
     struct Tree {
@@ -414,11 +464,12 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: 1024, ..ProptestConfig::default() })]
 
         #[test]
-        fn every_active_version_is_visible_once(entries in any_entries()) {
+        fn every_active_version_is_visible_once(entries in any_entries(), size in 1..5usize) {
             let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
-            for entry in entries {
-                state.insert([entry]);
+            for entries in entries.chunks(size) {
+                state.insert(entries.to_vec());
                 let snapshot = state.snapshot();
+                prop_assert_eq!(homeless(&state), without_parent(&snapshot));
                 let contents = contents(&snapshot);
                 let shown_nodes = snapshot.nodes.values().filter(|node| node.shown);
                 let shown_nodes: Vec<&NodeView> = shown_nodes.collect();

@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use wire::{DeviceId, Hash32, Manifest, NodeId, NodeKind};
 
 use super::NameRules;
-use super::rules::is_service_folder;
 use crate::snapshot::{NodeView, OpId, VersionView};
 
 /// The part of a device name that is used in the name of a copy, in bytes. The rest of the name
@@ -28,29 +27,32 @@ pub struct Shown {
     pub version: Option<OpId>,
     /// One more version of the first node, which is also shown under another name.
     pub is_conflict_copy: bool,
+    /// Why the name has the ID of the first node in it. `None` for a conflict copy, and for a file
+    /// that has no other name than its ID.
+    pub suffix: Option<Suffix>,
 }
 
-/// Names all shown nodes of one folder, sorted by name.
-///
-/// The names depend only on the arguments, not on the order of `children`. `device` gives the name
-/// of a device for copies of what it wrote.
-///
-/// - Folders with one name become one, and so do files with one name and equal contents.
-/// - If names clash, the node that was created first keeps its name. The others get the
-///   beginning of their ID: `name.~1a2b3c4d.txt`. So does everything with a name that is not
-///   allowed here.
-/// - All versions of a file after the first one become copies, unless their contents are already
-///   there: `name.conflict-<device>-<hash of the entry>.txt`.
-/// - A name that a user gave is never taken by a generated one. That one gets a longer ID.
+/// Why a name cannot stay as it is. If there are several reasons, the first one in this list is
+/// given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suffix {
+    /// The node has no parent and is shown in the root.
+    NoParent,
+    /// The program keeps its own files under this name. Nobody has a reason to give it to another
+    /// node, so the user has to know.
+    ServiceFolder,
+    /// The file system does not allow the name.
+    NotAllowed,
+    /// The file system takes the name for the one of another node.
+    Taken,
+}
+
+/// Does the work of [`FolderState::list`](crate::FolderState::list), which describes the rules.
 ///
 /// Set `in_root` for the root. A node in `children` with another parent is shown there because
-/// nothing creates this parent, so it always gets its ID. A node that was created but has no
-/// [`place`](NodeView::place) gets it too. Its name is not known here, but
-/// [`FolderState::list`](crate::FolderState::list) knows it.
-///
-/// The names on this device say nothing about the state: an operation always has the
-/// [original](Shown::original) one.
-pub fn arrange(
+/// nothing creates this parent. A node that was created always needs a
+/// [`place`](NodeView::place) here, even if it lies nowhere: this is the only way to know its name.
+pub(super) fn arrange(
     children: &[NodeView],
     in_root: bool,
     rules: &NameRules,
@@ -62,12 +64,22 @@ pub fn arrange(
         name
     });
     let mut taken = BTreeSet::new();
+    // First the names that users gave.
     for item in &mut items {
         let name = &item.shown.original;
-        let is_allowed = rules.allow(name) && !(in_root && is_service_folder(name));
-        if item.mark == Mark::IfNeeded && is_allowed && taken.insert(rules.key(name)) {
-            item.shown.name.clone_from(name);
-        }
+        item.shown.suffix = match item.mark {
+            Mark::Always => Some(Suffix::NoParent),
+            Mark::Nameless | Mark::Copy(_) => None,
+            Mark::IfNeeded if in_root && rules.is_service_folder(name) => {
+                Some(Suffix::ServiceFolder)
+            }
+            Mark::IfNeeded if !rules.allow(name) => Some(Suffix::NotAllowed),
+            Mark::IfNeeded if !taken.insert(rules.key(name)) => Some(Suffix::Taken),
+            Mark::IfNeeded => {
+                item.shown.name.clone_from(name);
+                None
+            }
+        };
     }
     for item in &mut items {
         if item.shown.name.is_empty() {
@@ -90,7 +102,6 @@ struct Item {
 }
 
 /// What is added to the name.
-#[derive(PartialEq, Eq)]
 enum Mark {
     /// The ID of the node, if something is wrong with the name.
     IfNeeded,
@@ -119,6 +130,7 @@ fn items(children: &[NodeView], in_root: bool, device: &dyn Fn(DeviceId) -> Stri
                 nodes: vec![node.id],
                 version: version.map(|version| version.id),
                 is_conflict_copy,
+                suffix: None,
             },
             mark,
         };
@@ -158,7 +170,6 @@ fn own_name(node: &NodeView, in_root: bool) -> (String, Mark) {
     match &node.place {
         Some((parent, name)) if in_root && *parent != NodeId::ROOT => (name.clone(), Mark::Always),
         Some((_, name)) => (name.clone(), Mark::IfNeeded),
-        None if node.created.is_some() => (short_id(), Mark::Always),
         None => (short_id(), Mark::Nameless),
     }
 }
@@ -483,6 +494,63 @@ mod tests {
         assert_eq!(names(&twins, &MACOS)[0], "\u{391}\u{323}\u{345}.~1a2b3c4d");
     }
 
+    /// The kernel of Android leaves these characters out when it compares names.
+    #[test]
+    fn invisible_characters_do_not_count_on_android() {
+        let twins = [
+            ("a.txt", "a\u{200b}.txt"),
+            ("👩\u{200d}💻", "👩💻"),
+            ("❤", "❤\u{fe0f}"),
+            ("co\u{ad}op", "coop"),
+            ("\u{feff}a", "a"),
+            ("a", "a\u{e0061}"),
+            // The character comes between the letter and its accent.
+            ("\u{439}", "\u{438}\u{200b}\u{306}"),
+            ("STRASSE\u{2060}", "straße"),
+        ];
+        for (one, other) in twins {
+            let children = [file(1, one, 1, &[1]), file(0x1a2b3c4d, other, 2, &[2])];
+            let shown: BTreeSet<_> = names(&children, &ANDROID).into_iter().collect();
+            assert!(shown.contains(one) && !shown.contains(other), "{shown:?}");
+            for rules in [LINUX, MACOS, WINDOWS] {
+                if one.contains("STRASSE") || one == "\u{439}" {
+                    continue;
+                }
+                let shown: BTreeSet<_> = names(&children, &rules).into_iter().collect();
+                assert_eq!(shown, BTreeSet::from([one.to_owned(), other.to_owned()]));
+            }
+        }
+        // An invisible character between two accents keeps their order, so these are two names.
+        let accents = [
+            file(1, "a\u{301}\u{200b}\u{323}", 1, &[1]),
+            file(2, "a\u{323}\u{301}", 2, &[2]),
+        ];
+        assert!(
+            names(&accents, &ANDROID)
+                .iter()
+                .all(|name| !name.contains('~'))
+        );
+
+        // Without these characters nothing is left, or the folder itself or the one above it.
+        for name in ["\u{200b}", ".\u{200b}", "\u{200d}..", ".\u{fe0f}."] {
+            let children = [file(0x1a2b3c4d, name, 1, &[1])];
+            let shown = names(&children, &ANDROID);
+            assert!(shown[0].contains(".~1a2b3c4d"), "{shown:?}");
+            for rules in [LINUX, MACOS] {
+                assert_eq!(names(&children, &rules), [name]);
+            }
+        }
+    }
+
+    /// The list for the tests is written down by hand, so this shows that no character is missing.
+    #[test]
+    fn all_invisible_characters_are_known() {
+        for c in '\0'..=char::MAX {
+            let is_ignored = ANDROID.key(&format!("a{c}")) == "a";
+            assert_eq!(is_ignored, is_invisible(c), "{c:?}");
+        }
+    }
+
     #[test]
     fn two_folders_become_one() {
         let twins = [dir(2, "Docs", 3), dir(1, "Docs", 5), dir(3, "Docs", 4)];
@@ -494,6 +562,7 @@ mod tests {
                 nodes: [2, 3, 1].map(|id| node_id(id, DIR)).to_vec(),
                 version: None,
                 is_conflict_copy: false,
+                suffix: None,
             };
             assert_eq!(shown, [expected]);
         }
@@ -521,6 +590,7 @@ mod tests {
                 nodes: [2, 1].map(|id| node_id(id, FILE)).to_vec(),
                 version: Some(files[1].versions[0].id),
                 is_conflict_copy: false,
+                suffix: None,
             };
             assert_eq!(shown, [expected]);
         }
@@ -541,6 +611,50 @@ mod tests {
             file(0x1a2b3c4d, "A.txt", 2, &[7]),
         ];
         assert_eq!(names(&files, &MACOS), ["A.~1a2b3c4d.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn manifests_are_compared_as_a_whole() {
+        let chunk = |len| ChunkRef {
+            id: Hash32([7; 32]),
+            len,
+        };
+        let segmented = |size| Manifest::Segmented {
+            segments: vec![chunk(1)],
+            size,
+        };
+        let different = [
+            [segmented(1), segmented(2)],
+            [
+                Manifest::Inline(vec![chunk(1)]),
+                Manifest::Inline(vec![chunk(2)]),
+            ],
+            [Manifest::Inline(vec![chunk(1)]), segmented(1)],
+            [
+                Manifest::Inline(vec![chunk(1)]),
+                Manifest::Inline(vec![chunk(1), chunk(1)]),
+            ],
+        ];
+        for [one, other] in different {
+            let with = |manifests: [&Manifest; 2]| {
+                let mut files = [file(1, "a", 1, &[7]), file(0x1a2b3c4d, "a", 2, &[7])];
+                for (file, manifest) in files.iter_mut().zip(manifests) {
+                    file.versions[0].file.as_mut().unwrap().manifest = manifest.clone();
+                }
+                names(&files, &LINUX)
+            };
+            assert_eq!(with([&one, &other]), ["a", "a.~1a2b3c4d"]);
+            assert_eq!(with([&one, &one]), ["a"]);
+            assert_eq!(with([&other, &other]), ["a"]);
+
+            // The same for two versions of one file.
+            let mut conflict = file(1, "a", 1, &[7, 0xab]);
+            for (version, manifest) in conflict.versions.iter_mut().zip([one, other]) {
+                version.file.as_mut().unwrap().manifest = manifest;
+            }
+            let expected = ["a", "a.conflict-laptop-abababab"];
+            assert_eq!(names(&[conflict], &LINUX), expected);
+        }
     }
 
     #[test]
@@ -656,6 +770,7 @@ mod tests {
                     nodes,
                     version: Some(conflict.versions[0].id),
                     is_conflict_copy: false,
+                    suffix: None,
                 };
                 let copy = Shown {
                     name: copy.to_owned(),
@@ -880,6 +995,133 @@ mod tests {
         assert_eq!(names_in(true, &twins, &LINUX), [".hikae.~00000002"]);
     }
 
+    /// Some file systems leave out the invisible characters, HFS+ on a Mac among them.
+    #[test]
+    fn service_folder_name_cannot_be_hidden() {
+        for name in [
+            ".hi\u{200d}kae",
+            ".hikae\u{feff}",
+            "\u{200b}.HIKAE",
+            ".hi\u{ad}\u{212a}ae",
+        ] {
+            for rules in ALL {
+                let node = [dir(0x1a2b3c4d, name, 1)];
+                let suffix = [format!("{name}.~1a2b3c4d")];
+                assert_eq!(names_in(true, &node, &rules), suffix);
+                assert_eq!(names_in(false, &node, &rules), [name]);
+            }
+        }
+    }
+
+    /// NTFS gives `.hikae` a second name, and both open the same folder.
+    #[test]
+    fn short_names_of_the_service_folder_are_reserved_on_windows() {
+        let reserved = [
+            "HIKAE~1",
+            "hikae~2",
+            "Hikae~10",
+            "hi\u{212a}ae~1",
+            "hik\u{200b}ae~1",
+            "HI12AB~1",
+            "hifFfF~9",
+        ];
+        for name in reserved {
+            let node = [file(0x1a2b3c4d, name, 1, &[1])];
+            assert_eq!(
+                names_in(true, &node, &WINDOWS),
+                [format!("{name}.~1a2b3c4d")]
+            );
+            assert_eq!(names_in(false, &node, &WINDOWS), [name]);
+            for rules in [LINUX, MACOS, ANDROID] {
+                assert_eq!(names_in(true, &node, &rules), [name]);
+            }
+        }
+        for name in [
+            "hikae~",
+            "hikae",
+            "hikae~a",
+            "hikae~1a",
+            "hikae~1~1",
+            "xhikae~1",
+            "hi12a~1",
+            "hi12abc~1",
+            "hi12ag~1",
+            "hi12ab",
+            "ho12ab~1",
+            "hikae~1.txt",
+        ] {
+            let node = [file(1, name, 1, &[1])];
+            assert_eq!(names_in(true, &node, &WINDOWS), [name]);
+        }
+        // The suffix has a dot before it, so it never makes such a name. Here the ID is a number.
+        for name in ["hikae", "HI12AB"] {
+            let twins = [
+                file(1, name, 1, &[1]),
+                file(0x1234_5678, &name.to_lowercase(), 2, &[2]),
+                file(0x1234_5679, &name.to_uppercase(), 3, &[3]),
+            ];
+            let names = names_in(true, &twins, &WINDOWS);
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|name| name.contains(".~1234567"))
+                    .count(),
+                2
+            );
+            for name in &names {
+                assert!(!WINDOWS.is_service_folder(name), "{names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_has_a_reason() {
+        let reasons = |children: &[NodeView], rules| {
+            let shown = arrange(children, true, &rules, &device);
+            let reasons = shown
+                .into_iter()
+                .map(|shown| (shown.original, shown.suffix));
+            reasons.collect::<BTreeMap<_, _>>()
+        };
+        let mut homeless = file(5, ".hikae", 5, &[5]);
+        homeless.place = Some((SOME_DIR, "homeless".to_owned()));
+        let mut nameless = file(6, "", 6, &[6]);
+        nameless.place = None;
+        nameless.created = None;
+        let children = [
+            file(1, "a", 1, &[1, 0xab]),
+            file(2, "A", 2, &[2]),
+            file(3, ".Hikae", 3, &[3]),
+            file(4, "a:b", 4, &[4]),
+            homeless,
+            nameless,
+        ];
+        let expected = |twin, colon| {
+            let reasons = [
+                (".Hikae", Some(Suffix::ServiceFolder)),
+                ("00000006", None),
+                ("A", twin),
+                ("a", None),
+                ("a:b", colon),
+                ("homeless", Some(Suffix::NoParent)),
+            ];
+            BTreeMap::from(reasons.map(|(name, reason)| (name.to_owned(), reason)))
+        };
+        let taken = Some(Suffix::Taken);
+        assert_eq!(reasons(&children, LINUX), expected(None, None));
+        assert_eq!(reasons(&children, MACOS), expected(taken, None));
+        let not_allowed = Some(Suffix::NotAllowed);
+        assert_eq!(reasons(&children, WINDOWS), expected(taken, not_allowed));
+
+        // A foreign folder is told apart from two files with one name.
+        let same = [file(1, "a", 1, &[1]), file(2, "a", 2, &[2])];
+        let shown = arrange(&same, true, &LINUX, &device);
+        assert_eq!([shown[0].suffix, shown[1].suffix], [None, taken]);
+        let short = [file(1, "HIKAE~1", 1, &[1])];
+        let shown = arrange(&short, true, &WINDOWS, &device);
+        assert_eq!(shown[0].suffix, Some(Suffix::ServiceFolder));
+    }
+
     #[test]
     fn windows_names_are_replaced() {
         for (name, shown) in [
@@ -909,9 +1151,14 @@ mod tests {
             assert_eq!(names(&[file(1, name, 1, &[1])], &WINDOWS), [name]);
         }
         let name = "a:b?\u{1f}\\.t|t";
+        let delete = [file(0x1a2b3c4d, "a\u{7f}.txt", 1, &[1])];
         let children = [file(0x1a2b3c4d, name, 1, &[1])];
         for rules in [WINDOWS, ANDROID] {
             assert_eq!(names(&children, &rules), ["a_b___.~1a2b3c4d.t_t"]);
+            assert_eq!(names(&delete, &rules), ["a_.~1a2b3c4d.txt"]);
+        }
+        for rules in [LINUX, MACOS] {
+            assert_eq!(names(&delete, &rules), ["a\u{7f}.txt"]);
         }
         for rules in [LINUX, MACOS] {
             assert_eq!(names(&children, &rules), [name]);
@@ -941,17 +1188,7 @@ mod tests {
         let mut nameless = file(5, "", 0, &[1]);
         nameless.created = None;
         nameless.place = None;
-        // The caller does not know the name.
-        let mut in_a_circle = dir(6, "", 1);
-        in_a_circle.place = None;
-        let children = [
-            created,
-            not_created,
-            folder,
-            in_the_root,
-            nameless,
-            in_a_circle,
-        ];
+        let children = [created, not_created, folder, in_the_root, nameless];
         for rules in ALL {
             let shown = arrange(&children, true, &rules, &device);
             let shown: Vec<_> = shown
@@ -962,7 +1199,6 @@ mod tests {
                 shown,
                 [
                     ("00000005", "00000005"),
-                    ("00000006.~00000006", "00000006"),
                     ("a.txt.~00000003", "a.txt"),
                     ("a.~00000001.txt", "a.txt"),
                     ("a.~00000002.txt", "a.txt"),
@@ -983,7 +1219,7 @@ mod tests {
     // Random folders
 
     /// Parts of names that some file systems forbid, or take for the same.
-    const PARTS: [&str; 46] = [
+    const PARTS: [&str; 52] = [
         "a",
         "A",
         "s",
@@ -1030,6 +1266,12 @@ mod tests {
         ".HI\u{212a}ae",
         "conflict",
         "00000000",
+        "\u{200b}",
+        "\u{fe0f}",
+        "\u{ad}",
+        "👩💻",
+        "hikae~1",
+        "HI00FF~2",
     ];
 
     fn any_name() -> impl Strategy<Value = String> {
@@ -1042,7 +1284,18 @@ mod tests {
             short.clone(),
         )
             .prop_map(|(start, part, times, end)| format!("{start}{}{end}", part.repeat(times)));
-        let few = select(&["a.txt", "A.txt", "a", "\u{439}", "\u{438}\u{306}", ".hikae"][..]);
+        let few = [
+            "a.txt",
+            "A.txt",
+            "a\u{200b}.txt",
+            "a",
+            "\u{439}",
+            "\u{438}\u{306}",
+            ".hikae",
+            ".hi\u{200d}kae",
+            "HIKAE~1",
+        ];
+        let few = select(few.to_vec());
         let name = prop_oneof![9 => few.prop_map(str::to_owned), 6 => short, 1 => long];
         // Such names never come out of an entry.
         name.prop_filter("not a name", |name| {
@@ -1088,7 +1341,7 @@ mod tests {
             id[15] = kind;
             let mut view = node(NodeId(id), &name, time);
             match state {
-                0 => view.place = Some((SOME_DIR, name)),
+                0 => view.place = Some((SOME_DIR, name.clone())),
                 1 => view.place = None,
                 _ => {}
             }
@@ -1096,6 +1349,9 @@ mod tests {
             if time == 0 && kind != DIR {
                 view.created = None;
                 view.kind = None;
+            } else if view.place.is_none() {
+                // The state gives such a node the parent and the name that it was created with.
+                view.place = Some((SOME_DIR, name));
             }
             (view, versions)
         })
@@ -1129,21 +1385,47 @@ mod tests {
         })
     }
 
-    /// Written independently of the rules, and with composed letters instead of decomposed ones.
+    /// From the list of characters with the property `Default_Ignorable_Code_Point`.
+    fn is_invisible(c: char) -> bool {
+        matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+    }
+
+    /// What the file system compares. Written independently of the rules.
     fn on_disk(name: &str, rules: &NameRules) -> String {
-        let nfc = |name: &str| {
-            let nfc = ComposingNormalizerBorrowed::new_nfc();
-            nfc.normalize(name).into_owned()
-        };
+        let nfd = DecomposingNormalizerBorrowed::new_nfd();
         let folded = |name: &str| CaseMapper::new().fold_string(name).into_owned();
-        if *rules == MACOS || *rules == ANDROID {
-            let name = DecomposingNormalizerBorrowed::new_nfd().normalize(name);
-            nfc(&folded(&name))
+        if *rules == MACOS {
+            // Composed letters say the same as decomposed ones.
+            let nfc = ComposingNormalizerBorrowed::new_nfc();
+            nfc.normalize(&folded(&nfd.normalize(name))).into_owned()
+        } else if *rules == ANDROID {
+            let visible = nfd.normalize(name).replace(is_invisible, "");
+            folded(&visible)
         } else if *rules == WINDOWS {
             folded(name)
         } else {
             name.to_owned()
         }
+    }
+
+    /// Whether some file system opens the service folder under this name in the root.
+    fn opens_service_folder(name: &str, rules: &NameRules) -> bool {
+        let name = on_disk(name, &ANDROID);
+        let is_short = |start: &str| {
+            let start = start.as_bytes();
+            let is_hash = |hash: &[u8]| hash.iter().all(|digit| digit.is_ascii_hexdigit());
+            start == b"hikae" || (start.len() == 6 && &start[..2] == b"hi" && is_hash(&start[2..]))
+        };
+        let number = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        name == ".hikae"
+            || (*rules == WINDOWS
+                && number.len() < name.len()
+                && number.strip_suffix('~').is_some_and(is_short))
     }
 
     fn fits(name: &str, rules: &NameRules) -> bool {
@@ -1161,14 +1443,14 @@ mod tests {
         let is_device = ["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"].contains(&&*first);
         (1..=255).contains(&length)
             && !name.contains(is_forbidden)
-            && ![".", ".."].contains(&name)
+            && !["", ".", ".."].contains(&&*on_disk(name, rules))
             && !(*rules == WINDOWS && (is_device || name.ends_with([' ', '.'])))
     }
 
     /// A name that the user gave to the node, if it can be used as it is.
     fn own_name<'a>(node: &'a NodeView, in_root: bool, rules: &NameRules) -> Option<&'a str> {
         let (parent, name) = node.place.as_ref()?;
-        let is_taken = in_root && on_disk(name, &ANDROID) == ".hikae";
+        let is_taken = in_root && opens_service_folder(name, rules);
         let is_here = !in_root || *parent == NodeId::ROOT;
         (is_here && !is_taken && fits(name, rules)).then_some(name)
     }
@@ -1181,8 +1463,10 @@ mod tests {
             let other = by_name.insert(name, one);
             assert!(other.is_none(), "{one:?} and {other:?}");
             assert!(fits(&one.name, rules), "{one:?}");
-            let is_service_folder = on_disk(&one.name, &ANDROID) == ".hikae";
-            assert!(!in_root || !is_service_folder, "{one:?}");
+            assert!(
+                !in_root || !opens_service_folder(&one.name, rules),
+                "{one:?}"
+            );
         }
 
         let find = |id: NodeId| children.iter().find(|node| node.id == id).unwrap();
@@ -1190,6 +1474,7 @@ mod tests {
             let created = find(id).created;
             (created.is_none(), created, id)
         };
+        let holder_name = |name: &str| by_name[&on_disk(name, rules)].name.clone();
         let mut nodes = BTreeSet::new();
         for one in &shown {
             let main = find(one.nodes[0]);
@@ -1198,17 +1483,21 @@ mod tests {
                 None => assert!(one.name.starts_with(&one.original), "{one:?}"),
             }
             if one.is_conflict_copy {
-                assert_eq!(one.nodes.len(), 1);
+                assert_eq!((one.nodes.len(), one.suffix), (1, None));
                 continue;
             }
             assert!(one.nodes.is_sorted_by_key(|id| precedence(*id)));
             assert!(one.nodes.iter().all(|id| nodes.insert(*id)), "{one:?}");
             // Who has a suffix needs it, and who has none was the first with this name.
+            let has_no_name = main.place.is_none() && main.created.is_none();
             let Some(own_name) = own_name(main, in_root, rules) else {
-                let has_no_name = main.place.is_none() && main.created.is_none();
                 assert!(has_no_name || one.name != one.original, "{one:?}");
+                assert_eq!(one.suffix.is_none(), has_no_name, "{one:?}");
+                assert_ne!(one.suffix, Some(Suffix::Taken));
                 continue;
             };
+            let expected = (holder_name(own_name) != one.name).then_some(Suffix::Taken);
+            assert_eq!(one.suffix, expected, "{one:?}");
             let holder = by_name[&on_disk(own_name, rules)];
             assert_eq!(holder.name, holder.original);
             assert_eq!(one.name == own_name, holder == one);
