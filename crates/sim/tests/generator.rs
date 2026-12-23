@@ -787,6 +787,27 @@ mod with_the_rules {
     }
 
     /// Otherwise the folder would go away as soon as nothing is left in it.
+    /// The user is not asked about an entry without changes. So a shorter history cannot do without
+    /// the change.
+    #[test]
+    fn shrinking_keeps_what_the_user_was_asked() {
+        let mut story = Story::default();
+        story.cut_device(X.0, &[]);
+        let x1 = story.write(X, None, &[], vec![rename()]);
+        let a1 = story.write((HONEST[0], 1), None, &[x1], vec![]);
+        let mut run = known_to(HONEST[0], &story);
+        run.stolen.insert(X.0);
+        run.wanted.insert(a1, x1);
+        let is_restored = |run: &Run| {
+            let inputs = run.story.numbered();
+            let names =
+                |step| entry_of(&inputs[step]).is_some_and(|entry| !deps_of(entry).is_empty());
+            run.story.removed().contains(&X.0) && run.wanted.keys().any(names)
+        };
+        let short = shrink(run, &rules, |run| is_restored(run).then_some(()));
+        assert_eq!(all_ops(&short), [rename()], "{}", as_code(&short));
+    }
+
     #[test]
     fn honest_device_creates_a_folder_again_that_it_moves() {
         let counts = for_seeds(500, |seed| {
@@ -1294,6 +1315,30 @@ fn shrinking_keeps_what_is_settled() {
         all_ops(run).iter().any(names_two) && settled(run).iter().any(|last| last.entry.seq > 1)
     });
     assert_eq!(short.story, history(0), "{}", as_code(&short));
+}
+
+/// The count alone does not say how many entries are needed.
+#[test]
+fn shrinking_makes_counts_small() {
+    let [a, b] = HONEST;
+    for (count, least) in [(u32::MAX, 1), (9, 2), (3, 3)] {
+        let mut story = Story::default();
+        let mut last = story.write((a, 1), None, &[], vec![]);
+        for _ in 0..3 {
+            last = story.write((a, 1), Some(last), &[], vec![]);
+        }
+        story.write((b, 1), None, &[], vec![settle(last, count)]);
+        let named = move |run: &Run| {
+            let ops = all_ops(run);
+            let counts = ops.iter().filter_map(|op| match op {
+                Op::Settle { count, .. } => Some(*count),
+                _ => None,
+            });
+            counts.max()
+        };
+        let short = shorten(known_to(a, &story), |run| named(run) >= Some(least));
+        assert_eq!(named(&short), Some(least), "{}", as_code(&short));
+    }
 }
 
 /// A shorter history can have another failure, which may be known already. That is not the one to
@@ -2008,6 +2053,117 @@ fn oracle_does_not_miss_a_refused_entry() {
     assert_eq!(lost(Some(5), true), BTreeSet::new());
 }
 
+/// For the rules, an entry in a wrong place does not exist. So it settles nothing, and no branch goes
+/// through it.
+#[test]
+fn oracle_does_not_go_through_a_refused_entry() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![rename()]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let x3 = story.write(X, Some(x2), &[], vec![rename()]);
+    story.set_number(x2, 5);
+    let [v1, v3] = [x1, x3].map(|step| id(&story, step.0, 0));
+    assert_eq!(lost_of_removed(&story, &[x3]), [v1]);
+    assert_eq!(lost_of_removed(&story, &[x1, x3]), []);
+
+    story.write((HONEST[0], 1), None, &[], vec![settle(x2, 2)]);
+    assert_eq!(lost_of_removed(&story, &[]), sorted(vec![v1, v3]));
+}
+
+/// A stop says something only about its own branch.
+#[test]
+fn oracle_wants_a_stop_on_the_same_branch() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2a = story.unreadable(X, Some(x1), Content::Damaged);
+    let y1 = story.write(Y, None, &[], vec![]);
+    let x2b = story.write(X, Some(x1), &[y1], vec![rename()]);
+    let missing = head(&story, y1.0);
+    let [tip, damaged, waiting] = [x1, x2a, x2b].map(|step| head(&story, step.0));
+    story.lose(y1);
+    let run = known_to(HONEST[0], &story);
+    let mut shown = log(&[tip]);
+    shown.stops.insert(damaged, Stop::Damaged);
+    let lost = |shown: &LogView| {
+        let mut end = Snapshot::default();
+        end.logs.insert(X, shown.clone());
+        lost_versions(&run, &end)
+    };
+    assert_eq!(lost(&shown), [id(&story, x2b.0, 0)]);
+    let stop = Stop::Dependencies(BTreeSet::from([missing]));
+    shown.stops.insert(waiting, stop);
+    assert_eq!(lost(&shown), []);
+}
+
+/// In a closed log, a damaged or missing entry stays so. The user has to learn what is lost
+/// behind it. A log that has gone past its cuts still shows the stop, but that is not enough.
+#[test]
+fn oracle_wants_a_message_in_a_closed_log() {
+    let a = HONEST[0];
+    // The content of X:2, or `None` if it is missing, and whether the user gets the message.
+    let is_lost = |second: Option<Content>, cut: Cutting, is_told: bool| {
+        let mut story = Story::default();
+        let x1 = story.write(X, None, &[], vec![]);
+        let x2 = story.unreadable(X, Some(x1), second.clone().unwrap_or(Content::Damaged));
+        let x3 = story.write(X, Some(x2), &[], vec![rename()]);
+        let other = story.write(X, Some(x1), &[], vec![]);
+        let [tip, gap, last] = [x1, x2, x3].map(|step| head(&story, step.0));
+        match cut {
+            Cutting::Nothing => {}
+            Cutting::BeforeAll => _ = story.cut_log(X, None),
+            Cutting::EndIsMissing => _ = story.cut_log(X, Some(other)),
+        }
+        story.lose(other);
+        let (stopped, stop) = match second {
+            None => (last, Stop::Previous(gap)),
+            Some(Content::Damaged) => (gap, Stop::Damaged),
+            Some(Content::Locked) => (gap, Stop::Locked),
+            _ => (gap, Stop::NewerFormat),
+        };
+        if second.is_none() {
+            story.lose(x2);
+        }
+        let mut shown = log(&[tip]);
+        shown.stops.insert(stopped, stop);
+        let mut end = Snapshot::default();
+        end.logs.insert(X, shown);
+        if is_told {
+            end.notices.insert(Notice::Recoverable(last));
+        }
+        let lost = lost_versions(&known_to(a, &story), &end);
+        assert!(lost.is_empty() || lost == [id(&story, x3.0, 0)]);
+        !lost.is_empty()
+    };
+    for second in [None, Some(Content::Damaged)] {
+        let second = || second.clone();
+        assert!(is_lost(second(), Cutting::BeforeAll, false));
+        assert!(!is_lost(second(), Cutting::BeforeAll, true));
+        // Nothing is decided yet.
+        assert!(!is_lost(second(), Cutting::Nothing, false));
+        assert!(!is_lost(second(), Cutting::EndIsMissing, false));
+    }
+    // These can still act.
+    for second in [Content::Locked, Content::NewerFormat] {
+        assert!(!is_lost(Some(second), Cutting::BeforeAll, false));
+    }
+}
+
+/// How a log is closed.
+#[derive(Clone, Copy)]
+enum Cutting {
+    Nothing,
+    BeforeAll,
+    EndIsMissing,
+}
+
+fn rename() -> Op {
+    Op::Move {
+        node: NODE,
+        parent: NodeId::ROOT,
+        name: "b".to_owned(),
+    }
+}
+
 fn create_folder() -> Op {
     Op::Create {
         node: FOLDER,
@@ -2114,6 +2270,33 @@ fn oracle_knows_that_a_deletion_is_unconfirmed() {
     assert!(!is_lost(&[&[x3]], &[x3]));
     assert!(is_lost(&[&[x3], &[x1]], &[x3]));
     assert!(is_lost(&[&[x3], &[]], &[x3]));
+}
+
+/// Another entry has the number of the missing end. A member vouches for it, but its deletion needs
+/// the user.
+#[test]
+fn oracle_wants_a_question_about_another_branch() {
+    let a = (HONEST[0], 1);
+    let mut story = Story::default();
+    let a1 = story.write(a, None, &[], vec![put(1, &[])]);
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let x2a = story.write(X, Some(x1), &[], vec![]);
+    let x2b = story.write(X, Some(x1), &[], vec![delete(version(a1, 0))]);
+    story.cut_device(X.0, &[x2a]);
+    let b1 = story.write((HONEST[1], 1), None, &[x2b], vec![]);
+    let deletion = id(&story, x2b.0, 0);
+    let [last_a, last_x, last_b] = [a1, x2b, b1].map(|step| head(&story, step.0));
+    let v1 = id(&story, a1.0, 0);
+    story.lose(x2a);
+    let run = known_to(a.0, &story);
+    let mut end = Snapshot::default();
+    for last in [last_a, last_x, last_b] {
+        end.logs.insert(last.entry.log(), log(&[last]));
+    }
+    open(&mut end, v1.entry, v1.op);
+    assert_eq!(lost_versions(&run, &end), [deletion]);
+    end.notices.insert(Notice::UnconfirmedDelete(deletion));
+    assert_eq!(lost_versions(&run, &end), []);
 }
 
 /// The user has to be asked about a deletion or an unpinning that has no effect.
@@ -2414,6 +2597,107 @@ fn entry_that_still_waited_is_imposed() {
         |story, _| Some(story.cut_log((Y.0, 2), None)),
         false
     ));
+}
+
+/// The device had the entry before the removal, but it could not read the one that has to act first.
+#[test]
+fn entry_after_a_locked_one_is_imposed() {
+    let a = HONEST[0];
+    // Whether X:2 follows the locked entry or names it.
+    for follows in [true, false] {
+        let mut story = Story::default();
+        let (first, last) = match follows {
+            true => {
+                let x1 = story.write(X, None, &[], vec![]);
+                (x1, story.write(X, Some(x1), &[], vec![]))
+            }
+            false => {
+                let y1 = story.write(Y, None, &[], vec![]);
+                (y1, story.write(X, None, &[y1], vec![]))
+            }
+        };
+        let removal = story.cut_device(X.0, &[]);
+        let imposed_after = |start: Event| {
+            let rest = [last, removal, first].map(Event::Got);
+            let events = [start].into_iter().chain(rest);
+            let run = Run {
+                events: events.map(|event| (a, event)).collect(),
+                story: story.clone(),
+                stolen: BTreeSet::from([X.0]),
+                wanted: BTreeMap::new(),
+            };
+            let mut end = Snapshot::default();
+            end.logs.insert(X, log(&[head(&story, last.0)]));
+            imposed(&run, &end).into_iter().collect::<BTreeSet<_>>()
+        };
+        let mut all = BTreeSet::from([head(&story, last.0)]);
+        if follows {
+            all.insert(head(&story, first.0));
+        }
+        assert_eq!(imposed_after(Event::Locked(first)), all);
+        assert_eq!(imposed_after(Event::Got(first)), BTreeSet::new());
+    }
+}
+
+/// B applied X:1 in time and vouched for it. It does not matter that B is removed later.
+#[test]
+fn reason_of_a_removed_device_counts() {
+    let [a, b] = HONEST;
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let removal = story.cut_device(X.0, &[]);
+    let b1 = story.write((b, 1), None, &[x1], vec![]);
+    let a1 = story.write((a, 1), None, &[x1, b1], vec![]);
+    let removal_of_b = story.cut_device(b, &[b1]);
+    let events = |b_is_late: bool| {
+        let of_b = match b_is_late {
+            false => [x1, removal, b1],
+            true => [removal, x1, b1],
+        };
+        let of_a = [removal, x1, b1, a1, removal_of_b];
+        let of_b = of_b.map(|step| (b, Event::Got(step)));
+        [&of_b[..], &of_a.map(|step| (a, Event::Got(step)))].concat()
+    };
+    let imposed_in = |events: Vec<(DeviceId, Event)>| {
+        let run = Run {
+            events,
+            story: story.clone(),
+            stolen: BTreeSet::from([X.0]),
+            wanted: BTreeMap::new(),
+        };
+        let mut end = Snapshot::default();
+        end.logs.insert(X, log(&[head(&story, x1.0)]));
+        imposed(&run, &end)
+    };
+    assert_eq!(imposed_in(events(false)), []);
+    assert_eq!(imposed_in(events(true)), [head(&story, x1.0)]);
+}
+
+/// The first removal covers X:2, so the device applied it. The second one does not.
+#[test]
+fn entry_inside_the_known_removals_has_a_reason() {
+    let a = HONEST[0];
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let first = story.cut_device(X.0, &[x2]);
+    let second = story.cut_device(X.0, &[x1]);
+    let a1 = story.write((a, 1), None, &[x2], vec![]);
+    let imposed_after = |order: [StepNo; 5]| {
+        let events = order.map(|step| (a, Event::Got(step)));
+        let run = Run {
+            events: events.to_vec(),
+            story: story.clone(),
+            stolen: BTreeSet::from([X.0]),
+            wanted: BTreeMap::new(),
+        };
+        let mut end = Snapshot::default();
+        end.logs.insert(X, log(&[head(&story, x2.0)]));
+        imposed(&run, &end)
+    };
+    assert_eq!(imposed_after([first, x1, x2, second, a1]), []);
+    let late = imposed_after([first, second, x1, x2, a1]);
+    assert_eq!(late, [head(&story, x2.0)]);
 }
 
 /// A hidden entry is not fine because some entry vouches for it. It has to be one of another stolen

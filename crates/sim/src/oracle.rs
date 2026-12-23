@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use model::input::{Content, Cut, End, Entry, Input, LogId};
-use model::snapshot::{Notice, OpId, Snapshot};
+use model::snapshot::{Notice, OpId, Snapshot, Stop};
 use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
 use crate::deliver::{entries, received};
@@ -22,8 +22,9 @@ use crate::generate::{Event, Run};
 ///   equal contents are there. If the entry has a deletion or an unpinning that has no effect, the
 ///   user has to be asked about it, whether the entry is settled or not.
 /// - If an entry does not act, but has changes, somebody has to have settled it, or there is a
-///   message about it, or its branch shows a stop. An entry in a wrong place is told about
-///   elsewhere, but this says nothing about those after it.
+///   message about it, or its branch shows a stop. In a closed log, a damaged or missing entry is
+///   not enough: the user has to learn what is lost behind it. An entry in a wrong place is told
+///   about elsewhere, but this says nothing about those after it.
 pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
     let removed = run.story.removed();
     let left = run.devices().into_iter().filter(|id| !removed.contains(id));
@@ -423,14 +424,20 @@ impl<'a> Known<'a> {
 
     /// Whether the user learns that this entry does not act.
     fn is_reported(&self, entry: &Entry, end: &Snapshot) -> bool {
-        let log = end.logs.get(&entry.at.log());
-        let stops = |entry: &Entry| log.is_some_and(|log| log.stops.contains_key(&entry.head()));
+        let stops = end.logs.get(&entry.at.log()).map(|log| &log.stops);
+        let is_closed = self.has_an_end(&entry.at);
+        let waits = |entry: &Entry| match stops.and_then(|stops| stops.get(&entry.head())) {
+            // In a closed log, nobody waits for a better entry any more.
+            Some(Stop::Damaged | Stop::Previous(_)) => !is_closed,
+            Some(Stop::Dependencies(_) | Stop::Locked | Stop::NewerFormat) => true,
+            None => false,
+        };
         let is_offered = end.notices.iter().any(|notice| match notice {
             Notice::Recoverable(last) => self.branch(last.hash).any(|e| e.hash == entry.hash),
             _ => false,
         });
         // The rest of the branch waits with the entry that has stopped.
-        is_offered || self.branch(entry.hash).any(stops)
+        is_offered || self.branch(entry.hash).any(waits)
     }
 
     /// Whether the entry and all before it can be read.

@@ -316,6 +316,7 @@ fn shrink_entries(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
                 });
             }
         }
+        shrink_counts(run, fails, step);
         let Some(entry) = entry(&run.story, step) else {
             continue;
         };
@@ -331,6 +332,26 @@ fn shrink_entries(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
         }
         keep_if(run, fails, |run| run.story.entry_mut(step).epoch = None);
         keep_if(run, fails, |run| run.story.entry_mut(step).seq = None);
+    }
+}
+
+/// A `Settle` that names more entries than there are looks as if it needed all of them.
+fn shrink_counts(run: &mut Run, fails: &impl Fn(&Run) -> bool, step: StepNo) {
+    for op in 0..ops(&run.story, step).len() {
+        while let Op::Settle { count, .. } = ops(&run.story, step)[op] {
+            for new in [1, count / 2, count - 1] {
+                if (1..count).contains(&new) {
+                    keep_if(run, fails, |run| {
+                        if let Op::Settle { count, .. } = &mut ops_mut(&mut run.story, step)[op] {
+                            *count = new.min(*count);
+                        }
+                    });
+                }
+            }
+            if matches!(ops(&run.story, step)[op], Op::Settle { count: now, .. } if now == count) {
+                break;
+            }
+        }
     }
 }
 
