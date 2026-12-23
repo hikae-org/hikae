@@ -1686,12 +1686,17 @@ fn node_without_a_create_keeps_its_folder() -> Scenario {
 }
 
 /// B:2 gives the folder p a place, but nothing creates it. So it is not shown, not even because of
-/// g, and g has no folder.
+/// g and h, and they have no folder. Nothing creates h either, so there are two messages about it.
 fn folder_without_a_create_is_not_a_parent() -> Scenario {
     let (mut s, a1) = start();
     let ops = vec![create(G, P, "g.txt"), put(G, &[], "w1")];
     let b1 = s.write(B, None, &[], ops);
-    let b2 = s.write(B, Some(b1), &[], vec![rename(P, ROOT, "p")]);
+    let ops = vec![
+        rename(P, ROOT, "p"),
+        put(H, &[], "u1"),
+        rename(H, P, "h.txt"),
+    ];
+    let b2 = s.write(B, Some(b1), &[], ops);
 
     let mut e = Expected::new(&s, &[(a1, 1), (b1, 1), (b2, 2)]);
     e.log(A, &[a1]);
@@ -1700,7 +1705,10 @@ fn folder_without_a_create_is_not_a_parent() -> Scenario {
     e.node(G, (b1, 0), (P, "g.txt"), &[(b1, 1)]);
     e.uncreated(P, Some((ROOT, "p")), &[]);
     e.hidden(P);
+    e.uncreated(H, Some((P, "h.txt")), &[(b2, 1)]);
     e.notice(Notice::NoParent(G));
+    e.notice(Notice::NoCreate(H));
+    e.notice(Notice::NoParent(H));
     e.done("folder_without_a_create_is_not_a_parent")
 }
 

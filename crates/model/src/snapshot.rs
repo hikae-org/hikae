@@ -183,7 +183,8 @@ pub enum Notice {
     MoveSkipped(OpId),
     /// A shown file or symbolic link that nothing creates.
     NoCreate(NodeId),
-    /// A shown node that was created, but has no place or lies in a folder that nothing creates.
+    /// A shown node that was created, but has no place. Or any shown node, created or not, that lies
+    /// in a folder that nothing creates. So a node can have both this message and `NoCreate`.
     NoParent(NodeId),
     /// All versions of the node are closed, at least one of them by a `Delete`. And there is an
     /// acting rename, not a skipped one, that nobody had seen whose `Delete` closed a version of
