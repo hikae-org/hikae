@@ -141,9 +141,8 @@ pub fn verify_entry(author: &DevicePublic, raw: RawEntry) -> Result<VerifiedEntr
 /// Decrypts an entry and checks all of its contents. Its place in the log is the task of
 /// [`ChainVerifier`].
 ///
-/// Before the call, check that entries of the author still count and add the entry to its
-/// log. The documentation of the [crate] shows the whole order. An error here is not a
-/// reason to skip the entry:
+/// Before the call, check that the entry counts and add it to its log. The documentation of
+/// the [crate] shows the whole order. An error here is not a reason to skip the entry:
 ///
 /// - [`CryptoError::WrongKey`] is a mistake of the caller. The entry was not looked at.
 /// - Any other error is the fault of the author, who has signed these bytes. The entry
@@ -192,12 +191,11 @@ pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, C
 ///   folder key nobody sees that.
 /// - That the epoch in the header is real. Only [`open_entry`] compares it with a secret.
 /// - That the log is complete: newer entries may be withheld.
-/// - That the entry still counts. If the log gets an end, accepted entries can be beyond it,
-///   and this type cannot take them back.
-/// - That entries of the device still count. After a removal, the device can continue its
-///   own logs or start new ones, in an old epoch too. The epoch rule stops this only after
-///   an entry in a newer epoch: the device can still start another branch before that entry.
-///   The rule does not replace the end of a log.
+/// - That the entry counts. After a removal, accepted entries of the device may not count any
+///   more, and this type cannot take them back. The device can also continue its own logs or
+///   start new ones, in an old epoch too. The epoch rule stops this only after an entry in a
+///   newer epoch: the device can still start another branch before that entry. The rule does
+///   not replace the record about the removal.
 ///
 /// # Memory
 ///
@@ -236,7 +234,7 @@ pub enum ChainError {
     #[error("a different entry with this number was accepted before")]
     Fork,
     /// The entry before it may be on another branch. For the first entry of a log, the hash
-    /// must be all zeros, so there this is always an error of the entry.
+    /// must be all zeros, so a first entry with this error can never be accepted.
     #[error("the entry names a different previous entry")]
     BadPrevHash,
     /// Not a failure by itself: an old entry may simply arrive again. Its hash is no
@@ -244,8 +242,8 @@ pub enum ChainError {
     /// stored entries of this number. If it differs from all of them, it is on another branch.
     #[error("the entry is older than the last accepted one")]
     Old,
-    /// The entry follows the last accepted one, so this is an error on every branch. Epochs
-    /// are ordered by number and then by hash.
+    /// The entry follows the last accepted one, so it can never be accepted, on any branch.
+    /// Epochs are ordered by number and then by hash.
     #[error("the entry uses an older epoch than the entry before it")]
     OlderEpoch,
 }

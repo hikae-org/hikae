@@ -56,17 +56,19 @@ message SetRole {
 
 message RemoveMember {
   bytes device = 1; // 32 bytes
-  // The ends of its logs. A log that is not named here ends before its first entry. Entries
-  // beyond the end are kept, but they count only if another entry vouches for them, and even
-  // then their Delete operations have no effect. See "Ends of logs" in entry.proto.
+  // The last entries of its logs that the administrator has applied. After a fork, a log is
+  // here several times, once for each branch. A log that is not named ends before its first
+  // entry. All other entries of the device are kept, but they count only if an entry of a
+  // device that is not removed vouches for them. Even then, their Delete operations may have
+  // no effect. See "Ends of logs" in entry.proto.
   repeated LastEntry last_entries = 2;
 }
 
-// Ends one log at the named entry. This entry and those before it, found through prev_hash,
-// count. All others in this log are kept, but they count only if another entry vouches for
-// them. After a fork, the named entry can be on any branch. Unlike RemoveMember, this does
-// not touch the other logs of the device, and Delete operations beyond the end can have an
-// effect. See "Ends of logs" in entry.proto.
+// Closes one log at the named entry. This does not change which entries count, not even for
+// those after the named one. It only means that other logs do not wait for entries of this
+// log any more, and that old data can be cleaned up again. After a fork, the named entry can
+// be on any branch. Unlike RemoveMember, this does not touch the other logs of the device.
+// See "Ends of logs" in entry.proto.
 message CloseLog {
   bytes folder = 1; // 16 bytes
   bytes device = 2; // 32 bytes
@@ -75,7 +77,8 @@ message CloseLog {
   bytes hash = 5; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
-// The end of one log. Every folder has its own log for each device and incarnation.
+// The end of one branch of a log. Every folder has its own log for each device and
+// incarnation.
 message LastEntry {
   bytes folder = 1; // 16 bytes
   fixed64 incarnation = 2;

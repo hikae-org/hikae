@@ -11,13 +11,13 @@
 //!    an unknown folder or author is dropped, and asked for again when the list of folders
 //!    or devices changes.
 //! 3. The caller decides whether the entry counts, looking at [`VerifiedEntry::header`].
-//!    Only administrators and members write entries. A log has an end if it was closed or
-//!    its device was removed. The entry named as the end and those before it, found through
-//!    `prev_hash`, count. Any other entry of this log counts only if an entry that counts
-//!    names it, or a later entry of its branch, in `deps`. If it does not count, it is kept
-//!    but not applied, because such `deps` may still arrive. `proto/entry.proto` has all
-//!    rules about the ends of logs. No code applies them yet.
-//! 4. The place of the entry is checked against the entry that its `prev_hash` names. A fork
+//!    Only administrators and members write entries. If the author has been removed from the
+//!    group, an entry counts only if all records about the removal cover it, or if an entry
+//!    of a device that is not removed names it, or a later entry of its branch, in `deps`. If
+//!    it does not count, it is kept but not applied, because such `deps` may still arrive.
+//!    `proto/entry.proto` has all rules about the ends of logs. No code applies them yet.
+//! 4. The place of the entry is checked against the entry that its `prev_hash` names. An
+//!    entry in a wrong place is not accepted: for all other rules it does not exist. A fork
 //!    is not an error: a log can have several branches, and all of them count.
 //!    [`ChainVerifier::accept`] does this check for one branch of each log. It refuses the
 //!    entries of all other branches, even if nothing is wrong with them. The caller must not
@@ -28,10 +28,11 @@
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after
 //! step 4. An entry that cannot be opened stays in its log, so both kinds of devices see the
-//! same logs. A blind node does not know the ends of logs and keeps the entries beyond them.
+//! same logs. A blind node does not know the ends of logs and keeps all entries of removed
+//! devices.
 //!
 //! An error in the first two steps says nothing about the device in the header, because
-//! anyone can write any bytes. Such an entry is dropped. A later error is the fault of
+//! anyone can write any bytes. Such an entry is dropped. An error in step 5 is the fault of
 //! the author. The entry is not skipped, because that would make devices disagree about
 //! the folder. Its branch of the log stops, but the folder does not:
 //!
@@ -42,10 +43,8 @@
 //! - No checkpoint is made and nothing is cleaned up until the log is closed or the
 //!   program is updated. The user sees the error all this time.
 //!
-//! Step 3 comes before all these errors, so nothing that a removed device writes after its
-//! removal can stop a log for good, not even an unknown operation. While the entry named as
-//! the end is missing, an entry with a lower number can stop its branch, but only until the
-//! named entry arrives.
+//! Once the entries named in the removal of a device are here, nothing in its logs can make
+//! other logs wait, not even an unknown operation.
 
 mod aead;
 mod check;
