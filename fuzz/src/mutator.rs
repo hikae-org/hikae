@@ -51,6 +51,8 @@ struct Field {
 #[derive(Clone)]
 enum Value {
     Number(u64),
+    /// Takes eight bytes, whatever its value.
+    Fixed(u64),
     Bytes(Vec<u8>),
     Message(Vec<Field>),
 }
@@ -97,6 +99,11 @@ fn parse(mut bytes: &[u8], depth: usize) -> Option<Vec<Field>> {
         }
         let value = match key & 7 {
             0 => Value::Number(read_number(&mut bytes)?),
+            1 => {
+                let (number, rest) = bytes.split_first_chunk()?;
+                bytes = rest;
+                Value::Fixed(u64::from_le_bytes(*number))
+            }
             2 => {
                 let len = usize::try_from(read_number(&mut bytes)?).ok()?;
                 let (inner, rest) = bytes.split_at_checked(len)?;
@@ -134,14 +141,15 @@ fn write_number(mut number: u64, long: &mut Option<usize>, out: &mut Vec<u8>) {
 
 fn write(message: &[Field], long: &mut Option<usize>, out: &mut Vec<u8>) {
     for field in message {
-        let wire_type = if matches!(field.value, Value::Number(_)) {
-            0
-        } else {
-            2
+        let wire_type = match field.value {
+            Value::Number(_) => 0,
+            Value::Fixed(_) => 1,
+            Value::Bytes(_) | Value::Message(_) => 2,
         };
         write_number(field.number << 3 | wire_type, long, out);
         match &field.value {
             Value::Number(number) => write_number(*number, long, out),
+            Value::Fixed(number) => out.extend_from_slice(&number.to_le_bytes()),
             Value::Bytes(bytes) => {
                 write_number(bytes.len() as u64, long, out);
                 out.extend_from_slice(bytes);
@@ -185,7 +193,7 @@ fn message_at<'a>(message: &'a mut Vec<Field>, left: &mut usize) -> Option<&'a m
 /// Adds one to the last number of a field, looking inside its messages.
 fn change_a_number(field: &mut Field, random: &mut Random) -> bool {
     match &mut field.value {
-        Value::Number(number) => {
+        Value::Number(number) | Value::Fixed(number) => {
             *number = number.wrapping_add(1 + random.below(3) as u64);
             true
         }
@@ -198,7 +206,7 @@ fn change_a_number(field: &mut Field, random: &mut Random) -> bool {
 }
 
 /// Numbers around the limits of the format and of its types.
-const NUMBERS: [u64; 18] = [
+const NUMBERS: [u64; 21] = [
     0,
     1,
     2,
@@ -207,6 +215,10 @@ const NUMBERS: [u64; 18] = [
     999,
     1000,
     1024,
+    // Segments of 1, 64 and 1024 rows.
+    36,
+    64 * 36,
+    1024 * 36,
     16384,
     65535,
     65536,
@@ -279,7 +291,7 @@ fn edit(
         // Another field or another member of a oneof.
         5 => target[index].number = 1 + random.below(10) as u64,
         _ => match &mut target[index].value {
-            Value::Number(number) => {
+            Value::Number(number) | Value::Fixed(number) => {
                 *number = match random.below(3) {
                     0 => NUMBERS[random.below(NUMBERS.len())],
                     1 => number.wrapping_add(1),

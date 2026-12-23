@@ -6,8 +6,9 @@
 
 use hikae_fuzz::mutate;
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, NodeId, Op, RawEntry,
-    VersionId, WireError, decode_body, decode_raw, encode_body, encode_header, encode_raw,
+    ChunkRef, DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead,
+    Manifest, Mtime, NodeId, Op, RawEntry, VersionId, WireError, decode_body, decode_raw,
+    encode_body, encode_header, encode_raw,
 };
 
 const MAX: usize = 64 * 1024;
@@ -34,32 +35,42 @@ fn reaches(input: &[u8], read: impl Fn(&[u8]) -> bool, found: impl Fn(&[u8]) -> 
         if found(&next) {
             return true;
         }
-        if read(&next) && next.len() < 1024 && kept.len() < 256 && !kept.contains(&next) {
+        if read(&next) && next.len() < 8 * 1024 && kept.len() < 256 && !kept.contains(&next) {
             kept.push(next);
         }
     }
     false
 }
 
-fn version(seq: u64) -> VersionId {
-    VersionId {
-        entry: EntryRef {
-            device: DeviceId([3; 32]),
-            incarnation: 1,
-            seq,
-        },
-        op: 2,
+fn version(op: u16) -> VersionId {
+    VersionId::OtherEntry {
+        hash: Hash32([3; 32]),
+        op,
     }
+}
+
+const FIRST: EntryRef = EntryRef {
+    device: DeviceId([3; 32]),
+    incarnation: 7,
+    seq: 1,
+};
+
+fn body(deps: Vec<LogHead>, op: Op) -> Vec<u8> {
+    encode_body(&EntryBody {
+        deps,
+        wall_time_ms: 0,
+        ops: vec![op],
+    })
 }
 
 fn entry() -> Vec<u8> {
     let header = EntryHeader {
         suite: 1,
         folder: FolderId([1; 16]),
-        entry: version(1).entry,
+        entry: FIRST,
         prev_hash: Hash32([0; 32]),
         epoch: EpochId {
-            number: 0,
+            number: 1,
             hash: Hash32([4; 32]),
         },
     };
@@ -67,20 +78,20 @@ fn entry() -> Vec<u8> {
         header_bytes: encode_header(&header),
         nonce: [5; 24],
         ciphertext: vec![6; 16],
+        ed25519: [7; 64],
+        mldsa65: [8; 3309],
     })
 }
 
 #[test]
 fn a_list_inside_two_messages_grows() {
-    let body = encode_body(&EntryBody {
-        lamport: 7,
-        deps: vec![],
-        wall_time_ms: 0,
-        ops: vec![Op::Delete {
+    let body = body(
+        vec![],
+        Op::Delete {
             node: NodeId([8; 16]),
             base: vec![version(1), version(2)],
-        }],
-    });
+        },
+    );
     assert!(reaches(
         &body,
         |bytes| decode_body(bytes).is_ok(),
@@ -100,6 +111,69 @@ fn a_number_grows_inside_the_header() {
         &entry(),
         |bytes| decode_raw(bytes).is_ok(),
         |bytes| decode_raw(bytes).is_ok_and(|(_, header)| header.suite >= 16384),
+    ));
+}
+
+/// The incarnation is the only number of the format that always takes eight bytes.
+#[test]
+fn a_number_of_fixed_length_changes() {
+    assert!(reaches(
+        &entry(),
+        |bytes| decode_raw(bytes).is_ok(),
+        |bytes| {
+            decode_raw(bytes).is_ok_and(|(_, header)| header.entry.incarnation > u64::MAX / 2)
+        },
+    ));
+    let head = LogHead {
+        entry: FIRST,
+        hash: Hash32([4; 32]),
+    };
+    let ack = Op::Ack {
+        group: Hash32([5; 32]),
+    };
+    // Another log of the same device, which takes a new incarnation in a copy of `head`.
+    assert!(reaches(
+        &body(vec![head], ack),
+        |bytes| decode_body(bytes).is_ok(),
+        |bytes| decode_body(bytes).is_ok_and(|body| body.deps.len() >= 2),
+    ));
+}
+
+/// The length of a segment is a multiple of a row, and the size of the file has to fit
+/// the number of rows.
+#[test]
+fn a_segment_changes_its_length() {
+    let segment = |id, rows: u32| ChunkRef {
+        id: Hash32([id; 32]),
+        len: rows * 36,
+    };
+    let put = Op::Put {
+        node: NodeId([8; 16]),
+        base: vec![],
+        manifest: Manifest::Segmented {
+            segments: vec![segment(1, 1024), segment(2, 100), segment(3, 5)],
+            size: 1 << 20,
+        },
+        mtime: Mtime { secs: 0, nanos: 0 },
+        exec: false,
+    };
+    let segments = |bytes: &[u8]| {
+        let op = decode_body(bytes).ok()?.ops.into_iter().next()?;
+        match op {
+            Op::Put {
+                manifest: Manifest::Segmented { segments, .. },
+                ..
+            } => Some(segments),
+            _ => None,
+        }
+    };
+    assert!(reaches(
+        &body(vec![], put),
+        |bytes| decode_body(bytes).is_ok(),
+        |bytes| {
+            let lens = segments(bytes).unwrap_or_default();
+            lens.iter().any(|segment| segment.len == 64 * 36)
+        },
     ));
 }
 

@@ -5,12 +5,12 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crypto::{ChainError, CryptoError, EpochSecret, folder_key, seal_entry};
-use hikae_fuzz::{check_chain, check_decode_body, check_decode_raw};
+use crypto::{ChainError, CryptoError, EpochSecret, folder_key, seal_entry, verify_entry};
+use hikae_fuzz::{Refusal, check_chain, check_decode_body, check_decode_raw, device};
 use serde_json::Value;
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES,
-    MAX_ENTRY_BYTES, MAX_NAME_BYTES, NodeId, Op, RawEntry, decode_body, encode_body, encode_raw,
+    EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES, MAX_ENTRY_BYTES,
+    MAX_NAME_BYTES, NodeId, Op, RawEntry, WireError, decode_body, encode_body, encode_raw,
 };
 use zeroize::Zeroizing;
 
@@ -36,10 +36,28 @@ fn array<const N: usize>(value: &Value) -> [u8; N] {
     unhex(value).try_into().unwrap()
 }
 
-fn vectors() -> Vec<Vector> {
+fn file() -> Value {
     let file = include_str!("../../testdata/vectors/entries-v1.json");
-    let file: Value = serde_json::from_str(file).unwrap();
+    serde_json::from_str(file).unwrap()
+}
+
+/// A body is given as pieces, each repeated a number of times.
+fn body_of(vector: &Value) -> Vec<u8> {
+    let parts = vector["body"].as_array().unwrap();
+    parts
+        .iter()
+        .flat_map(|part| unhex(&part["hex"]).repeat(part["times"].as_u64().unwrap() as usize))
+        .collect()
+}
+
+fn vectors() -> Vec<Vector> {
+    let file = file();
     let folder = FolderId(array(&file["folder"]));
+    let author = device([
+        array(&file["device"]["ed25519_seed"]),
+        array(&file["device"]["mldsa65_seed"]),
+    ]);
+    let public = author.public();
     let entries = file["entries"].as_array().unwrap();
     entries
         .iter()
@@ -50,44 +68,41 @@ fn vectors() -> Vec<Vector> {
                 .iter()
                 .find(|epoch| epoch["number"] == vector["epoch"])
                 .unwrap();
+            let number = vector["epoch"].as_u64().unwrap().try_into().unwrap();
+            let incarnation = vector["incarnation"].as_str().unwrap();
             let header = EntryHeader {
                 suite: 1,
                 folder,
                 entry: EntryRef {
-                    device: DeviceId(array(&file["device"])),
-                    incarnation: vector["incarnation"].as_u64().unwrap().try_into().unwrap(),
+                    device: author.id(),
+                    incarnation: u64::from_str_radix(incarnation, 16).unwrap(),
                     seq: vector["seq"].as_u64().unwrap(),
                 },
                 prev_hash: Hash32(array(&vector["prev_hash"])),
                 epoch: EpochId {
-                    number: vector["epoch"].as_u64().unwrap().try_into().unwrap(),
+                    number,
                     hash: Hash32(array(&epoch["hash"])),
                 },
             };
             let secret = EpochSecret::from_bytes(Zeroizing::new(array(&epoch["secret"])));
-            let body: Vec<u8> = vector["body"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|part| {
-                    unhex(&part["hex"]).repeat(part["times"].as_u64().unwrap() as usize)
-                })
-                .collect();
-            let raw = seal_entry(
-                &folder_key(&secret, &folder),
+            let body = body_of(vector);
+            let mut raw = seal_entry(
+                &folder_key(number, &secret, &folder),
+                &author,
                 &header,
                 &decode_body(&body).unwrap(),
                 array(&vector["nonce"]),
             )
             .unwrap();
-            // The seed is exactly the entry of the vector.
-            assert_eq!(
-                crypto::entry_hash(&encode_raw(&raw)).0,
-                array(&vector["hash"])
-            );
+            // ML-DSA signatures differ every time. With the one of the vector, the seed is
+            // exactly the entry of the vector.
+            raw.mldsa65 = array(&vector["mldsa65"]);
+            let verified = verify_entry(&public, raw).unwrap();
+            assert_eq!(verified.hash().0, array(&vector["hash"]));
+            assert_eq!(verified.raw().ed25519, array(&vector["ed25519"]));
             Vector {
                 seq: header.entry.seq,
-                raw,
+                raw: verified.into_raw(),
                 body,
             }
         })
@@ -126,6 +141,15 @@ fn decode_raw_seeds() {
         write("decode_raw", &format!("seed-header-{}", vector.seq), header);
     }
     assert_eq!(entries, 5);
+
+    // Every way to break a header, each of them one edit away from a good one.
+    let file = file();
+    let rejected = file["rejected_headers"].as_array().unwrap();
+    for (i, vector) in rejected.iter().enumerate() {
+        let header = unhex(&vector["hex"]);
+        assert!(!check_decode_raw(&header), "{}", vector["name"]);
+        write("decode_raw", &format!("seed-bad-header-{i}"), &header);
+    }
 }
 
 #[test]
@@ -147,14 +171,45 @@ fn decode_body_seeds() {
     // The first vector has every operation. Each of them alone is a short input
     // that is cheap to mutate.
     let every = decode_body(&vectors()[0].body).unwrap();
-    for (i, op) in every.ops.iter().enumerate() {
-        let body = encode_body(&EntryBody {
-            ops: vec![op.clone()],
+    let body = |ops| {
+        encode_body(&EntryBody {
+            ops,
             ..every.clone()
-        });
-        assert!(check_decode_body(&body), "operation {i}");
-        write("decode_body", &format!("seed-op-{i}"), &body);
+        })
+    };
+    let moved = &every.ops[6];
+    assert!(matches!(moved, Op::Move { .. }));
+    let mut need_more = 0;
+    for (i, op) in every.ops.iter().enumerate() {
+        let mut bytes = body(vec![op.clone()]);
+        // An operation can name an earlier one of its own entry, so there has to be one.
+        if decode_body(&bytes).is_err() {
+            assert!(!check_decode_body(&bytes), "operation {i}");
+            bytes = body([vec![moved.clone(); i], vec![op.clone()]].concat());
+            need_more += 1;
+        }
+        assert!(check_decode_body(&bytes), "operation {i}");
+        write("decode_body", &format!("seed-op-{i}"), &bytes);
     }
+    // A Put, a Pin and an Unpin.
+    assert_eq!(need_more, 3);
+
+    let file = file();
+    let mut rejected = 0;
+    for (i, vector) in file["rejected_bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let body = body_of(vector);
+        if body.len() <= LARGEST_SEED {
+            assert!(!check_decode_body(&body), "{}", vector["name"]);
+            write("decode_body", &format!("seed-bad-body-{i}"), &body);
+            rejected += 1;
+        }
+    }
+    assert!(rejected > 50, "{rejected}");
 }
 
 /// Numbers that turn into suite 1 when their upper bits are lost.
@@ -195,7 +250,6 @@ fn seeds_at_the_limits() {
     };
     let body = |ops| {
         encode_body(&EntryBody {
-            lamport: 1,
             deps: vec![],
             wall_time_ms: 0,
             ops,
@@ -234,10 +288,19 @@ fn seeds_at_the_limits() {
 
 // The steps of the chain_accept input, as described at `check_chain`.
 
-/// A header built by the target. `log` 0 is the first log.
-fn built(log: u8, seq: u8, prev: u8, epoch: u8, size: u8, fill: u8, suite: u8) -> [u8; 8] {
-    [0, log, seq, prev, epoch, size, fill, suite]
+/// A header built by the target and signed by its author. `log` 0 is the first log.
+fn built(log: u8, seq: u8, prev: u8, epoch: u8, size: u8, fill: u8) -> Vec<u8> {
+    vec![0, log, seq, prev, epoch, size, fill, 0, 0]
 }
+
+/// The same step with another byte at one of these places.
+fn with(mut step: Vec<u8>, place: usize, byte: u8) -> Vec<u8> {
+    step[place] = byte;
+    step
+}
+
+const SUITE: usize = 7;
+const SIGNER: usize = 8;
 
 const NEXT: u8 = 0;
 const SAME: u8 = 3;
@@ -248,48 +311,61 @@ const LINKED: u8 = 0;
 const NO_PREV: u8 = 2;
 const SMALL: u8 = 0;
 const WRONG_SIZE: u8 = 5;
+const SUITE_2: u8 = 242;
+const ANOTHER_DEVICE: u8 = 241;
 
-/// A header taken from the input, with `prev_hash` pointing at the last entry
-/// of its log.
-fn linked_header(header: &[u8], fill: u8) -> Vec<u8> {
+/// The flags of a header taken from the input.
+const LINK: u8 = 1;
+const KEEP_DEVICE: u8 = 2;
+
+fn given(flags: u8, header: &[u8], fill: u8) -> Vec<u8> {
     let len = u16::try_from(header.len()).unwrap().to_le_bytes();
-    [&[2, 1, SMALL, fill, len[0], len[1]], header].concat()
+    [&[2, flags, SMALL, fill, len[0], len[1]], header].concat()
 }
 
-/// An earlier entry of the input once more.
-fn again(index: u8, change: u8) -> [u8; 3] {
-    [3, index, change]
+/// An earlier entry of the input once more. The author signs it if `sign` is 1.
+fn again(index: u8, part: u8, bit: u8, sign: u8) -> Vec<u8> {
+    vec![3, index, part, bit, sign]
 }
+
+const UNCHANGED: u8 = 0;
+const CIPHERTEXT: u8 = 1;
+const HEADER: u8 = 3;
+const ED25519: u8 = 4;
+const MLDSA65: u8 = 5;
 
 #[test]
 fn chain_seed_from_vectors() {
     // The same outcomes as in the vectors: nine entries in a row, then a gap.
     let steps: Vec<u8> = vectors()
         .iter()
-        .flat_map(|vector| linked_header(&vector.raw.header_bytes, vector.seq as u8))
+        .flat_map(|vector| given(LINK, &vector.raw.header_bytes, vector.seq as u8))
         .collect();
     let outcomes = check_chain(&steps);
     assert_eq!(outcomes.len(), 10);
     assert!(outcomes[..9].iter().all(Result::is_ok), "{outcomes:?}");
-    assert_eq!(outcomes[9], Err(ChainError::Gap));
+    assert_eq!(outcomes[9], Err(Refusal::Chain(ChainError::Gap)));
     write("chain_accept", "seed-vectors", &steps);
 }
 
 /// A number may take more bytes than it needs. The hash covers the header as it
 /// was received, not as this program would write it.
 #[test]
-fn chain_seed_with_a_longer_number() {
-    let header = &vectors()[0].raw.header_bytes;
-    // The suite comes first.
-    assert_eq!(header[..2], [0x08, 0x01]);
-    let header = [&[0x08, 0x81, 0x00], &header[2..]].concat();
-    let len = u16::try_from(header.len()).unwrap().to_le_bytes();
-    // An even flag keeps the header as it is.
-    let steps = [&[2, 0, SMALL, 1, len[0], len[1]], &header[..]].concat();
+fn chain_seed_with_longer_numbers() {
+    let steps: Vec<u8> = vectors()[..3]
+        .iter()
+        .flat_map(|vector| {
+            let header = &vector.raw.header_bytes;
+            // The suite comes first.
+            assert_eq!(header[..2], [0x08, 0x01]);
+            let header = [&[0x08, 0x81, 0x00], &header[2..]].concat();
+            given(LINK, &header, 1)
+        })
+        .collect();
     let outcomes = check_chain(&steps);
-    assert_eq!(outcomes.len(), 1);
-    assert!(outcomes[0].is_ok(), "{outcomes:?}");
-    write("chain_accept", "seed-longer-number", &steps);
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    write("chain_accept", "seed-longer-numbers", &steps);
 }
 
 /// Each kind of answer is reached, so the fuzzer does not have to find a valid
@@ -299,42 +375,61 @@ fn chain_seed_with_every_answer() {
     let newer = 1;
     let older = 0;
     let steps = [
-        built(0, NEXT, LINKED, newer, SMALL, 1, 0).to_vec(),
-        built(0, NEXT, LINKED, newer, SMALL, 2, 0).to_vec(),
-        // The last entry again, unchanged and then changed.
-        again(1, 0).to_vec(),
-        again(1, 1).to_vec(),
-        built(0, SAME, LINKED, newer, SMALL, 3, 0).to_vec(),
-        built(0, BEFORE, LINKED, newer, SMALL, 4, 0).to_vec(),
-        built(0, SKIP, LINKED, newer, SMALL, 5, 0).to_vec(),
-        built(0, NEXT, NO_PREV, newer, SMALL, 6, 0).to_vec(),
-        built(0, NEXT, LINKED, older, SMALL, 7, 0).to_vec(),
-        built(0, NEXT, LINKED, newer, WRONG_SIZE, 8, 0).to_vec(),
-        built(0, ZERO_SEQ, LINKED, newer, SMALL, 9, 0).to_vec(),
-        built(0, NEXT, LINKED, newer, SMALL, 10, 242).to_vec(),
+        built(0, NEXT, LINKED, newer, SMALL, 1),
+        built(0, NEXT, LINKED, newer, SMALL, 2),
+        // The last entry again, unchanged.
+        again(1, UNCHANGED, 0, 0),
+        // Changed on the way.
+        again(1, CIPHERTEXT, 9, 0),
+        again(1, HEADER, 9, 0),
+        again(1, ED25519, 9, 0),
+        again(1, MLDSA65, 9, 0),
+        // The author has signed two entries with one number.
+        again(1, CIPHERTEXT, 9, 1),
+        built(0, SAME, LINKED, newer, SMALL, 3),
+        built(0, BEFORE, LINKED, newer, SMALL, 4),
+        built(0, SKIP, LINKED, newer, SMALL, 5),
+        built(0, NEXT, NO_PREV, newer, SMALL, 6),
+        built(0, NEXT, LINKED, older, SMALL, 7),
+        built(0, NEXT, LINKED, newer, WRONG_SIZE, 8),
+        built(0, ZERO_SEQ, LINKED, newer, SMALL, 9),
+        with(built(0, NEXT, LINKED, newer, SMALL, 10), SUITE, SUITE_2),
+        with(
+            built(0, NEXT, LINKED, newer, SMALL, 11),
+            SIGNER,
+            ANOTHER_DEVICE,
+        ),
+        // The device of the vectors is not known here.
+        given(KEEP_DEVICE, &vectors()[0].raw.header_bytes, 12),
         // Another log starts on its own.
-        built(1, NEXT, LINKED, older, SMALL, 11, 0).to_vec(),
+        built(1, NEXT, LINKED, older, SMALL, 13),
     ]
     .concat();
     let outcomes = check_chain(&steps);
-    let errors: Vec<Option<ChainError>> = outcomes.iter().map(|outcome| outcome.err()).collect();
+    let errors: Vec<Option<Refusal>> = outcomes.iter().map(|outcome| outcome.err()).collect();
+    let chain = |error| Some(Refusal::Chain(error));
+    let author = |error| Some(Refusal::Author(error));
     assert_eq!(
         errors,
         [
             None,
             None,
             None,
-            Some(ChainError::Fork),
-            Some(ChainError::Fork),
-            Some(ChainError::Old),
-            Some(ChainError::Gap),
-            Some(ChainError::BadPrevHash),
-            Some(ChainError::OlderEpoch),
-            Some(ChainError::Entry(CryptoError::EntrySize)),
-            Some(ChainError::Entry(CryptoError::Header(
-                wire::WireError::MissingField("seq")
-            ))),
-            Some(ChainError::Entry(CryptoError::UnknownSuite(2))),
+            author(CryptoError::Signature),
+            author(CryptoError::Signature),
+            author(CryptoError::Signature),
+            author(CryptoError::Signature),
+            chain(ChainError::Fork),
+            chain(ChainError::Fork),
+            chain(ChainError::Old),
+            chain(ChainError::Gap),
+            chain(ChainError::BadPrevHash),
+            chain(ChainError::OlderEpoch),
+            chain(ChainError::EntrySize),
+            author(CryptoError::Header(WireError::MissingField("seq"))),
+            author(CryptoError::UnknownSuite(2)),
+            author(CryptoError::Signature),
+            author(CryptoError::WrongAuthor),
             None,
         ]
     );
