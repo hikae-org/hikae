@@ -26,5 +26,9 @@ serde_json.workspace = true
 name = "reference"
 required-features = ["reference"]
 
+[[test]]
+name = "cut_rules"
+required-features = ["reference"]
+
 [lints]
 workspace = true
