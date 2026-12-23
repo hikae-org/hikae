@@ -1,0 +1,167 @@
+//! What a file system accepts as a name, and which names it takes for the same.
+
+use icu_casemap::CaseMapper;
+use icu_normalizer::DecomposingNormalizerBorrowed;
+
+/// The rules for the name of one file or folder. The length of a whole path is not limited here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameRules {
+    /// `Readme` and `README` are one name. This means full case folding: also `ß` and `ss`.
+    pub case_insensitive: bool,
+    /// A letter with an accent is the same as the letter followed by the accent.
+    pub normalization_insensitive: bool,
+    /// The longest name in UTF-8.
+    pub max_bytes: Option<usize>,
+    /// The longest name in UTF-16, counted in units of two bytes.
+    pub max_utf16: Option<usize>,
+    pub forbidden: &'static [char],
+    /// No dot or space at the end, and no names of devices like `CON` and `nul.txt`.
+    pub windows_names: bool,
+}
+
+/// Forbidden on Windows, and in the shared storage of Android. Windows allows U+007F, but Android
+/// does not.
+const FORBIDDEN: &[char] = &[
+    '\0', '\u{1}', '\u{2}', '\u{3}', '\u{4}', '\u{5}', '\u{6}', '\u{7}', '\u{8}', '\u{9}', '\u{a}',
+    '\u{b}', '\u{c}', '\u{d}', '\u{e}', '\u{f}', '\u{10}', '\u{11}', '\u{12}', '\u{13}', '\u{14}',
+    '\u{15}', '\u{16}', '\u{17}', '\u{18}', '\u{19}', '\u{1a}', '\u{1b}', '\u{1c}', '\u{1d}',
+    '\u{1e}', '\u{1f}', '\u{7f}', '"', '*', '/', ':', '<', '>', '?', '\\', '|',
+];
+
+impl NameRules {
+    pub const LINUX: Self = Self {
+        case_insensitive: false,
+        normalization_insensitive: false,
+        max_bytes: Some(255),
+        max_utf16: None,
+        forbidden: &['\0', '/'],
+        windows_names: false,
+    };
+
+    /// For APFS, which usually ignores case. It also refuses two kinds of names that are not covered
+    /// here: with characters that this version of macOS does not know, and with more than 31 accents
+    /// in a row.
+    pub const MACOS: Self = Self {
+        case_insensitive: true,
+        normalization_insensitive: true,
+        max_bytes: None,
+        max_utf16: Some(255),
+        forbidden: &['\0', '/'],
+        windows_names: false,
+    };
+
+    /// For the shared storage.
+    pub const ANDROID: Self = Self {
+        case_insensitive: true,
+        normalization_insensitive: true,
+        max_bytes: Some(255),
+        max_utf16: None,
+        forbidden: FORBIDDEN,
+        windows_names: false,
+    };
+
+    pub const WINDOWS: Self = Self {
+        case_insensitive: true,
+        normalization_insensitive: false,
+        max_bytes: None,
+        max_utf16: Some(255),
+        forbidden: FORBIDDEN,
+        windows_names: true,
+    };
+}
+
+impl NameRules {
+    /// Two names are the same for the file system if their keys are equal.
+    pub(super) fn key(&self, name: &str) -> String {
+        let mut key = name.to_owned();
+        if self.normalization_insensitive {
+            let nfd = DecomposingNormalizerBorrowed::new_nfd();
+            key = nfd.normalize(&key).into_owned();
+        }
+        // This comes second: folding turns the iota below a letter into a letter, and then other
+        // marks can no longer be put in order around it.
+        if self.case_insensitive {
+            key = CaseMapper::new().fold_string(&key).into_owned();
+        }
+        key
+    }
+
+    /// Whether a file can have this name as it is.
+    pub(super) fn allow(&self, name: &str) -> bool {
+        self.fit(name.len(), name.encode_utf16().count())
+            && !name.contains(self.forbidden)
+            && !(self.windows_names && (name.ends_with(['.', ' ']) || is_device(name)))
+    }
+
+    fn fit(&self, bytes: usize, utf16: usize) -> bool {
+        self.max_bytes.is_none_or(|max| bytes <= max)
+            && self.max_utf16.is_none_or(|max| utf16 <= max)
+    }
+
+    /// Puts `mark` between the name and its extension. What is not allowed is replaced, and a long
+    /// name is cut. The mark always stays whole, but it must not have anything forbidden in it.
+    pub(super) fn mark(&self, name: &str, mark: &str, has_extension: bool) -> String {
+        let name = self.clean(name);
+        let dot = name.rfind('.').filter(|dot| has_extension && *dot > 0);
+        let (stem, extension) = name.split_at(dot.unwrap_or(name.len()));
+        let end = format!("{mark}{extension}");
+        let stem = self.cut(stem, &end);
+        if stem.is_empty() {
+            // This was not an extension, just a dot at the beginning of a long name.
+            self.cut(&name, mark) + mark
+        } else {
+            stem + &end
+        }
+    }
+
+    /// Replaces all that is not allowed, except for names of devices.
+    pub(super) fn clean(&self, name: &str) -> String {
+        let mut name = name.replace(self.forbidden, "_");
+        if self.windows_names {
+            let end = name.trim_end_matches(['.', ' ']).len();
+            let count = name.len() - end;
+            name.replace_range(end.., &"_".repeat(count));
+        }
+        name
+    }
+
+    /// As many characters from the beginning of `text` as fit into a name that ends with `end`.
+    fn cut(&self, text: &str, end: &str) -> String {
+        let (mut bytes, mut utf16) = (end.len(), end.encode_utf16().count());
+        if self.windows_names {
+            // For the character that is added below.
+            bytes += 1;
+            utf16 += 1;
+        }
+        let mut chars = text.char_indices();
+        let too_long = chars.find(|(_, c)| {
+            bytes += c.len_utf8();
+            utf16 += c.len_utf16();
+            !self.fit(bytes, utf16)
+        });
+        let mut text = text[..too_long.map_or(text.len(), |(at, _)| at)].to_owned();
+        if self.windows_names && is_device(&text) {
+            text.insert(text.find('.').unwrap_or(text.len()), '_');
+        }
+        text
+    }
+}
+
+/// Windows opens a device under such a name, whatever follows the first dot.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    let number = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*stem)
+        || number.is_some_and(|number| {
+            let mut chars = number.chars();
+            let is_number = chars.next().is_some_and(|c| "123456789¹²³".contains(c));
+            is_number && chars.next().is_none()
+        })
+}
+
+/// Whether a file system could take this name for the service folder of the program. The tree is
+/// the same everywhere, so this does not depend on the rules of one device.
+pub(super) fn is_service_folder(name: &str) -> bool {
+    NameRules::MACOS.key(name) == ".hikae"
+}
