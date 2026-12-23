@@ -329,7 +329,8 @@ fn unpad(plain: &[u8]) -> Result<&[u8], CryptoError> {
 }
 
 /// The length of the result of [`encode_raw`](wire::encode_raw). Each of the five fields
-/// has one byte for its number, then its length, then its bytes.
+/// has one byte for its number, then its length, then its bytes. An empty field is not
+/// written.
 fn encoded_len(header_len: usize, ciphertext_len: usize) -> usize {
     [
         header_len,
@@ -339,6 +340,7 @@ fn encoded_len(header_len: usize, ciphertext_len: usize) -> usize {
         MLDSA65_LEN,
     ]
     .into_iter()
+    .filter(|len| *len > 0)
     .map(|len| 1 + varint_len(len) + len)
     .sum()
 }

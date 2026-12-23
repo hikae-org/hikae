@@ -760,6 +760,14 @@ fn only_standard_sizes_are_verified() {
     for ciphertext in [vec![], vec![0; 16]] {
         fails(&signed(&good.header_bytes, ciphertext));
     }
+    // An empty field is not written, so it does not take the two bytes for its number and
+    // its length.
+    let len = 4 * KIB - overhead(0, 4 * KIB) + 16;
+    fails(&signed(&[], vec![0; len + 1]));
+    let without_header = signed(&[], vec![0; len + 3]);
+    assert_eq!(encode_raw(&without_header).len(), 4 * KIB);
+    let error = CryptoError::Header(WireError::MissingField("suite"));
+    assert_eq!(verify_error(&without_header), Some(error));
 }
 
 /// The author is genuine here, so the errors come from the body itself.
