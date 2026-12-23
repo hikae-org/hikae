@@ -598,7 +598,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 91] = [
+const NAMES: [&str; 94] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -690,9 +690,12 @@ const NAMES: [&str; 91] = [
     "count_ends_before_a_missing_entry",
     "settle_needs_the_right_log",
     "settle_leaves_the_stop",
+    "answer_outlives_a_second_removal",
+    "kept_folder_stays",
+    "unread_entry_of_a_removed_device_stops_nothing",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 19] = [
+const TWICE: [&str; 21] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -712,9 +715,14 @@ const TWICE: [&str; 19] = [
     "kept_deletion_is_not_asked_again",
     "kept_pin_is_not_asked_again",
     "settle_leaves_the_stop",
+    "answer_outlives_a_second_removal",
+    "kept_folder_stays",
 ];
-/// This one stands for three.
-const THRICE: &str = "every_kind_of_lost_change_is_reported";
+/// Each of these stands for three.
+const THRICE: [&str; 2] = [
+    "every_kind_of_lost_change_is_reported",
+    "unread_entry_of_a_removed_device_stops_nothing",
+];
 
 #[test]
 fn scenarios_are_listed() {
@@ -722,10 +730,10 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 91);
+    assert_eq!(BTreeSet::from(NAMES).len(), 94);
     for name in NAMES {
         let histories = match name {
-            THRICE => 3,
+            _ if THRICE.contains(&name) => 3,
             _ if TWICE.contains(&name) => 2,
             _ => 1,
         };

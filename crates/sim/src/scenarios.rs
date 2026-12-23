@@ -137,12 +137,19 @@ pub fn all() -> Vec<Scenario> {
         kept_deletion_is_not_asked_again(),
         kept_file_of_two_is_not_asked_again(),
         kept_pin_is_not_asked_again(),
-        kept_pin_is_asked_again_after_a_removal(),
+        kept_pin_outlives_the_removal_of_c(),
         settle_does_not_stop_an_entry(),
         count_ends_before_a_missing_entry(),
         settle_needs_the_right_log(),
         settle_leaves_the_stop(),
         settled_entry_acts_in_an_open_log(),
+        answer_outlives_a_second_removal(),
+        kept_pin_outlives_a_second_removal(),
+        kept_folder_stays(),
+        kept_folder_stays_after_a_second_removal(),
+        unread_entry_of_a_removed_device_stops_nothing(),
+        locked_entry_of_a_removed_device_stops_nothing(),
+        vouched_entry_in_a_newer_format_is_shown(),
     ]
 }
 
@@ -335,6 +342,13 @@ fn delete(node: NodeId, base: &[VersionId]) -> Op {
 
 fn pin(node: NodeId, version: VersionId) -> Op {
     Op::Pin { node, version }
+}
+
+fn unpin(node: NodeId, pin: VersionId) -> Op {
+    Op::Unpin {
+        node,
+        pins: vec![pin],
+    }
 }
 
 /// Most scenarios begin with A:1, which creates the file f with the version v1.
@@ -1363,11 +1377,7 @@ fn unpin_past_a_removal_waits_for_the_owner() -> Scenario {
     let (mut s, a1) = start();
     let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
     let x1 = s.write(X, None, &[a2], file(G, "g.txt", "w1"));
-    let unpin = Op::Unpin {
-        node: F,
-        pins: vec![version(a2, 0)],
-    };
-    let x2 = s.write(X, Some(x1), &[], vec![unpin]);
+    let x2 = s.write(X, Some(x1), &[], vec![unpin(F, version(a2, 0))]);
     let b1 = s.write(B, None, &[a2, x2], vec![]);
     s.cut_device(X.0, &[x1]);
 
@@ -2369,10 +2379,7 @@ fn lost_pin_is_reported() -> Scenario {
 }
 
 fn lost_unpin_is_reported() -> Scenario {
-    lost_change(|_, pinned| Op::Unpin {
-        node: F,
-        pins: vec![pinned],
-    })
+    lost_change(|_, pinned| unpin(F, pinned))
 }
 
 /// X:2 has no operations, so there is nothing to restore in it.
@@ -2414,14 +2421,16 @@ fn two_files_and_x2(changes: impl Fn(StepNo) -> Vec<Op>) -> (Story, [StepNo; 3])
     (s, [a1, x1, x2])
 }
 
-/// B:1 vouches for X:2, and C:1 has the answer of the user.
+/// B:1 vouches for X:2, and C:1 has the answer of the user: its last operation writes g again.
 fn answered_deletion(
     changes: impl Fn(StepNo) -> Vec<Op>,
-    answer: impl Fn(StepNo, StepNo) -> Vec<Op>,
+    answer: impl Fn(StepNo) -> Vec<Op>,
 ) -> Expected {
     let (mut s, [a1, x1, x2]) = two_files_and_x2(changes);
     let b1 = s.write(B, None, &[a1, x2], vec![]);
-    let c1 = s.write(C, None, &[a1, b1], answer(a1, x2));
+    let answer = answer(a1);
+    let kept = answer.len() as u16 - 1;
+    let c1 = s.write(C, None, &[a1, b1], answer);
 
     let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4), (c1, 5)]);
     e.log(A, &[a1]);
@@ -2429,15 +2438,15 @@ fn answered_deletion(
     e.log(C, &[c1]);
     e.closed(X, &[x2]);
     e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
-    e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
+    e.file(G, (a1, 2), "g.txt", &[(c1, kept)]);
     e
 }
 
-/// The user keeps g.
+/// The user keeps g. The deletion does not name its new version.
 fn kept_deletion_is_not_asked_again() -> Scenario {
     let e = answered_deletion(
         |a1| vec![delete(G, &[version(a1, 3)])],
-        |_, x2| vec![settle(x2, 1)],
+        |a1| vec![put(G, &[version(a1, 3)], "w1")],
     );
     e.done("kept_deletion_is_not_asked_again")
 }
@@ -2446,25 +2455,32 @@ fn kept_deletion_is_not_asked_again() -> Scenario {
 fn kept_file_of_two_is_not_asked_again() -> Scenario {
     let mut e = answered_deletion(
         |a1| vec![delete(G, &[version(a1, 3)]), delete(F, &[version(a1, 1)])],
-        |a1, x2| vec![delete(F, &[version(a1, 1)]), settle(x2, 1)],
+        |a1| {
+            vec![
+                delete(F, &[version(a1, 1)]),
+                put(G, &[version(a1, 3)], "w1"),
+            ]
+        },
     );
     e.hidden(F);
     e.done("kept_deletion_is_not_asked_again")
 }
 
-/// The user keeps the pin that X:2 would cancel. X was removed at X:1, and B:1 vouches for X:2.
+/// A new pin, and the end of the old one.
+fn pin_again(kept: VersionId, old: VersionId) -> Vec<Op> {
+    vec![pin(F, kept), unpin(F, old)]
+}
+
+/// The user keeps the version that X:2 would unpin. X was removed at X:1, and B:1 vouches for X:2.
 fn kept_pin() -> (Story, [StepNo; 6]) {
     let (mut s, a1) = start();
     let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
     let x1 = s.write(X, None, &[a2], vec![]);
-    let unpin = Op::Unpin {
-        node: F,
-        pins: vec![version(a2, 0)],
-    };
-    let x2 = s.write(X, Some(x1), &[], vec![unpin]);
+    let x2 = s.write(X, Some(x1), &[], vec![unpin(F, version(a2, 0))]);
     let b1 = s.write(B, None, &[a2, x2], vec![]);
     s.cut_device(X.0, &[x1]);
-    let c1 = s.write(C, None, &[a2, b1], vec![settle(x2, 1)]);
+    let again = pin_again(version(a1, 1), version(a2, 0));
+    let c1 = s.write(C, None, &[a2, b1], again);
     (s, [a1, a2, x1, x2, b1, c1])
 }
 
@@ -2475,7 +2491,7 @@ fn after_kept_pin(s: &Story, [a1, a2, x1, x2, b1, c1]: [StepNo; 6]) -> Expected 
     e.log(B, &[b1]);
     e.closed(X, &[x2]);
     e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
-    let pinned = (e.id(a2, 0), e.id(a1, 1));
+    let pinned = (e.id(c1, 0), e.id(a1, 1));
     e.state.pins.insert(F, BTreeSet::from([pinned]));
     e
 }
@@ -2489,20 +2505,18 @@ fn kept_pin_is_not_asked_again() -> Scenario {
     e.done("kept_pin_is_not_asked_again")
 }
 
-/// C:1 still acts, but the answer came from a device that was removed.
-fn kept_pin_is_asked_again_after_a_removal() -> Scenario {
+/// The device that gave the answer was removed too, but C:1 still acts.
+fn kept_pin_outlives_the_removal_of_c() -> Scenario {
     let (mut s, steps) = kept_pin();
-    let [_, _, _, x2, _, c1] = steps;
+    let [.., c1] = steps;
     s.cut_device(C.0, &[c1]);
 
     let mut e = after_kept_pin(&s, steps);
     e.closed(C, &[c1]);
-    let waiting = e.id(x2, 0);
-    e.notice(Notice::UnconfirmedUnpin(waiting));
     e.done("kept_pin_is_not_asked_again")
 }
 
-/// B:1 settles X:2, and C:1 vouches for it. So X:2 acts, and only its deletion has no effect.
+/// B:1 settles X:2, and C:1 vouches for it. So X:2 acts, but its deletion still needs the user.
 fn settle_does_not_stop_an_entry() -> Scenario {
     let (mut s, [a1, x1, x2]) =
         two_files_and_x2(|a1| vec![delete(G, &[version(a1, 3)]), rename(F, ROOT, "b.txt")]);
@@ -2516,6 +2530,8 @@ fn settle_does_not_stop_an_entry() -> Scenario {
     e.closed(X, &[x2]);
     e.file(F, (a1, 0), "b.txt", &[(a1, 1)]);
     e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
+    let waiting = e.id(x2, 0);
+    e.notice(Notice::UnconfirmedDelete(waiting));
     e.done("settle_does_not_stop_an_entry")
 }
 
@@ -2590,4 +2606,124 @@ fn settled_entry_acts_in_an_open_log() -> Scenario {
     e.log(X_NEW, &[new1]);
     e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
     e.done("settle_leaves_the_stop")
+}
+
+/// B:1 vouches for the deletion in X:1, and C:1 writes the same contents again for the user. The
+/// second removal of X covers X:1, so the deletion has an effect, but not on the new version.
+fn answer_outlives_a_second_removal() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![delete(F, &[version(a1, 1)])]);
+    let b1 = s.write(B, None, &[a1, x1], vec![]);
+    s.cut_device(X.0, &[]);
+    let c1 = s.write(C, None, &[a1, b1], vec![put(F, &[version(a1, 1)], "v1")]);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 3), (c1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(c1, 0)]);
+    e.done("answer_outlives_a_second_removal")
+}
+
+/// The same with a pin.
+fn kept_pin_outlives_a_second_removal() -> Scenario {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let x1 = s.write(X, None, &[a2], vec![unpin(F, version(a2, 0))]);
+    let b1 = s.write(B, None, &[a2, x1], vec![]);
+    s.cut_device(X.0, &[]);
+    let again = pin_again(version(a1, 1), version(a2, 0));
+    let c1 = s.write(C, None, &[a2, b1], again);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2), (x1, 3), (b1, 4), (c1, 5)]);
+    e.log(A, &[a2]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let pinned = (e.id(c1, 0), e.id(a1, 1));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    e.done("answer_outlives_a_second_removal")
+}
+
+/// The user keeps the folder that X:1 deletes. So C:1 creates it again and deletes the old version.
+fn kept_folder() -> (Story, [StepNo; 4]) {
+    let mut s = Story::default();
+    let a1 = s.write(A, None, &[], vec![create(D, ROOT, "d")]);
+    let x1 = s.write(X, None, &[a1], vec![delete(D, &[version(a1, 0)])]);
+    let b1 = s.write(B, None, &[a1, x1], vec![]);
+    s.cut_device(X.0, &[]);
+    let again = vec![create(D, ROOT, "d"), delete(D, &[version(a1, 0)])];
+    let c1 = s.write(C, None, &[a1, b1], again);
+    (s, [a1, x1, b1, c1])
+}
+
+fn after_kept_folder(s: &Story, [a1, x1, b1, c1]: [StepNo; 4]) -> Scenario {
+    let mut e = Expected::new(s, &[(a1, 1), (x1, 2), (b1, 3), (c1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.node(D, (a1, 0), (ROOT, "d"), &[(c1, 0)]);
+    e.done("kept_folder_stays")
+}
+
+fn kept_folder_stays() -> Scenario {
+    let (s, steps) = kept_folder();
+    after_kept_folder(&s, steps)
+}
+
+/// Now the deletion in X:1 has an effect.
+fn kept_folder_stays_after_a_second_removal() -> Scenario {
+    let (mut s, steps) = kept_folder();
+    let [_, x1, ..] = steps;
+    s.cut_device(X.0, &[x1]);
+    after_kept_folder(&s, steps)
+}
+
+/// X was removed at X:1, and X:2 cannot be read.
+fn unread_after_a_removal(content: Content) -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.unreadable(X, Some(x1), content);
+    s.cut_device(X.0, &[x1]);
+    (s, [a1, x1, x2])
+}
+
+fn only_an_empty_x1(s: &Story, a1: StepNo, x1: StepNo) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (x1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e
+}
+
+/// Nobody vouches for X:2, so it does not count.
+fn unread_entry_of_a_removed_device_stops_nothing() -> Scenario {
+    let (s, [a1, x1, _]) = unread_after_a_removal(Content::NewerFormat);
+    let e = only_an_empty_x1(&s, a1, x1);
+    e.done("unread_entry_of_a_removed_device_stops_nothing")
+}
+
+fn locked_entry_of_a_removed_device_stops_nothing() -> Scenario {
+    let (s, [a1, x1, _]) = unread_after_a_removal(Content::Locked);
+    let e = only_an_empty_x1(&s, a1, x1);
+    e.done("unread_entry_of_a_removed_device_stops_nothing")
+}
+
+/// B:1 vouches for X:2, so it counts and waits for an update.
+fn vouched_entry_in_a_newer_format_is_shown() -> Scenario {
+    let (mut s, [a1, x1, x2]) = unread_after_a_removal(Content::NewerFormat);
+    let b1 = s.write(B, None, &[a1, x2], vec![]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.stop(x2, Stop::NewerFormat);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.done("unread_entry_of_a_removed_device_stops_nothing")
 }

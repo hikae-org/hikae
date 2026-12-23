@@ -15,8 +15,8 @@
 //!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
 //!   early at the first entry of the log or before a missing one. If the log, the number and the
 //!   hash of `last` do not belong together, or the entry is missing, nothing is settled yet, and
-//!   nothing waits for it. This only ends [`Notice::Recoverable`], [`Notice::UnconfirmedDelete`]
-//!   and [`Notice::UnconfirmedUnpin`] for the settled entries. They act, or do not act, as before.
+//!   nothing waits for it. This only ends [`Notice::Recoverable`] for the settled entries.
+//!   They act, or do not act, as before.
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
@@ -215,15 +215,19 @@ pub enum Notice {
     /// shown once the log is closed.
     Forked(LogId),
     /// This `Delete` of a removed device has no effect, and the user has to decide about it. Its
-    /// entry acts and is not settled, and at least one version that it would close is still there.
-    /// As for any `Delete`, that is a version of the same node from an acting entry.
+    /// entry acts, and at least one version that it would close is still there. As for any `Delete`,
+    /// that is a version of the same node from an acting entry.
     ///
-    /// To delete, a device writes its own `Delete`. To keep the versions, it settles the entry. This
-    /// also ends the message about any other `Delete` or `Unpin` of the entry.
+    /// To delete, a device writes its own `Delete` of these versions. To keep them, it writes them
+    /// again: a `Put` for each different content of a file, or a `Create` of the same folder and
+    /// after it a `Delete` of its earlier versions.
     UnconfirmedDelete(OpId),
     /// This `Unpin` of a removed device has no effect, and the user has to decide about it. Its
-    /// entry acts and is not settled, and at least one pin that it would cancel is still in force.
-    /// The conditions and the answers are the same as for a `Delete`.
+    /// entry acts, and at least one pin that it would cancel is still in force. The conditions are
+    /// the same as for a `Delete`.
+    ///
+    /// To unpin, a device writes its own `Unpin`. To keep the version pinned, it writes a new `Pin`
+    /// and after it an `Unpin` of the earlier ones.
     UnconfirmedUnpin(OpId),
     /// Two versions of the node have the same contents, but only one is executable.
     ExecDiffers(NodeId),

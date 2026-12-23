@@ -60,9 +60,10 @@ pub enum Op {
         pins: Vec<VersionId>,
     },
     /// The author or the user has decided about these entries. So there is no message about their
-    /// loss, and the user is not asked about a [`Delete`](Op::Delete) or an [`Unpin`](Op::Unpin) of
-    /// a removed device in them. This does nothing else: it does not vouch for the entries, replaces
-    /// no versions, does not end the stop of a log and does not keep the entries from being applied.
+    /// loss. This does nothing else: it does not vouch for the entries, replaces no versions, does
+    /// not end the stop of a log and does not keep the entries from being applied. If they are, the
+    /// user is still asked about a [`Delete`](Op::Delete) or an [`Unpin`](Op::Unpin) of a removed
+    /// device in them.
     ///
     /// If their changes were written again, this comes after all of them, in the same entry or in
     /// a later one of the same branch.
