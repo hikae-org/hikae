@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use hikae_sim::cases::{Case, Vouching, cases, vouching};
-use hikae_sim::deliver::{everything_received, held};
-use hikae_sim::generate::{Event, Knobs, Run, Seen, generate};
+use hikae_sim::deliver::{everything_received, held, readable, received};
+use hikae_sim::generate::{Event, Knobs, Look, Run, Seen, generate};
 use hikae_sim::oracle::{imposed, lost_versions};
 use hikae_sim::random::Random;
 use hikae_sim::scenarios::{self, Scenario};
@@ -85,9 +85,8 @@ fn all_ops(run: &Run) -> Vec<Op> {
     entries.flat_map(ops_of).cloned().collect()
 }
 
-/// Each step with its author, what the author had before and how many of its own events there
-/// had been.
-fn authors(run: &Run) -> Vec<(StepNo, DeviceId, Vec<StepNo>)> {
+/// Each step with its author and the earlier events of the author.
+fn authors(run: &Run) -> Vec<(StepNo, DeviceId, Vec<Event>)> {
     let mut written = BTreeSet::new();
     let mut counts: BTreeMap<DeviceId, usize> = BTreeMap::new();
     let mut found = Vec::new();
@@ -96,7 +95,7 @@ fn authors(run: &Run) -> Vec<(StepNo, DeviceId, Vec<StepNo>)> {
         if let Event::Got(step) = event
             && written.insert(*step)
         {
-            found.push((*step, *device, held(&run.events_of(*device)[..*count])));
+            found.push((*step, *device, run.events_of(*device)[..*count].to_vec()));
         }
         *count += 1;
     }
@@ -124,7 +123,7 @@ fn random_numbers_match_the_reference() {
 
 /// Changes whenever anything about the first histories does. Then a seed from an old failure
 /// stands for another history, so this must not happen by accident.
-const FIRST_100_HISTORIES: u64 = 0x174e_51e8_2792_dc61;
+const FIRST_100_HISTORIES: u64 = 0x6aea_82e1_7d96_8eb6;
 
 #[test]
 fn one_seed_gives_one_history() {
@@ -172,6 +171,9 @@ fn generator_reaches_every_rule() {
         rare.is_empty(),
         "in less than 1 % of the histories: {rare:?}"
     );
+    // By chance, it would be about 6 %.
+    let ends_last = counts[&Case::EndArrivesLast];
+    assert!(ends_last * 10 >= HISTORIES, "{ends_last}");
 }
 
 /// Mistakes and thieves can lead to the same situations. That must not hide that users stopped
@@ -240,18 +242,28 @@ fn honest_devices_vouch_until_nothing_is_left() {
         let inputs = run.story.numbered();
         assert!(inputs.len() < 200, "seed {seed}: vouching goes on forever");
         for device in left(run) {
-            let held = held(&run.events_of(device));
-            let held: Vec<Input> = held.iter().map(|step| inputs[step].clone()).collect();
-            let seen = vouch_for_everything(&held, device);
+            let received = received(&inputs, &run.events_of(device));
+            let seen = vouch_for_everything(&received, device);
             assert_eq!(seen.vouch, BTreeSet::new(), "seed {seed}, {device:?}");
         }
-        for case in vouching(run) {
+        for case in vouching(run, &vouch_for_everything) {
             *reached.entry(case).or_default() += 1;
         }
+        // An honest device can also name an entry of a removed device because it still acts.
+        let found = vouching(run, &everything_received);
+        assert_eq!(found, BTreeSet::new(), "seed {seed}");
     }
     println!("{reached:?}");
     for case in Vouching::ALL {
-        assert!(reached.get(&case) >= Some(&10), "{case:?} in {reached:?}");
+        let least = match case {
+            // A backup is restored so soon about 12 times by chance.
+            Vouching::LostInCrash => 40,
+            _ => 10,
+        };
+        assert!(
+            reached.get(&case) >= Some(&least),
+            "{case:?} in {reached:?}"
+        );
     }
 }
 
@@ -268,7 +280,7 @@ fn devices_that_are_left_end_with_the_same() {
         let left = left(&run);
         assert!(!left.is_empty(), "seed {seed}");
         for device in left {
-            let held: BTreeSet<StepNo> = held(&run.events_of(device)).into_iter().collect();
+            let held = readable(&run.events_of(device));
             let inputs = run.story.numbered();
             let held: Vec<Input> = held.iter().map(|step| inputs[step].clone()).collect();
             // What is lost is exactly what none of them has.
@@ -288,6 +300,38 @@ fn everything_arrives_one_by_one() {
     println!("{broken_off} connections broken off, {waiting} long waits in 1000 histories");
     assert!(broken_off >= 100, "{broken_off}");
     assert!(waiting >= 100, "{waiting}");
+}
+
+/// The key of an entry can come later. Until then, the entry is there and does not act.
+#[test]
+fn entry_is_read_once_its_key_comes() {
+    let id = HONEST[0];
+    let mut story = Story::default();
+    let a1 = story.write((id, 1), None, &[], vec![]);
+    let a2 = story.write((id, 1), Some(a1), &[], vec![]);
+    let inputs = story.numbered();
+    let contents = |events: &[Event]| {
+        let received = received(&inputs, events);
+        let entries: Vec<&Entry> = received.iter().filter_map(entry_of).collect();
+        let tips = everything_received(&received, id).tips;
+        let tips: Vec<u64> = tips.iter().map(|tip| tip.entry.seq).collect();
+        let locked = entries.iter().map(|entry| entry.content == Content::Locked);
+        (locked.collect::<Vec<_>>(), tips)
+    };
+    let mut events = vec![Event::Locked(a1), Event::Got(a2)];
+    assert_eq!(contents(&events), (vec![true, false], vec![]));
+    assert_eq!(held(&events), [a1, a2]);
+    assert_eq!(readable(&events), BTreeSet::from([a2]));
+    events.push(Event::Got(a1));
+    assert_eq!(contents(&events), (vec![true, false, false], vec![2]));
+    assert_eq!(held(&events), [a1, a2]);
+    assert_eq!(readable(&events), BTreeSet::from([a1, a2]));
+    // It does not get worse again.
+    events.push(Event::Locked(a1));
+    assert_eq!(contents(&events), (vec![true, false, false], vec![2]));
+    // A backup from before that has no key.
+    events.push(Event::Restored(2));
+    assert_eq!(contents(&events), (vec![true, false], vec![]));
 }
 
 /// Whether a device wrote something after it had got only a part of a log. Everybody else who
@@ -347,36 +391,190 @@ fn waits_for_a_named_entry(run: &Run) -> bool {
     })
 }
 
+const HONEST_AUTHORS: Knobs = Knobs {
+    mistakes: false,
+    ..Knobs::ALL
+};
+
 #[test]
 fn honest_device_names_only_what_it_sees() {
-    let knobs = Knobs {
-        mistakes: false,
-        ..Knobs::ALL
-    };
     let named = for_seeds(1000, |seed| {
-        let mut named = 0;
+        let (mut named, mut closed) = (0, 0);
         for look in [everything_received, vouch_for_everything] {
-            let run = generate(seed, &knobs, &look);
+            let run = generate(seed, &HONEST_AUTHORS, &look);
             let inputs = run.story.numbered();
-            for (step, author, held) in authors(&run) {
+            for (step, author, before) in authors(&run) {
                 let Some(entry) = entry_of(&inputs[&step]) else {
                     continue;
                 };
                 if run.stolen.contains(&author) {
                     continue;
                 }
-                let held: Vec<Input> = held.iter().map(|step| inputs[step].clone()).collect();
-                let seen = look(&held, author);
+                let seen = look(&received(&inputs, &before), author);
                 for dep in deps_of(entry) {
                     let is_seen = seen.tips.contains(dep) || seen.vouch.contains(dep);
                     assert!(is_seen, "seed {seed}: {step:?} names {dep:?}");
                     named += 1;
                 }
+                // A version that does not act can be named too, but not one that nobody could read.
+                let readable = readable(&before);
+                let known = readable.iter().filter_map(|step| entry_of(&inputs[step]));
+                let known: BTreeSet<Hash32> = known.map(|entry| entry.hash).collect();
+                for version in ops_of(entry).iter().flat_map(named_in) {
+                    let is_known = match version {
+                        VersionId::OtherEntry { hash, .. } => known.contains(hash),
+                        VersionId::SameEntry { .. } => true,
+                    };
+                    assert!(is_known, "seed {seed}: {step:?} names {version:?}");
+                    closed += 1;
+                }
             }
         }
-        named
+        (named, closed)
     });
-    assert!(named.iter().sum::<u32>() > 1000);
+    assert!(named.iter().map(|(named, _)| named).sum::<u32>() > 1000);
+    assert!(named.iter().map(|(_, closed)| closed).sum::<u32>() > 1000);
+}
+
+/// An author who writes lost contents again closes what the lost entries closed, and these
+/// entries. Another acting version stays, because nobody has decided about it.
+#[test]
+fn contents_that_are_written_again_close_only_what_they_did() {
+    let counts = for_seeds(5000, |seed| {
+        let run = generate(seed, &HONEST_AUTHORS, &everything_received);
+        let inputs = run.story.numbered();
+        let mut count = 0;
+        for (step, author, before) in authors(&run) {
+            let Some(entry) = entry_of(&inputs[&step]) else {
+                continue;
+            };
+            if run.stolen.contains(&author) {
+                continue;
+            }
+            let received = received(&inputs, &before);
+            let known: BTreeMap<Hash32, &Entry> = received
+                .iter()
+                .filter_map(entry_of)
+                .map(|entry| (entry.hash, entry))
+                .collect();
+            let mut acting = BTreeSet::new();
+            for tip in everything_received(&received, author).tips {
+                let mut next = known.get(&tip.hash);
+                while let Some(entry) = next.filter(|entry| acting.insert(entry.hash)) {
+                    next = known.get(&entry.prev_hash);
+                }
+            }
+            for op in ops_of(entry) {
+                let named: BTreeSet<Hash32> = named_in(op)
+                    .iter()
+                    .filter_map(|version| match version {
+                        VersionId::OtherEntry { hash, .. } => Some(*hash),
+                        VersionId::SameEntry { .. } => None,
+                    })
+                    .collect();
+                let lost: Vec<&&Entry> = named
+                    .iter()
+                    .filter(|hash| !acting.contains(*hash))
+                    .map(|hash| &known[hash])
+                    .collect();
+                let Some(lost) = lost.first() else {
+                    continue;
+                };
+                let of_log = known
+                    .values()
+                    .filter(|old| old.at.log() == lost.at.log() && !acting.contains(&old.hash));
+                let closed: Vec<&VersionId> = of_log
+                    .flat_map(|old| ops_of(old))
+                    .flat_map(named_in)
+                    .collect();
+                for version in named_in(op) {
+                    let is_acting = matches!(version,
+                        VersionId::OtherEntry { hash, .. } if acting.contains(hash));
+                    assert!(
+                        !is_acting || closed.contains(&version),
+                        "seed {seed}: {step:?} closes {version:?}"
+                    );
+                    count += u32::from(is_acting);
+                }
+            }
+        }
+        count
+    });
+    let count: u32 = counts.iter().sum();
+    assert!(count > 10, "{count}");
+}
+
+/// The versions and pins that an operation names.
+fn named_in(op: &Op) -> &[VersionId] {
+    match op {
+        Op::Put { base, .. } | Op::Delete { base, .. } => base,
+        Op::Pin { version, .. } => std::slice::from_ref(version),
+        Op::Unpin { pins, .. } => pins,
+        _ => &[],
+    }
+}
+
+/// An honest device does not make a second branch when it knows the first one. It does not write
+/// into a closed log, and it writes nothing at all once it knows that it was removed.
+#[test]
+fn honest_device_does_not_go_on_where_it_must_not() {
+    let looks = [everything_received, vouch_for_everything];
+    let counts = for_seeds(1000, |seed| {
+        let (mut in_old_logs, mut after_forks, mut after_cuts) = (0, 0, 0);
+        for look in looks {
+            let run = generate(seed, &HONEST_AUTHORS, &look);
+            let inputs = run.story.numbered();
+            for (step, author, before) in authors(&run) {
+                if run.stolen.contains(&author) {
+                    continue;
+                }
+                let had = received(&inputs, &before);
+                let cuts = || {
+                    had.iter().filter_map(|input| match input {
+                        Input::Cut(cut) => Some(cut),
+                        Input::Entry(_) => None,
+                    })
+                };
+                let is_removed = cuts()
+                    .any(|cut| matches!(cut, Cut::Device { device, .. } if *device == author));
+                assert!(!is_removed, "seed {seed}: {step:?} comes after the removal");
+                let Some(entry) = entry_of(&inputs[&step]) else {
+                    continue;
+                };
+                let log = entry.at.log();
+                let is_closed =
+                    |log| cuts().any(|cut| matches!(cut, Cut::Log { log: cut, .. } if *cut == log));
+                assert!(!is_closed(log), "seed {seed}: {step:?} is in a closed log");
+                let own = had.iter().filter_map(entry_of);
+                let own: Vec<&Entry> = own.filter(|old| old.at.device == author).collect();
+                let numbers = |log| {
+                    let of_log = own.iter().filter(move |old| old.at.log() == log);
+                    of_log.map(|old| old.at.seq)
+                };
+                // Without a fork, the new entry follows the last one, and the numbers are
+                // different.
+                let last = numbers(log).max().unwrap_or(0);
+                assert_eq!(entry.at.seq, last + 1, "seed {seed}: {step:?} makes a fork");
+                let distinct: BTreeSet<u64> = numbers(log).collect();
+                assert_eq!(
+                    distinct.len(),
+                    numbers(log).count(),
+                    "seed {seed}: {step:?} goes on after a fork"
+                );
+                in_old_logs += u32::from(last > 0);
+                for old in own.iter().filter(|_| last == 0).map(|old| old.at.log()) {
+                    let distinct: BTreeSet<u64> = numbers(old).collect();
+                    after_forks += u32::from(distinct.len() < numbers(old).count());
+                    after_cuts += u32::from(is_closed(old));
+                }
+            }
+        }
+        [in_old_logs, after_forks, after_cuts]
+    });
+    for i in 0..3 {
+        let count: u32 = counts.iter().map(|counts| counts[i]).sum();
+        assert!(count > 100, "{i}: {count}");
+    }
 }
 
 #[test]
@@ -424,13 +622,15 @@ fn what_is_turned_off_does_not_happen() {
             PEACEFUL,
             vec![
                 Case::ForeignBase,
-                Case::UnseenBase,
+                Case::BaseOfOtherKind,
+                Case::BaseOfNothing,
                 Case::UnknownParent,
-                Case::SecondCreate,
                 Case::WrongHash,
                 Case::WrongNumber,
                 Case::Misplaced,
-                Case::Unreadable,
+                Case::NeverOpened,
+                Case::Damaged,
+                Case::NewerFormat,
             ],
         ),
         (
@@ -472,6 +672,11 @@ fn deletes_and_moves_one_node(run: &Run) -> bool {
         .any(|op| matches!(op, Op::Move { node, .. } if deleted(node)))
 }
 
+/// For failures of only one kind, in histories without vouching.
+fn shorten(run: Run, fails: impl Fn(&Run) -> bool) -> Run {
+    shrink(run, &everything_received, |run| fails(run).then_some(()))
+}
+
 fn first_failure(fails: impl Fn(&Run) -> bool) -> Run {
     let mut runs = (0..1000).map(random_run);
     runs.find(|run| fails(run)).expect("no history fails")
@@ -486,7 +691,7 @@ fn shrinking_keeps_the_failure() {
         .take(20)
     {
         let before = all_ops(&run).len();
-        let short = shrink(run, deletes_and_moves_one_node);
+        let short = shorten(run, deletes_and_moves_one_node);
         assert!(deletes_and_moves_one_node(&short), "{}", as_code(&short));
         assert!(all_ops(&short).len() <= 3, "{}", as_code(&short));
         checked += usize::from(before > 10);
@@ -498,16 +703,16 @@ fn shrinking_keeps_the_failure() {
 #[test]
 fn shrinking_keeps_what_the_devices_did() {
     let fails = |run: &Run| cases(run).contains(&Case::DeletionBeforeContent);
-    let short = shrink(first_failure(fails), fails);
+    let short = shorten(first_failure(fails), fails);
     assert!(fails(&short), "{}", as_code(&short));
     assert!(all_ops(&short).len() <= 3, "{}", as_code(&short));
     // Nobody is left waiting for something that others have.
     for device in left(&short) {
-        let held: BTreeSet<StepNo> = held(&short.events_of(device)).into_iter().collect();
+        let held = readable(&short.events_of(device));
         assert_eq!(held.len(), short.story.build().len(), "{}", as_code(&short));
     }
     // Shrinking again finds nothing.
-    assert_eq!(shrink(short.clone(), fails), short);
+    assert_eq!(shorten(short.clone(), fails), short);
 }
 
 /// Devices with different entries end in different states. A comparison would call this a failure
@@ -517,16 +722,13 @@ fn shrinking_does_not_make_devices_incomplete() {
     let is_complete = |run: &Run| {
         let count = run.story.build().len();
         let mut left = left(run).into_iter();
-        left.all(|device| {
-            let held: BTreeSet<StepNo> = held(&run.events_of(device)).into_iter().collect();
-            held.len() == count
-        })
+        left.all(|device| readable(&run.events_of(device)).len() == count)
     };
     let fails = |run: &Run| cases(run).contains(&Case::HandedOutLate) || !is_complete(run);
     let failing: Vec<Run> = (0..1000).map(random_run).filter(&fails).take(10).collect();
     assert_eq!(failing.len(), 10);
     for run in failing {
-        let short = shrink(run, fails);
+        let short = shorten(run, fails);
         assert!(is_complete(&short), "{}", as_code(&short));
         assert!(cases(&short).contains(&Case::HandedOutLate));
     }
@@ -555,7 +757,7 @@ fn shrinking_keeps_the_place_of_a_backup() {
         events: events.map(|event| (id, event)).to_vec(),
         stolen: BTreeSet::new(),
     };
-    let short = shrink(run, |run| {
+    let short = shorten(run, |run| {
         cases(run).contains(&Case::RestoredWithFork) && {
             let story = &run.story;
             story
@@ -581,17 +783,141 @@ fn every_case_gets_short() {
     for_seeds(Case::ALL.len() as u64, |i| {
         let case = Case::ALL[i as usize];
         let fails = |run: &Run| cases(run).contains(&case);
-        let short = shrink(first_failure(fails), fails);
+        let short = shorten(first_failure(fails), fails);
         assert!(fails(&short), "{case:?}: {}", as_code(&short));
         let steps = short.story.numbers().len();
         assert!(steps <= 6, "{case:?}: {}", as_code(&short));
     });
 }
 
+/// What the devices saw of the entries that they named, and what they still have to do. This is
+/// what [`generate`] promises, so a shorter history has to keep it.
+fn assert_honest(run: &Run, look: Look<'_>) {
+    let inputs = run.story.numbered();
+    for (step, input) in &inputs {
+        let Some(entry) = entry_of(input) else {
+            continue;
+        };
+        let author = entry.at.device;
+        if run.stolen.contains(&author) {
+            continue;
+        }
+        let events = run.events_of(author);
+        let count = events.iter().position(|event| *event == Event::Got(*step));
+        let before = &events[..count.unwrap_or(0)];
+        let seen = look(&received(&inputs, before), author);
+        for dep in deps_of(entry) {
+            assert!(
+                seen.tips.contains(dep) || seen.vouch.contains(dep),
+                "{step:?} names {dep:?}, which does not act: {}",
+                as_code(run)
+            );
+        }
+    }
+    for device in left(run) {
+        let seen = look(&received(&inputs, &run.events_of(device)), device);
+        assert!(
+            seen.vouch.is_empty(),
+            "{device:?} has not vouched: {}",
+            as_code(run)
+        );
+    }
+}
+
+/// Otherwise a history could fail because of what a device did in it that none would do, and not
+/// because of the rules.
+#[test]
+fn shrinking_keeps_devices_honest() {
+    let names_a_removed_device = |run: &Run| {
+        let removed = run.story.removed();
+        let inputs = run.story.numbered();
+        let mut entries = inputs.values().filter_map(entry_of);
+        entries.any(|entry| {
+            let mut deps = deps_of(entry).iter();
+            !run.stolen.contains(&entry.at.device)
+                && deps.any(|dep| removed.contains(&dep.entry.device))
+        })
+    };
+    let deletes = |run: &Run| cases(run).contains(&Case::DeleteByRemoved);
+    let fails: [&(dyn Fn(&Run) -> bool + Sync); 2] = [&names_a_removed_device, &deletes];
+    for_seeds(4, |i| {
+        // Made in every thread, because a look cannot be shared.
+        let look = [&everything_received as Look<'_>, &vouch_for_everything][i as usize % 2];
+        let fails = fails[i as usize / 2];
+        let runs = (0..1000).map(|seed| generate(seed, &HONEST_AUTHORS, look));
+        for run in runs.filter(fails).take(10) {
+            assert_honest(&run, look);
+            let short = shrink(run, look, |run| fails(run).then_some(()));
+            assert!(fails(&short), "{}", as_code(&short));
+            assert_honest(&short, look);
+        }
+    });
+}
+
+/// What an author does has to fit what it had, not only what it names in `deps`.
+#[test]
+fn shrinking_keeps_what_an_author_knew() {
+    let [a, b] = HONEST;
+    // B closes a version of A. It cannot name what it never had.
+    let mut story = Story::default();
+    let a1 = story.write((a, 1), None, &[], vec![put(1, &[])]);
+    let b1 = story.write((b, 1), None, &[], vec![put(2, &[version(a1, 0)])]);
+    let events = [(a, a1), (b, a1), (b, b1), (a, b1)];
+    let run = Run {
+        story,
+        events: events.map(|(id, step)| (id, Event::Got(step))).to_vec(),
+        stolen: BTreeSet::new(),
+    };
+    let closes = |run: &Run| all_ops(run).iter().any(|op| !named_in(op).is_empty());
+    let short = shorten(run.clone(), closes);
+    assert_eq!(short.events_of(b), run.events_of(b), "{}", as_code(&short));
+
+    // B forgets that it was removed. Otherwise it would not write.
+    let mut story = Story::default();
+    let removal = story.cut_device(b, &[]);
+    let b1 = story.write((b, 1), None, &[], vec![]);
+    let events = [
+        (a, Event::Got(removal)),
+        (b, Event::Got(removal)),
+        (b, Event::Restored(0)),
+        (b, Event::Got(b1)),
+        (a, Event::Got(b1)),
+    ];
+    let run = Run {
+        story,
+        events: events.to_vec(),
+        stolen: BTreeSet::new(),
+    };
+    let short = shorten(run.clone(), |run| {
+        let got = |event: &&Event| matches!(event, Event::Got(_));
+        run.events_of(b).iter().filter(got).count() == 2
+    });
+    assert_eq!(short.events_of(b), run.events_of(b), "{}", as_code(&short));
+}
+
+/// A shorter history can have another failure, which may be known already. That is not the one to
+/// look into.
+#[test]
+fn shrinking_keeps_the_kind_of_the_failure() {
+    let failure = |run: &Run| {
+        let has_move = all_ops(run).iter().any(|op| matches!(op, Op::Move { .. }));
+        match deletes_and_moves_one_node(run) {
+            true => Some("deleted and moved"),
+            false => has_move.then_some("moved"),
+        }
+    };
+    let short = shrink(
+        first_failure(deletes_and_moves_one_node),
+        &everything_received,
+        failure,
+    );
+    assert_eq!(failure(&short), Some("deleted and moved"));
+}
+
 #[test]
 #[should_panic(expected = "there is no failure to keep")]
 fn shrinking_needs_a_failure() {
-    shrink(random_run(0), |_| false);
+    shorten(random_run(0), |_| false);
 }
 
 /// A history with everything that can be in one, whether it makes sense or not.
@@ -692,12 +1018,15 @@ fn everything() -> Run {
     let closing = story.cut_log((a, 1), Some(a1));
     story.cut_log((a, 2), None);
     let removal = story.cut_device(b, &[b1, b2]);
+    story.misnumber(closing, a1, 21);
+    story.misnumber(removal, b1, 22);
     Run {
         story: story.without(gone),
         events: vec![
             (a, Event::Got(a1)),
             (b, Event::Got(b1)),
             (b, Event::Restored(0)),
+            (b, Event::Locked(a1)),
             (a, Event::Got(closing)),
             (a, Event::Got(removal)),
         ],
@@ -940,11 +1269,14 @@ fn lost_of_removed(story: &Story, messages: &[StepNo]) -> Vec<OpId> {
     sorted(lost_versions(&run, &end))
 }
 
-/// The history if one device got everything, in the order in which it was written.
+/// The history if one device got everything that is not lost, in the order in which it was
+/// written.
 fn known_to(device: DeviceId, story: &Story) -> Run {
-    let steps = story.numbers().into_iter();
+    let arrived = story.build();
+    let steps = story.numbered().into_iter();
+    let steps = steps.filter(|(_, input)| arrived.contains(input));
     Run {
-        events: steps.map(|step| (device, Event::Got(step))).collect(),
+        events: steps.map(|(step, _)| (device, Event::Got(step))).collect(),
         story: story.clone(),
         stolen: BTreeSet::new(),
     }
@@ -1056,19 +1388,43 @@ fn oracle_knows_that_a_missing_entry_splits_a_branch() {
     let [v1, v3] = [x1, x3].map(|step| id(&story, step.0, 0));
     assert_eq!(lost_of_removed(&story, &[]), [v3]);
     story.lose(x2);
-    let run = |story: &Story| {
-        let mut run = known_to(HONEST[0], story);
-        run.events.retain(|(_, event)| *event != Event::Got(x2));
-        run
+    assert_eq!(lost_of_removed(&story, &[]), sorted(vec![v1, v3]));
+    assert_eq!(lost_of_removed(&story, &[x3]), [v1]);
+    assert_eq!(lost_of_removed(&story, &[x1, x3]), []);
+}
+
+/// An entry that names one of another log as the one before it does not go on with that branch.
+#[test]
+fn oracle_knows_that_a_branch_stays_in_its_log() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![put(1, &[])]);
+    let other = story.write((X.0, 2), Some(x2), &[], vec![put(2, &[version(x2, 0)])]);
+    // Otherwise the last entry would be refused.
+    story.lose(x1);
+    let both = [x2, other].map(|step| id(&story, step.0, 0));
+    assert_eq!(lost_of_removed(&story, &[]), sorted(both.to_vec()));
+    assert_eq!(lost_of_removed(&story, &[other]), [both[0]]);
+}
+
+/// The user sees an entry in a wrong place, but not in the state. What comes after it waits.
+#[test]
+fn oracle_does_not_miss_a_refused_entry() {
+    let a = (HONEST[0], 1);
+    let lost = |number: Option<u64>| {
+        let mut story = Story::default();
+        let a1 = story.write(a, None, &[], vec![]);
+        let a2 = story.write(a, Some(a1), &[], vec![put(1, &[])]);
+        story.write(a, Some(a2), &[], vec![put(2, &[])]);
+        if let Some(number) = number {
+            story.set_number(a2, number);
+        }
+        let mut end = Snapshot::default();
+        end.logs.insert(a, log(&[head(&story, a1.0)]));
+        lost_versions(&known_to(a.0, &story), &end).len()
     };
-    story.cut_device(X.0, &[]);
-    let mut end = Snapshot::default();
-    let lost = |end: &Snapshot| sorted(lost_versions(&run(&story), end));
-    assert_eq!(lost(&end), sorted(vec![v1, v3]));
-    end.notices.insert(Notice::Recoverable(head(&story, x3.0)));
-    assert_eq!(lost(&end), [v1]);
-    end.notices.insert(Notice::Recoverable(head(&story, x1.0)));
-    assert_eq!(lost(&end), []);
+    assert_eq!(lost(None), 2);
+    assert_eq!(lost(Some(5)), 0);
 }
 
 fn create_folder() -> Op {
@@ -1146,7 +1502,7 @@ fn oracle_knows_that_a_deletion_is_unconfirmed() {
 
     // The entry X:2 deletes v1, and it acts. These removals of X name these entries.
     let a = (HONEST[0], 1);
-    let is_lost = |removals: &[&[usize]], missing: &[usize]| {
+    let is_lost_if = |removals: &[&[usize]], missing: &[usize], is_told: bool| {
         let mut story = Story::default();
         let a1 = story.write(a, None, &[], vec![put(1, &[])]);
         let x1 = story.write(X, None, &[a1], vec![]);
@@ -1165,13 +1521,20 @@ fn oracle_knows_that_a_deletion_is_unconfirmed() {
         end.logs.insert(a, log(&[head(&story, a1.0)]));
         let last = if missing.contains(&x3.0) { x2 } else { x3 };
         end.logs.insert(X, log(&[head(&story, last.0)]));
+        if is_told {
+            end.notices
+                .insert(Notice::UnconfirmedDelete(id(&story, x2.0, 0)));
+        }
         lost_versions(&run, &end) == [id(&story, a1.0, 0)]
     };
+    let is_lost = |removals: &[&[usize]], missing: &[usize]| is_lost_if(removals, missing, false);
     let [x1, x2, x3] = [1, 2, 3];
     assert!(!is_lost(&[], &[]));
     assert!(!is_lost(&[&[x2]], &[]));
     assert!(is_lost(&[&[x1]], &[]));
     assert!(is_lost(&[&[]], &[]));
+    // The message says that it waits, so it cannot have closed anything.
+    assert!(is_lost_if(&[&[x2]], &[], true));
     // One removal is enough.
     assert!(!is_lost(&[&[], &[x3]], &[]));
     // The number is enough only as long as no removal is here.
@@ -1286,6 +1649,23 @@ fn oracle_finds_an_imposed_entry() {
     ];
     assert_eq!(theft.imposed(&alone), hidden);
 
+    // B has the entry in time, but not its key. So it could not apply the entry.
+    let mut run = Run {
+        story: theft.story.clone(),
+        events: early
+            .iter()
+            .map(|(id, step)| (*id, Event::Got(*step)))
+            .collect(),
+        stolen: BTreeSet::from([X.0, Y.0]),
+    };
+    let mut end = Snapshot::default();
+    end.logs.insert(X, log(&hidden));
+    assert_eq!(imposed(&run, &end), []);
+    assert_eq!(run.events[3], (b, Event::Got(x2)));
+    run.events[3].1 = Event::Locked(x2);
+    run.events.push((b, Event::Got(x2)));
+    assert_eq!(imposed(&run, &end), hidden);
+
     // Y is still a member when its entry comes, and it vouches for X:2.
     let vouched = [&late[..], &[(a, y1), (a, removal_of_y)]].concat();
     assert_eq!(theft.imposed(&vouched), []);
@@ -1315,51 +1695,41 @@ fn entries_inside_all_removals_are_not_imposed() {
 /// vouch.
 #[test]
 fn oracle_knows_who_can_vouch() {
-    let imposed = |change: fn(&mut Story, StepNo) -> bool| {
+    let imposed = |first: Option<Content>, change: fn(&mut Story, [StepNo; 3])| {
         let mut story = Story::default();
         let x1 = story.write(X, None, &[], vec![]);
         let removal = story.cut_device(X.0, &[x1]);
         let x2 = story.write(X, Some(x1), &[], vec![]);
-        let mut y1 = story.write(Y, None, &[], vec![]);
-        if change(&mut story, y1) {
-            y1 = story.unreadable(Y, None, Content::Damaged);
-        }
+        let y1 = match first {
+            None => story.write(Y, None, &[], vec![]),
+            Some(content) => story.unreadable(Y, None, content),
+        };
         let y2 = story.write(Y, Some(y1), &[x2], vec![]);
         let removal_of_y = story.cut_device(Y.0, &[y2]);
+        change(&mut story, [x2, y1, y2]);
         let mut run = known_to(HONEST[0], &story);
-        run.events
-            .sort_by_key(|(_, event)| *event == Event::Got(y1));
-        if story.build().len() < story.numbers().len() {
-            run.events.retain(|(_, event)| *event != Event::Got(y1));
-        } else {
-            // Y:1 comes in time, only the removal of Y is later.
-            let late = |event: &Event| [Event::Got(y2), Event::Got(removal_of_y)].contains(event);
-            run.events.sort_by_key(|(_, event)| late(event));
-        }
         run.stolen = BTreeSet::from([X.0, Y.0]);
         assert_eq!(run.events[1].1, Event::Got(removal));
+        assert_eq!(
+            run.events.last(),
+            Some(&(HONEST[0], Event::Got(removal_of_y)))
+        );
         let mut end = Snapshot::default();
         end.logs.insert(X, log(&[head(&story, x2.0)]));
         let imposed = imposed(&run, &end);
         assert!(imposed.is_empty() || imposed == [head(&story, x2.0)]);
         !imposed.is_empty()
     };
-    assert!(!imposed(|_, _| false), "Y:2 is accepted and can be read");
-    assert!(
-        imposed(|story, y1| {
-            story.lose(y1);
-            false
-        }),
-        "Y:1 is missing"
-    );
-    assert!(imposed(|_, _| true), "Y:1 cannot be read");
-    assert!(
-        imposed(|story, y1| {
-            story.set_number(y1, 7);
-            false
-        }),
-        "Y:1 is refused"
-    );
+    assert!(!imposed(None, |_, _| {}), "Y:2 can vouch");
+    for content in [Content::Damaged, Content::Locked, Content::NewerFormat] {
+        assert!(imposed(Some(content), |_, _| {}), "Y:1 cannot be read");
+    }
+    let missing = imposed(None, |story, [_, y1, _]| story.lose(y1));
+    assert!(missing, "Y:1 is missing");
+    let refused = imposed(None, |story, [_, y1, _]| story.set_number(y1, 7));
+    assert!(refused, "Y:1 is refused");
+    let wrong_name = imposed(None, |story, [x2, _, y2]| story.misnumber(y2, x2, 9));
+    assert!(wrong_name, "Y:2 names another entry");
 }
 
 /// A removal that names an entry which none of the devices that are left has covers nothing.
@@ -1372,7 +1742,7 @@ fn oracle_knows_that_a_missing_end_covers_nothing() {
     let removal = story.cut_device(X.0, &[x2]);
     let mut end = Snapshot::default();
     end.logs.insert(X, log(&[head(&story, x1.0)]));
-    let imposed = |steps: &[StepNo]| {
+    let imposed_in = |story: &Story, steps: &[StepNo]| {
         let run = Run {
             // The thief has always had it.
             events: [(X.0, x1), (X.0, x2)]
@@ -1385,6 +1755,11 @@ fn oracle_knows_that_a_missing_end_covers_nothing() {
         };
         imposed(&run, &end)
     };
-    assert_eq!(imposed(&[removal, x1]), [head(&story, x1.0)]);
-    assert_eq!(imposed(&[removal, x1, x2]), []);
+    let hidden = [head(&story, x1.0)];
+    assert_eq!(imposed_in(&story, &[removal, x1]), hidden);
+    assert_eq!(imposed_in(&story, &[removal, x1, x2]), []);
+    // The right hash with another number is another entry, and nobody has it.
+    let mut wrong = story.clone();
+    wrong.misnumber(removal, x2, 9);
+    assert_eq!(imposed_in(&wrong, &[removal, x1, x2]), hidden);
 }

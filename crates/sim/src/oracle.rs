@@ -9,9 +9,8 @@ use model::input::{Content, Cut, End, Entry, Input};
 use model::snapshot::{Notice, OpId, Snapshot};
 use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
-use crate::deliver::held;
+use crate::deliver::{entries, received};
 use crate::generate::{Event, Run};
-use crate::story::StepNo;
 
 /// The versions that are neither in the state nor closed, and about which the user is not told
 /// either.
@@ -26,8 +25,11 @@ use crate::story::StepNo;
 pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
     let removed = run.story.removed();
     let left = run.devices().into_iter().filter(|id| !removed.contains(id));
-    let steps: BTreeSet<StepNo> = left.flat_map(|id| held(&run.events_of(id))).collect();
-    let known = Known::new(&run.story.numbered(), &steps);
+    let inputs = run.story.numbered();
+    let inputs: Vec<Input> = left
+        .flat_map(|id| received(&inputs, &run.events_of(id)))
+        .collect();
+    let known = Known::new(&inputs);
     let acting = known.acting(end);
     let closed = known.closed(&acting, end);
     let chains = known.chains(&acting);
@@ -71,12 +73,12 @@ fn is_open(end: &Snapshot, node: NodeId, id: OpId) -> bool {
 }
 
 /// The entries and removals that somebody has.
-struct Known {
-    entries: BTreeMap<Hash32, Entry>,
+struct Known<'a> {
+    entries: BTreeMap<Hash32, &'a Entry>,
     accepted: BTreeSet<Hash32>,
     /// In a wrong place. For the rules, these do not exist.
     refused: BTreeSet<Hash32>,
-    removals: Vec<(DeviceId, BTreeMap<u64, BTreeSet<End>>)>,
+    removals: Vec<(DeviceId, &'a BTreeMap<u64, BTreeSet<End>>)>,
 }
 
 /// The end of a branch that does not act, back to the last acting entry or to a missing one.
@@ -96,25 +98,18 @@ impl Chain {
     }
 }
 
-impl Known {
-    fn new(inputs: &BTreeMap<StepNo, Input>, steps: &BTreeSet<StepNo>) -> Self {
+impl<'a> Known<'a> {
+    fn new(inputs: &'a [Input]) -> Self {
+        let removals = inputs.iter().filter_map(|input| match input {
+            Input::Cut(Cut::Device { device, logs }) => Some((*device, logs)),
+            _ => None,
+        });
         let mut known = Self {
-            entries: BTreeMap::new(),
+            entries: entries(inputs),
             accepted: BTreeSet::new(),
             refused: BTreeSet::new(),
-            removals: vec![],
+            removals: removals.collect(),
         };
-        for step in steps {
-            match &inputs[step] {
-                Input::Entry(entry) => {
-                    known.entries.insert(entry.hash, entry.clone());
-                }
-                Input::Cut(Cut::Device { device, logs }) => {
-                    known.removals.push((*device, logs.clone()));
-                }
-                Input::Cut(Cut::Log { .. }) => {}
-            }
-        }
         loop {
             let before = known.accepted.len() + known.refused.len();
             for (hash, entry) in &known.entries {
@@ -149,10 +144,10 @@ impl Known {
     }
 
     /// The entry and those before it on its branch, up to one that is missing or refused.
-    fn branch(&self, hash: Hash32) -> impl Iterator<Item = &Entry> {
-        let first = self.entries.get(&hash);
+    fn branch(&self, hash: Hash32) -> impl Iterator<Item = &'a Entry> {
+        let first = self.entries.get(&hash).copied();
         std::iter::successors(first, |entry| {
-            let prev = self.entries.get(&entry.prev_hash)?;
+            let prev = *self.entries.get(&entry.prev_hash)?;
             let is_there = prev.at.log() == entry.at.log() && !self.refused.contains(&prev.hash);
             is_there.then_some(prev)
         })
@@ -166,17 +161,14 @@ impl Known {
     }
 
     /// The accepted entry that all parts of this name fit.
-    fn named(&self, name: &LogHead) -> Option<&Entry> {
-        let entry = self.entries.get(&name.hash)?;
+    fn named(&self, name: &LogHead) -> Option<&'a Entry> {
+        let entry = *self.entries.get(&name.hash)?;
         (entry.head() == *name && self.accepted.contains(&name.hash)).then_some(entry)
     }
 
     /// For every removal of the author, the ends of the log of this entry. An end that is not
     /// accepted comes with `None`.
-    fn removals_of<'a>(
-        &'a self,
-        at: &'a EntryRef,
-    ) -> impl Iterator<Item = Vec<(u64, Option<&'a Entry>)>> {
+    fn removals_of(&self, at: &EntryRef) -> impl Iterator<Item = Vec<(u64, Option<&'a Entry>)>> {
         let removals = self.removals.iter();
         let of_author = removals.filter(|(device, _)| *device == at.device);
         of_author.map(|(_, logs)| {
@@ -238,7 +230,12 @@ impl Known {
         let is_stopped =
             |entry: &&Entry| !acting.contains(&entry.hash) && !self.refused.contains(&entry.hash);
         let back = |last: &Entry| self.branch(last.hash).take_while(is_stopped);
-        let readable = self.entries.values().filter(is_readable).filter(is_stopped);
+        let readable = self
+            .entries
+            .values()
+            .copied()
+            .filter(is_readable)
+            .filter(is_stopped);
         let readable: Vec<&Entry> = readable.collect();
         let followed: BTreeSet<Hash32> = readable
             .iter()
@@ -280,11 +277,15 @@ impl Known {
                 .any(|entry| stops(entry) || is_refused(entry))
     }
 
+    /// Whether the entry and all before it can be read.
+    fn can_be_read(&self, entry: &Entry) -> bool {
+        self.branch(entry.hash)
+            .all(|entry| matches!(entry.content, Content::Opened(_)))
+    }
+
     /// The entries that this one vouches for if its author was not removed, and those before them.
-    fn vouched_by(&self, entry: &Entry) -> impl Iterator<Item = &Entry> {
-        let mut branch = self.branch(entry.hash);
-        let can_vouch = self.accepted.contains(&entry.hash)
-            && branch.all(|entry| matches!(entry.content, Content::Opened(_)));
+    fn vouched_by(&self, entry: &'a Entry) -> impl Iterator<Item = &'a Entry> {
+        let can_vouch = self.accepted.contains(&entry.hash) && self.can_be_read(entry);
         let named = deps(entry).iter().filter(move |_| can_vouch);
         named
             .filter_map(|dep| self.named(dep))
@@ -340,12 +341,14 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
     let inputs = run.story.numbered();
     let removed = run.story.removed();
     let left = run.devices().into_iter().filter(|id| !removed.contains(id));
-    let steps: BTreeSet<StepNo> = left.flat_map(|id| held(&run.events_of(id))).collect();
-    let known = Known::new(&inputs, &steps);
+    let end_inputs: Vec<Input> = left
+        .flat_map(|id| received(&inputs, &run.events_of(id)))
+        .collect();
+    let known = Known::new(&end_inputs);
     let acting = known.acting(end);
     let mut suspects: Vec<&Entry> = acting
         .iter()
-        .map(|hash| &known.entries[hash])
+        .map(|hash| known.entries[hash])
         .filter(|entry| !known.is_kept(entry))
         .collect();
     for device in run.devices().difference(&run.stolen) {
@@ -355,11 +358,11 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
                 return vec![];
             }
             // Only something new can be a reason.
-            if !matches!(events[count - 1], Event::Got(_)) {
+            if matches!(events[count - 1], Event::Restored(_)) {
                 continue;
             }
-            let steps: BTreeSet<StepNo> = held(&events[..count]).into_iter().collect();
-            let had = Known::new(&inputs, &steps);
+            let had = received(&inputs, &events[..count]);
+            let had = Known::new(&had);
             suspects.retain(|entry| !had_a_reason(&run.stolen, &had, entry));
         }
     }
@@ -368,7 +371,7 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
 
 fn had_a_reason(stolen: &BTreeSet<DeviceId>, had: &Known, entry: &Entry) -> bool {
     // Without everything before it, the device could not apply the entry.
-    if !had.accepted.contains(&entry.hash) {
+    if !had.accepted.contains(&entry.hash) || !had.can_be_read(entry) {
         return false;
     }
     if had.is_kept(entry) {
@@ -377,7 +380,11 @@ fn had_a_reason(stolen: &BTreeSet<DeviceId>, had: &Known, entry: &Entry) -> bool
     let is_member = |device: DeviceId| {
         stolen.contains(&device) && !had.removals.iter().any(|(removed, _)| *removed == device)
     };
-    let members = had.entries.values().filter(|e| is_member(e.at.device));
+    let members = had
+        .entries
+        .values()
+        .copied()
+        .filter(|e| is_member(e.at.device));
     members
         .flat_map(|other| had.vouched_by(other))
         .any(|vouched| vouched.hash == entry.hash)

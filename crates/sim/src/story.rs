@@ -46,9 +46,12 @@ pub(crate) struct Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Write(Write),
-    CutLog { log: LogId, at: Option<StepNo> },
-    CutDevice { device: DeviceId, at: Vec<StepNo> },
+    CutLog { log: LogId, at: Option<Named> },
+    CutDevice { device: DeviceId, at: Vec<Named> },
 }
+
+/// An entry, and the number that it is named with if that is not its own.
+type Named = (StepNo, Option<u64>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Write {
@@ -64,8 +67,7 @@ pub(crate) struct Write {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
     Readable {
-        /// Each with the number it is named with, if that is not its own.
-        deps: Vec<(StepNo, Option<u64>)>,
+        deps: Vec<Named>,
         wall_time_ms: i64,
         ops: Vec<Op>,
     },
@@ -127,6 +129,7 @@ impl Story {
         if let Some(at) = at {
             assert_eq!(self.entry(at).log, log, "the entry is in another log");
         }
+        let at = at.map(|at| (at, None));
         self.add(Action::CutLog { log, at })
     }
 
@@ -142,7 +145,7 @@ impl Story {
         }
         self.add(Action::CutDevice {
             device,
-            at: at.to_vec(),
+            at: at.iter().map(|at| (*at, None)).collect(),
         })
     }
 
@@ -173,13 +176,19 @@ impl Story {
         }
     }
 
-    /// The entry of `step` names `target` in `deps` with the right hash, but with this number.
+    /// The entry or cut of `step` names `target` with the right hash, but with this number.
     pub fn misnumber(&mut self, step: StepNo, target: StepNo, seq: u64) {
-        let dep = match &mut self.entry_mut(step).body {
-            Body::Readable { deps, .. } => deps.iter_mut().find(|(dep, _)| *dep == target),
-            Body::Unreadable(_) => None,
+        let names = match self.steps[step.0].as_mut().map(|step| &mut step.action) {
+            Some(Action::Write(Write {
+                body: Body::Readable { deps: names, .. },
+                ..
+            })) => &mut names[..],
+            Some(Action::CutDevice { at, .. }) => &mut at[..],
+            Some(Action::CutLog { at, .. }) => at.as_mut_slice(),
+            _ => &mut [],
         };
-        dep.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
+        let name = names.iter_mut().find(|(name, _)| *name == target);
+        name.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
             .1 = Some(seq);
     }
 
@@ -232,8 +241,8 @@ impl Story {
             };
             if gone.is_none() {
                 match action {
-                    Action::CutLog { at, .. } => *at = at.filter(|at| *at != step),
-                    Action::CutDevice { at, .. } => at.retain(|at| *at != step),
+                    Action::CutLog { at, .. } => *at = at.filter(|(at, _)| *at != step),
+                    Action::CutDevice { at, .. } => at.retain(|(at, _)| *at != step),
                     Action::Write(entry) => {
                         if entry.prev == Some(step) {
                             entry.prev = before;
@@ -281,8 +290,8 @@ impl Story {
             self.steps.iter().filter(|s| s.is_some()).cloned().collect();
         for step in steps.iter_mut().flatten() {
             match &mut step.action {
-                Action::CutLog { at, .. } => *at = at.as_ref().map(new),
-                Action::CutDevice { at, .. } => at.iter_mut().for_each(|at| *at = new(at)),
+                Action::CutLog { at, .. } => at.iter_mut().for_each(|(at, _)| *at = new(at)),
+                Action::CutDevice { at, .. } => at.iter_mut().for_each(|(at, _)| *at = new(at)),
                 Action::Write(entry) => {
                     entry.prev = entry.prev.as_ref().map(new);
                     let Body::Readable { deps, ops, .. } = &mut entry.body else {
@@ -352,7 +361,7 @@ impl Story {
             Action::CutDevice { device, at } => {
                 let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
                 for at in at {
-                    let (_, incarnation) = self.entry(*at).log;
+                    let (_, incarnation) = self.entry(at.0).log;
                     logs.entry(incarnation)
                         .or_default()
                         .insert(end_at(earlier, *at));
@@ -538,10 +547,10 @@ fn built(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> &Entry {
     }
 }
 
-fn end_at(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> End {
+fn end_at(inputs: &BTreeMap<StepNo, Input>, (step, seq): Named) -> End {
     let entry = built(inputs, step);
     End {
-        seq: entry.at.seq,
+        seq: seq.unwrap_or(entry.at.seq),
         hash: entry.hash,
     }
 }

@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Cut, Entry, Input, LogId};
+use model::input::{Content, Cut, End, Entry, Input, LogId};
 use wire::{DeviceId, Hash32, LogHead, Manifest, NodeId, NodeKind, Op, VersionId};
 
-use crate::generate::{Event, Run};
+use crate::deliver::{Arrival, arrive, everything_received, held, received, steps};
+use crate::generate::{Event, Look, Run};
 use crate::story::StepNo;
 
 macro_rules! cases {
@@ -43,7 +44,16 @@ cases! {
     NewFolderInDeleted,
     Pin,
     Unpin,
+    /// One operation unpins at least two pins.
+    UnpinSeveral,
     Ack,
+    /// An author writes the contents of an own entry again that does not act, and names them.
+    WrittenAgain,
+    /// The same for an entry of a removed device.
+    BroughtBack,
+    /// A deletion of a removed device is repeated by somebody who knows about the removal.
+    DeletionConfirmed,
+    UnpinConfirmed,
 
     // What the network and the clocks do.
     ArrivesTwice,
@@ -57,8 +67,25 @@ cases! {
     DeletionBeforeContent,
     /// Two devices write without having seen each other's entry.
     Concurrent,
+    /// The key of an entry comes later than the entry.
+    OpenedLater,
+    /// An entry closes a version that comes later than itself.
+    BaseArrivesLater,
     /// The clocks of two authors are more than 10 years apart.
     WrongClock,
+
+    // Several entries together make a strange tree. The order is the one that all entries would
+    // have without cuts.
+    /// A move is skipped because the folder would lie in itself.
+    MoveInCircle,
+    /// The smallest `Create` of a node would put it into itself.
+    CreateInCircle,
+    /// Two authors create one node in different places without knowing of each other.
+    ConcurrentCreates,
+    /// The smallest `Create` comes after one that puts the node somewhere else.
+    SmallestCreateLater,
+    /// The folder of a node is created by an entry that comes later.
+    ParentLater,
 
     // Backups and lost entries.
     RestoredWithNewLog,
@@ -78,24 +105,32 @@ cases! {
     /// One log is cut in two different places.
     SeveralCuts,
     RemovalOfTwoBranches,
-    /// A device has a cut, and an entry that it names comes later.
+    /// The last thing that a device gets is an entry that one of its cuts names.
     EndArrivesLast,
     /// An entry behind the end of a closed log comes after the cut.
     LateInClosedLog,
     /// The removed device was not stolen.
     HonestRemoved,
+    /// It also gets the removal.
+    LearnsOfRemoval,
     DeleteByRemoved,
     UnpinByRemoved,
 
     // Mistakes of authors who are not thieves.
     ForeignBase,
-    UnseenBase,
+    /// `base` or a pin names an operation that is not a version.
+    BaseOfOtherKind,
+    /// The same with an operation that the named entry does not have.
+    BaseOfNothing,
     UnknownParent,
     SecondCreate,
     WrongHash,
     WrongNumber,
     Misplaced,
-    Unreadable,
+    NeverOpened,
+    /// Signed by its author, but the format does not allow the contents.
+    Damaged,
+    NewerFormat,
     /// A readable entry behind an unreadable one.
     BehindUnreadable,
 
@@ -110,34 +145,99 @@ cases! {
     NamesHidden,
     /// The same, and the other entry belongs to another stolen device.
     NamesHiddenOfOther,
+    /// An entry behind one that cannot be read names an entry of another device.
+    NamesBehindUnreadable,
+    /// `base` names a version whose entry is not named in `deps`.
+    ClosesUnnamed,
     DeleteByThief,
     /// A removal by a thief names an entry that does not exist.
     RemovalTooFar,
+    /// It names the hash of a real entry with a larger number.
+    EndWithWrongNumber,
     RemovalOfHiddenBranch,
     RemovalOfEverything,
 }
 
-/// Vouching needs real rules, so these are not in [`Case::ALL`].
+/// Vouching is up to the rules, so these are not in [`Case::ALL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Vouching {
-    /// An honest device names an entry of a device that it knows to be removed.
+    /// A device names an entry because it has to vouch for it.
     Vouched,
-    /// The same device vouches for the same entry again, after it was restored.
+    /// The device is restored from a backup before anybody else gets what it has written.
+    LostInCrash,
+    /// The same device vouches for the same entry again.
     Again,
     /// A device that has vouched is removed too.
     VoucherRemoved,
 }
 
 impl Vouching {
-    pub const ALL: [Self; 3] = [Self::Vouched, Self::Again, Self::VoucherRemoved];
+    pub const ALL: [Self; 4] = [
+        Self::Vouched,
+        Self::LostInCrash,
+        Self::Again,
+        Self::VoucherRemoved,
+    ];
 }
 
 pub fn cases(run: &Run) -> BTreeSet<Case> {
-    Replay::new(run).find().0
+    Replay::new(run).find()
 }
 
-pub fn vouching(run: &Run) -> BTreeSet<Vouching> {
-    Replay::new(run).find().1
+/// `look` has to be the one that made the history.
+pub fn vouching(run: &Run, look: Look<'_>) -> BTreeSet<Vouching> {
+    let mut found = BTreeSet::new();
+    let inputs = run.story.numbered();
+    let removed = run.story.removed();
+    for device in run.devices().difference(&run.stolen) {
+        let events = run.events_of(*device);
+        let mut vouched = BTreeSet::new();
+        for (at, event) in events.iter().enumerate() {
+            let Event::Got(step) = event else {
+                continue;
+            };
+            let Input::Entry(entry) = &inputs[step] else {
+                continue;
+            };
+            let is_new = !events[..at].contains(event);
+            let deps = deps(entry);
+            if entry.at.device != *device || !is_new || deps.is_empty() {
+                continue;
+            }
+            let seen = look(&received(&inputs, &events[..at]), *device);
+            for dep in deps.iter().filter(|dep| seen.vouch.contains(dep)) {
+                found.insert(Vouching::Vouched);
+                if !vouched.insert(*dep) {
+                    found.insert(Vouching::Again);
+                }
+                if removed.contains(device) {
+                    found.insert(Vouching::VoucherRemoved);
+                }
+                if matches!(events.get(at + 1), Some(Event::Restored(count)) if *count <= at) {
+                    found.insert(Vouching::LostInCrash);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn is_readable(entry: &Entry) -> bool {
+    matches!(entry.content, Content::Opened(_))
+}
+
+fn deps(entry: &Entry) -> &[LogHead] {
+    match &entry.content {
+        Content::Opened(body) => &body.deps,
+        _ => &[],
+    }
+}
+
+fn ops(entry: &Entry) -> &[Op] {
+    match &entry.content {
+        Content::Opened(body) => &body.ops,
+        _ => &[],
+    }
 }
 
 struct Replay<'a> {
@@ -151,7 +251,6 @@ struct Replay<'a> {
     authors: BTreeMap<StepNo, DeviceId>,
     removed: BTreeSet<DeviceId>,
     cases: BTreeSet<Case>,
-    vouching: BTreeSet<Vouching>,
 }
 
 impl<'a> Replay<'a> {
@@ -175,7 +274,6 @@ impl<'a> Replay<'a> {
             authors,
             removed: run.story.removed(),
             cases: BTreeSet::new(),
-            vouching: BTreeSet::new(),
         };
         let entries: Vec<StepNo> = replay.by_hash.values().copied().collect();
         replay.seen = entries
@@ -185,10 +283,11 @@ impl<'a> Replay<'a> {
         replay
     }
 
-    fn find(mut self) -> (BTreeSet<Case>, BTreeSet<Vouching>) {
+    fn find(mut self) -> BTreeSet<Case> {
         self.look_at_steps();
         self.look_at_events();
-        (self.cases, self.vouching)
+        self.look_at_tree();
+        self.cases
     }
 
     fn entry(&self, step: StepNo) -> Option<&Entry> {
@@ -199,17 +298,11 @@ impl<'a> Replay<'a> {
     }
 
     fn ops(&self, step: StepNo) -> &[Op] {
-        match self.entry(step).map(|entry| &entry.content) {
-            Some(Content::Opened(body)) => &body.ops,
-            _ => &[],
-        }
+        self.entry(step).map_or(&[], ops)
     }
 
     fn deps(&self, step: StepNo) -> &[LogHead] {
-        match self.entry(step).map(|entry| &entry.content) {
-            Some(Content::Opened(body)) => &body.deps,
-            _ => &[],
-        }
+        self.entry(step).map_or(&[], deps)
     }
 
     fn find_entry(&self, hash: Hash32) -> Option<StepNo> {
@@ -274,7 +367,9 @@ impl<'a> Replay<'a> {
             }
             match &entry.content {
                 Content::Opened(body) => clocks.push((author, body.wall_time_ms)),
-                _ => self.add_if(Case::Unreadable, true),
+                Content::Locked => self.add_if(Case::NeverOpened, !is_stolen),
+                Content::Damaged => self.add_if(Case::Damaged, !is_stolen),
+                Content::NewerFormat => self.add_if(Case::NewerFormat, !is_stolen),
             }
             self.look_at_place(&entry);
             let is_kept_back = self.run.story.step(*step).lost;
@@ -331,7 +426,10 @@ impl<'a> Replay<'a> {
                 self.add_if(Case::DeleteFile, node.kind() == Some(NodeKind::File));
             }
             Op::Pin { .. } => self.add_if(Case::Pin, true),
-            Op::Unpin { .. } => self.add_if(Case::Unpin, true),
+            Op::Unpin { pins, .. } => {
+                self.add_if(Case::Unpin, true);
+                self.add_if(Case::UnpinSeveral, pins.len() > 1);
+            }
             Op::Ack { .. } => self.add_if(Case::Ack, true),
             Op::Move { .. } | Op::PackAdded { .. } | Op::PackRetired { .. } => {}
         }
@@ -348,7 +446,6 @@ impl<'a> Replay<'a> {
                     && prev.epoch <= entry.epoch
             }
         };
-        let is_readable = |entry: &Entry| matches!(entry.content, Content::Opened(_));
         let is_behind = is_readable(entry) && prev.is_some_and(|prev| !is_readable(prev));
         self.add_if(Case::Misplaced, !is_right);
         self.add_if(Case::BehindUnreadable, is_behind);
@@ -372,7 +469,13 @@ impl<'a> Replay<'a> {
                     };
                     let is_too_far = !ends.iter().all(is_real);
                     self.add_if(Case::RemovalTooFar, is_too_far);
-                    self.add_if(Case::RemovalOfEverything, ends.is_empty());
+                    let mut ends = logs.values().flatten();
+                    let has_wrong_number = ends.any(|end| {
+                        let named = self.find_entry(end.hash).and_then(|end| self.entry(end));
+                        named.is_some_and(|named| named.at.seq < end.seq)
+                    });
+                    self.add_if(Case::EndWithWrongNumber, has_wrong_number);
+                    self.add_if(Case::RemovalOfEverything, logs.is_empty());
                 }
             }
             _ => self.add_if(Case::Closing, true),
@@ -409,45 +512,54 @@ impl<'a> Replay<'a> {
     // What happens on the devices
 
     fn look_at_events(&mut self) {
-        let mut saves: BTreeMap<DeviceId, Vec<Vec<StepNo>>> = BTreeMap::new();
+        let mut saves: BTreeMap<DeviceId, Vec<Vec<Arrival>>> = BTreeMap::new();
         // Everything that an honest device has had.
         let mut public: BTreeSet<StepNo> = BTreeSet::new();
         let mut written: BTreeSet<StepNo> = BTreeSet::new();
         let mut removals: BTreeSet<DeviceId> = BTreeSet::new();
         let mut restored: BTreeSet<DeviceId> = BTreeSet::new();
-        let mut vouched: BTreeSet<(DeviceId, LogHead)> = BTreeSet::new();
         // The steps that each device had before it was restored.
         let mut forgotten: BTreeMap<DeviceId, Vec<StepNo>> = BTreeMap::new();
         for (at, (device, event)) in self.run.events.clone().into_iter().enumerate() {
             let saves = saves.entry(device).or_insert_with(|| vec![vec![]]);
-            let mut held = saves[saves.len() - 1].clone();
+            let mut arrived = saves[saves.len() - 1].clone();
+            let held = steps(&arrived);
             match event {
                 Event::Restored(count) => {
                     restored.insert(device);
                     forgotten.insert(device, held);
-                    held = saves[count].clone();
+                    arrived = saves[count].clone();
                 }
                 Event::Got(step) if written.insert(step) => {
                     if self.run.stolen.contains(&device) {
                         self.look_at_theft(step, &public, &removals);
                     } else {
-                        self.look_at_vouching(step, &held, &mut vouched);
                         self.look_at_author(step, &held);
                     }
                     if let Some(before) = forgotten.get(&device) {
                         self.look_at_restored(step, before, &held);
                     }
-                    held.push(step);
                 }
                 Event::Got(step) if held.contains(&step) => {
-                    self.cases.insert(Case::ArrivesTwice);
+                    let is_open = Arrival {
+                        step,
+                        is_locked: false,
+                    };
+                    let case = match arrived.contains(&is_open) {
+                        true => Case::ArrivesTwice,
+                        false => Case::OpenedLater,
+                    };
+                    self.cases.insert(case);
                 }
-                Event::Got(step) => {
+                Event::Got(step) | Event::Locked(step) => {
                     self.look_at_arrival(device, step, &held, at, &written);
-                    held.push(step);
                 }
             }
+            arrive(&mut arrived, event);
             if let Event::Got(step) = event {
+                let is_honest = !self.run.stolen.contains(&device);
+                let learns = is_honest && self.knows_removal(&[step], device);
+                self.add_if(Case::LearnsOfRemoval, learns);
                 if !self.run.stolen.contains(&device) {
                     public.insert(step);
                 }
@@ -455,14 +567,19 @@ impl<'a> Replay<'a> {
                     removals.insert(*device);
                 }
             }
-            saves.push(held);
+            saves.push(arrived);
         }
         self.add_if(Case::SeveralRestored, restored.len() > 1);
-        let is_removed = vouched
-            .iter()
-            .any(|(device, _)| self.removed.contains(device));
-        if is_removed {
-            self.vouching.insert(Vouching::VoucherRemoved);
+        for device in &self.run.devices() - &self.removed {
+            let held = held(&self.run.events_of(device));
+            let Some((last, before)) = held.split_last() else {
+                continue;
+            };
+            let is_end = self.entry(*last).is_some_and(|last| {
+                let cuts = before.iter().map(|step| &self.inputs[step]);
+                cuts.flat_map(ends).any(|end| end.hash == last.hash)
+            });
+            self.add_if(Case::EndArrivesLast, is_end);
         }
     }
 
@@ -530,7 +647,11 @@ impl<'a> Replay<'a> {
                 }
             }
         }
+        self.look_at_repeated(step, &seen, held);
         for op in self.ops(step).to_vec() {
+            if let Op::Pin { version, .. } = &op {
+                self.look_at_named(step, version);
+            }
             let (node, base, content) = match op {
                 Op::Put {
                     node,
@@ -551,12 +672,8 @@ impl<'a> Replay<'a> {
                 !base.is_empty() && base.iter().all(|old| replaced.contains(&(node, *old)));
             self.add_if(Case::EditOldCopy, content.is_some() && is_old);
             for version in base {
-                let VersionId::OtherEntry { hash, .. } = version else {
-                    continue;
-                };
-                let is_seen = self.find_entry(hash).is_some_and(|old| held.contains(&old));
+                self.look_at_named(step, &version);
                 let old = contents.get(&version);
-                self.add_if(Case::UnseenBase, !is_seen);
                 self.add_if(
                     Case::ForeignBase,
                     old.is_some_and(|(other, _)| *other != node),
@@ -586,30 +703,16 @@ impl<'a> Replay<'a> {
             .iter()
             .filter(|(other, _)| *other == device)
             .map_while(|(_, event)| match event {
-                Event::Got(step) => Some(*step),
+                Event::Got(step) | Event::Locked(step) => Some(*step),
                 Event::Restored(_) => None,
             })
             .collect();
+        let comes_later = |hash| {
+            let step = self.find_entry(hash);
+            !has(hash) && step.is_some_and(|step| later.contains(&step))
+        };
         match &self.inputs[&step] {
-            Input::Cut(Cut::Device { logs, .. }) => {
-                let mut ends = logs.values().flatten();
-                let comes_later = ends.any(|end| {
-                    !has(end.hash)
-                        && self
-                            .find_entry(end.hash)
-                            .is_some_and(|end| later.contains(&end))
-                });
-                found.push((Case::EndArrivesLast, comes_later));
-            }
-            Input::Cut(Cut::Log { end, .. }) => {
-                let comes_later = end.is_some_and(|end| {
-                    !has(end.hash)
-                        && self
-                            .find_entry(end.hash)
-                            .is_some_and(|end| later.contains(&end))
-                });
-                found.push((Case::EndArrivesLast, comes_later));
-            }
+            Input::Cut(_) => {}
             Input::Entry(entry) => {
                 let follows_unknown = entry.at.seq > 1 && !has(entry.prev_hash);
                 found.push((Case::ArrivesBeforePrevious, follows_unknown));
@@ -620,6 +723,12 @@ impl<'a> Replay<'a> {
                     place.is_some_and(|place| place >= 3)
                 });
                 found.push((Case::ArrivesLongBeforeDependency, is_long));
+                let mut closed = ops(entry).iter().flat_map(base);
+                let is_early = closed.any(|version| match version {
+                    VersionId::OtherEntry { hash, .. } => comes_later(*hash),
+                    VersionId::SameEntry { .. } => false,
+                });
+                found.push((Case::BaseArrivesLater, is_early));
                 let next = written.iter().copied().find(|next| {
                     self.entry(*next)
                         .is_some_and(|next| next.prev_hash == entry.hash)
@@ -731,6 +840,23 @@ impl<'a> Replay<'a> {
             .iter()
             .any(|op| matches!(op, Op::Delete { .. }));
         self.add_if(Case::DeleteByThief, deletes);
+        let mut closed = self.ops(step).iter().flat_map(base);
+        let is_unnamed = closed.any(|version| match version {
+            VersionId::OtherEntry { hash, .. } => {
+                let named = self.find_entry(*hash);
+                named.is_some_and(|named| !self.seen[&step].contains(&named))
+            }
+            VersionId::SameEntry { .. } => false,
+        });
+        self.add_if(Case::ClosesUnnamed, is_unnamed);
+        let mut before = self.run.story.entry(step).prev;
+        let mut is_behind = false;
+        while let Some(old) = before {
+            is_behind |= !matches!(self.entry(old), Some(entry) if is_readable(entry));
+            before = self.run.story.entry(old).prev;
+        }
+        let names_other = self.deps(step).iter().any(|dep| dep.entry.device != device);
+        self.add_if(Case::NamesBehindUnreadable, is_behind && names_other);
         for dep in self.deps(step).to_vec() {
             let named = self.find_entry(dep.hash);
             let is_hidden = named.is_some_and(|named| !public.contains(&named));
@@ -742,20 +868,199 @@ impl<'a> Replay<'a> {
         }
     }
 
-    fn look_at_vouching(
-        &mut self,
-        step: StepNo,
-        held: &[StepNo],
-        vouched: &mut BTreeSet<(DeviceId, LogHead)>,
-    ) {
+    /// An operation that `base` or a pin of an honest author names.
+    fn look_at_named(&mut self, step: StepNo, version: &VersionId) {
+        let (named, op) = match *version {
+            VersionId::SameEntry { op } => (Some(step), op),
+            VersionId::OtherEntry { hash, op } => (self.find_entry(hash), op),
+        };
+        let Some(named) = named.filter(|named| !self.ops(*named).is_empty()) else {
+            return;
+        };
+        let is_version = self.ops(named).get(usize::from(op)).map(|op| match op {
+            Op::Put { .. } => true,
+            Op::Create { node, .. } => node.kind() == Some(NodeKind::Dir),
+            _ => false,
+        });
+        self.add_if(Case::BaseOfOtherKind, is_version == Some(false));
+        self.add_if(Case::BaseOfNothing, is_version.is_none());
+    }
+
+    /// What an author takes over from an entry that others have written, or that does not act.
+    fn look_at_repeated(&mut self, step: StepNo, seen: &BTreeSet<StepNo>, held: &[StepNo]) {
         let author = self.authors[&step];
-        for dep in self.deps(step).to_vec() {
-            if self.knows_removal(held, dep.entry.device) {
-                self.vouching.insert(Vouching::Vouched);
-                if !vouched.insert((author, dep)) {
-                    self.vouching.insert(Vouching::Again);
+        let mut found = Vec::new();
+        for old in held.iter().filter(|old| self.entry(**old).is_some()) {
+            let other = self.inputs_author(*old);
+            let is_removed = self.knows_removal(held, other);
+            let hash = self.entry(*old).map(|entry| entry.hash);
+            for op in self.ops(step) {
+                for (i, old_op) in self.ops(*old).iter().enumerate() {
+                    let i = i as u16;
+                    let names_it = base(op).iter().any(|version| {
+                        matches!(*version, VersionId::OtherEntry { hash: named, op }
+                            if Some(named) == hash && op == i)
+                    });
+                    if names_it && !seen.contains(old) && is_same_content(op, old_op) {
+                        found.push((Case::WrittenAgain, other == author));
+                        found.push((Case::BroughtBack, other != author && is_removed));
+                    }
+                    let is_repeated = is_removed
+                        && match (op, old_op) {
+                            (
+                                Op::Delete { node, base },
+                                Op::Delete {
+                                    node: other,
+                                    base: old,
+                                },
+                            ) => node == other && base.iter().any(|version| old.contains(version)),
+                            _ => false,
+                        };
+                    found.push((Case::DeletionConfirmed, is_repeated));
+                    let is_repeated = is_removed
+                        && match (op, old_op) {
+                            (
+                                Op::Unpin { node, pins },
+                                Op::Unpin {
+                                    node: other,
+                                    pins: old,
+                                },
+                            ) => node == other && pins.iter().any(|pin| old.contains(pin)),
+                            _ => false,
+                        };
+                    found.push((Case::UnpinConfirmed, is_repeated));
                 }
             }
         }
+        for (case, is_there) in found {
+            self.add_if(case, is_there);
+        }
+    }
+
+    fn inputs_author(&self, step: StepNo) -> DeviceId {
+        self.entry(step).expect("an entry").at.device
+    }
+
+    // What all operations together make
+
+    fn look_at_tree(&mut self) {
+        // One device that is left stands for all, as they end with the same.
+        let mut left = self.run.devices().into_iter();
+        let Some(device) = left.find(|device| !self.removed.contains(device)) else {
+            return;
+        };
+        let events = self.run.events_of(device);
+        let arrived = held(&events);
+        let inputs: Vec<Input> = arrived
+            .iter()
+            .map(|step| self.inputs[step].clone())
+            .collect();
+        let mut acting: Vec<StepNo> = Vec::new();
+        for tip in everything_received(&inputs, device).tips {
+            let mut next = self.find_entry(tip.hash);
+            while let Some(step) = next.filter(|step| !acting.contains(step)) {
+                acting.push(step);
+                next = self.run.story.entry(step).prev;
+            }
+        }
+        // A step only names earlier ones.
+        acting.sort_unstable();
+        let mut times: BTreeMap<StepNo, u64> = BTreeMap::new();
+        for step in &acting {
+            let named = self.deps(*step).iter().map(|dep| dep.hash);
+            let before = named.chain([self.entry(*step).expect("an entry").prev_hash]);
+            let before = before.filter_map(|hash| times.get(&self.find_entry(hash)?));
+            times.insert(*step, 1 + before.max().unwrap_or(&0));
+        }
+        acting.sort_by_key(|step| {
+            let entry = self.entry(*step).expect("an entry");
+            (times[step], entry.at, entry.hash)
+        });
+
+        let place = |step: &StepNo| arrived.iter().position(|other| other == step);
+        let mut found = Vec::new();
+        let mut parents: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+        let mut creates: BTreeMap<NodeId, Vec<(StepNo, NodeId)>> = BTreeMap::new();
+        let mut placed: Vec<(StepNo, NodeId)> = Vec::new();
+        for step in &acting {
+            for op in self.ops(*step) {
+                let (node, parent, case) = match op {
+                    Op::Create { node, parent, .. } => (node, parent, Case::CreateInCircle),
+                    Op::Move { node, parent, .. } => (node, parent, Case::MoveInCircle),
+                    _ => continue,
+                };
+                placed.push((*step, *parent));
+                let is_create = case == Case::CreateInCircle;
+                let is_first = !creates.contains_key(node);
+                if is_create {
+                    creates.entry(*node).or_default().push((*step, *parent));
+                    if !is_first || parents.contains_key(node) {
+                        continue;
+                    }
+                }
+                let mut above = Some(parent);
+                while let Some(folder) = above.filter(|folder| *folder != node) {
+                    above = parents.get(folder);
+                }
+                match above {
+                    Some(_) => found.push((case, true)),
+                    None => {
+                        parents.insert(*node, *parent);
+                    }
+                }
+            }
+        }
+        for creates in creates.values() {
+            let (smallest, first_parent) = creates[0];
+            for (at, (step, parent)) in creates.iter().enumerate() {
+                let is_late = parent != &first_parent && place(step) < place(&smallest);
+                found.push((Case::SmallestCreateLater, is_late));
+                let are_apart = creates[..at].iter().any(|(other, elsewhere)| {
+                    let knows = |a: &StepNo, b: &StepNo| self.seen[a].contains(b);
+                    elsewhere != parent && !knows(step, other) && !knows(other, step)
+                });
+                found.push((Case::ConcurrentCreates, are_apart));
+            }
+        }
+        for (step, parent) in placed {
+            let is_late = creates
+                .get(&parent)
+                .is_some_and(|creates| creates.iter().all(|(new, _)| place(new) > place(&step)));
+            found.push((Case::ParentLater, is_late));
+        }
+        for (case, is_there) in found {
+            self.add_if(case, is_there);
+        }
+    }
+}
+
+fn base(op: &Op) -> &[VersionId] {
+    match op {
+        Op::Put { base, .. } | Op::Delete { base, .. } => base,
+        _ => &[],
+    }
+}
+
+fn ends(cut: &Input) -> Vec<End> {
+    match cut {
+        Input::Cut(Cut::Device { logs, .. }) => logs.values().flatten().copied().collect(),
+        Input::Cut(Cut::Log { end, .. }) => end.iter().copied().collect(),
+        Input::Entry(_) => vec![],
+    }
+}
+
+fn is_same_content(new: &Op, old: &Op) -> bool {
+    match (new, old) {
+        (
+            Op::Put {
+                manifest, mtime, ..
+            },
+            Op::Put {
+                manifest: old,
+                mtime: time,
+                ..
+            },
+        ) => manifest == old && mtime == time,
+        _ => false,
     }
 }

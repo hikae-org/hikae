@@ -8,23 +8,97 @@ use wire::{DeviceId, Hash32};
 use crate::generate::{Event, Run, Seen, World};
 use crate::story::{Action, StepNo};
 
-/// What a device has after some of its own events, in the order of arrival.
-///
-/// A step that arrives again is not listed twice.
-pub fn held(events: &[Event]) -> Vec<StepNo> {
+/// A step that a device has got. If it is an entry, the device may not have had its key yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Arrival {
+    pub(crate) step: StepNo,
+    pub(crate) is_locked: bool,
+}
+
+/// Adds what is new for a device that already has `arrived`. An entry that could not be read is
+/// new once more when it can.
+pub(crate) fn arrive(arrived: &mut Vec<Arrival>, event: Event) {
+    let new = match event {
+        Event::Got(step) => Arrival {
+            step,
+            is_locked: false,
+        },
+        Event::Locked(step) => Arrival {
+            step,
+            is_locked: true,
+        },
+        Event::Restored(_) => return,
+    };
+    let is_known = |old: &Arrival| old.step == new.step && old.is_locked <= new.is_locked;
+    if !arrived.iter().any(is_known) {
+        arrived.push(new);
+    }
+}
+
+fn arrivals(events: &[Event]) -> Vec<Arrival> {
     let restored = events.iter().rposition(|e| matches!(e, Event::Restored(_)));
-    let (mut held, later) = match restored.map(|at| (at, events[at])) {
-        Some((at, Event::Restored(count))) => (self::held(&events[..count]), &events[at + 1..]),
+    let (mut arrived, later) = match restored.map(|at| (at, events[at])) {
+        Some((at, Event::Restored(count))) => (arrivals(&events[..count]), &events[at + 1..]),
         _ => (vec![], events),
     };
     for event in later {
-        if let Event::Got(step) = event
-            && !held.contains(step)
-        {
-            held.push(*step);
+        arrive(&mut arrived, *event);
+    }
+    arrived
+}
+
+/// What a device has after some of its own events, readable or not, in the order of arrival. A
+/// step that arrives again is not listed twice.
+pub fn held(events: &[Event]) -> Vec<StepNo> {
+    steps(&arrivals(events))
+}
+
+pub(crate) fn steps(arrived: &[Arrival]) -> Vec<StepNo> {
+    let mut steps: Vec<StepNo> = Vec::new();
+    for arrival in arrived {
+        if !steps.contains(&arrival.step) {
+            steps.push(arrival.step);
         }
     }
-    held
+    steps
+}
+
+/// The same without the entries whose key the device does not have.
+pub fn readable(events: &[Event]) -> BTreeSet<StepNo> {
+    let arrived = arrivals(events).into_iter();
+    let readable = arrived.filter(|arrival| !arrival.is_locked);
+    readable.map(|arrival| arrival.step).collect()
+}
+
+/// What the device gives to the rules after these events. `inputs` are those of the story. An
+/// entry is here twice if its key came later than itself.
+pub fn received(inputs: &BTreeMap<StepNo, Input>, events: &[Event]) -> Vec<Input> {
+    let arrived = arrivals(events).into_iter();
+    arrived.map(|arrival| input_of(inputs, arrival)).collect()
+}
+
+pub(crate) fn input_of(inputs: &BTreeMap<StepNo, Input>, arrival: Arrival) -> Input {
+    let mut input = inputs[&arrival.step].clone();
+    if let Input::Entry(entry) = &mut input
+        && arrival.is_locked
+    {
+        entry.content = Content::Locked;
+    }
+    input
+}
+
+/// The entries among the inputs by hash. If one is there twice, the readable one counts.
+pub(crate) fn entries(inputs: &[Input]) -> BTreeMap<Hash32, &Entry> {
+    let mut entries: BTreeMap<Hash32, &Entry> = BTreeMap::new();
+    for input in inputs {
+        if let Input::Entry(entry) = input {
+            let known = entries.entry(entry.hash).or_insert(entry);
+            if known.content == Content::Locked {
+                *known = entry;
+            }
+        }
+    }
+    entries
 }
 
 impl Run {
@@ -46,13 +120,7 @@ impl Run {
 /// Stands in for the synchronization rules. An entry acts once it can be read and the entry
 /// before it and all of its `deps` act. Cuts change nothing, and there is nothing to vouch for.
 pub fn everything_received(inputs: &[Input], _: DeviceId) -> Seen {
-    let entries: BTreeMap<Hash32, &Entry> = inputs
-        .iter()
-        .filter_map(|input| match input {
-            Input::Entry(entry) => Some((entry.hash, entry)),
-            Input::Cut(_) => None,
-        })
-        .collect();
+    let entries = entries(inputs);
     let mut acting: BTreeSet<Hash32> = BTreeSet::new();
     loop {
         let before = acting.len();
@@ -95,7 +163,7 @@ impl World<'_> {
         }
         let in_order = self.random.below(4) > 0;
         for _ in 0..1 + self.random.below(8) {
-            let sent = self.devices[from].now().held.iter().copied();
+            let sent = self.devices[from].now().steps().into_iter();
             let (old, new): (Vec<StepNo>, Vec<StepNo>) = sent
                 .filter(|step| !self.hidden.contains(step))
                 .partition(|step| self.devices[to].has(*step));
@@ -107,7 +175,7 @@ impl World<'_> {
                 self.random.pick(&new)
             };
             if let Some(step) = step {
-                self.happen(to, Event::Got(step));
+                self.arrive(to, step);
             }
         }
     }
@@ -126,8 +194,18 @@ impl World<'_> {
         let to = self.random.pick(&self.good_devices());
         if let (Some(step), Some(to)) = (self.random.pick(&hidden), to) {
             self.hidden.remove(&step);
-            self.happen(to, Event::Got(step));
+            self.arrive(to, step);
         }
+    }
+
+    /// Now and then, the key of an entry is on its way for longer than the entry itself.
+    fn arrive(&mut self, device: usize, step: StepNo) {
+        let is_new = !self.devices[device].now().steps().contains(&step);
+        let event = match is_new && self.is_entry(step) && self.random.once_in(12) {
+            true => Event::Locked(step),
+            false => Event::Got(step),
+        };
+        self.happen(device, event);
     }
 
     /// All devices that are left get everything that one of them has, and all cuts. An entry that
@@ -149,17 +227,18 @@ impl World<'_> {
         if self.random.once_in(3) {
             for step in &coming {
                 match &self.story.step(*step).action {
-                    Action::CutDevice { at, .. } => late.extend(at),
-                    Action::CutLog { at, .. } => late.extend(at),
+                    Action::CutDevice { at, .. } => late.extend(at.iter().map(|(at, _)| *at)),
+                    Action::CutLog { at, .. } => late.extend(at.iter().map(|(at, _)| *at)),
                     Action::Write(_) => {}
                 }
             }
         }
+        let mut reviews = self.random.below(4);
         loop {
             // Vouching can add entries while this goes on.
             let mut all = coming.clone();
             for device in &good {
-                all.extend(&self.devices[*device].now().held);
+                all.extend(self.devices[*device].now().steps());
             }
             let mut missing = Vec::new();
             for device in &good {
@@ -178,9 +257,14 @@ impl World<'_> {
             for device in &good {
                 self.vouch(*device);
             }
-            if self.story.numbers().len() == before {
+            if self.story.numbers().len() > before {
+                continue;
+            }
+            let device = self.random.pick(&good).expect("somebody is left");
+            if reviews == 0 || !self.review(device) {
                 break;
             }
+            reviews -= 1;
         }
         for step in self.story.numbers() {
             if !good.iter().any(|device| self.devices[*device].has(step)) {

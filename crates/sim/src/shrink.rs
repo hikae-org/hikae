@@ -3,21 +3,28 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use model::input::LogId;
+use model::input::{Input, LogId};
 use wire::{ChunkRef, DeviceId, Hash32, Manifest, Mtime, NodeId, Op, VersionId};
 
-use crate::deliver::held;
-use crate::generate::{Event, Run};
+use crate::deliver::{held, readable, received};
+use crate::generate::{Event, Look, Run};
 use crate::story::{Action, Body, Step, StepNo, Story, Write, node_id, step_of};
 
-/// Takes parts out of a history as long as it still fails. Panics if it does not fail at first.
+/// Takes parts out of a history as long as it still has the same failure. Panics if there is none
+/// at first.
 ///
-/// If all devices that were not removed had the same entries and cuts in the end, they still do.
-/// Otherwise a history could fail only because something has not arrived yet.
-pub fn shrink(run: Run, fails: impl Fn(&Run) -> bool) -> Run {
-    assert!(fails(&run), "there is no failure to keep");
-    let was_complete = is_complete(&run);
-    let fails = |run: &Run| (!was_complete || is_complete(run)) && fails(run);
+/// `failure` tells what is wrong with a history. It should say only what kind of failure it is:
+/// steps and devices change on the way.
+///
+/// `look` has to be the one that made the history. Devices promise a lot in a random history: they
+/// name only what they see, they vouch, and all that are left end with the same. A shorter history
+/// keeps these promises. Otherwise it could fail because of what a device does in it that none
+/// would do, although the rules are right.
+pub fn shrink<F: PartialEq>(run: Run, look: Look<'_>, failure: impl Fn(&Run) -> Option<F>) -> Run {
+    let first = failure(&run);
+    assert!(first.is_some(), "there is no failure to keep");
+    let known = broken_promises(&run, look);
+    let fails = |run: &Run| failure(run) == first && broken_promises(run, look).is_subset(&known);
     let mut run = run;
     loop {
         let before = run.clone();
@@ -29,26 +36,107 @@ pub fn shrink(run: Run, fails: impl Fn(&Run) -> bool) -> Run {
         }
     }
     // Other numbers of steps mean other hashes, and the failure may depend on them.
+    let numbers = run.story.numbers();
+    let new = |step: StepNo| StepNo(place(&numbers, step));
+    let known = known.into_iter().filter_map(|broken| match broken {
+        Broken::Writes(step) => numbers.contains(&step).then(|| Broken::Writes(new(step))),
+        Broken::Names(step, named) => (numbers.contains(&step) && numbers.contains(&named))
+            .then(|| Broken::Names(new(step), new(named))),
+        Broken::HasToVouch(_) | Broken::IsIncomplete(_) => Some(broken),
+    });
+    let known: BTreeSet<Broken> = known.collect();
+    let fails = |run: &Run| failure(run) == first && broken_promises(run, look).is_subset(&known);
     keep_if(&mut run, &fails, |run| *run = renumbered(run));
     run
 }
 
-/// Whether all devices that were not removed have the same steps, and only lost ones are missing.
-fn is_complete(run: &Run) -> bool {
+/// What an honest device does not do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Broken {
+    /// The author knew that it was removed.
+    Writes(StepNo),
+    /// The author did not see the second entry, but named it in the first one.
+    Names(StepNo, StepNo),
+    /// The device was not removed, and there is something left that it has to vouch for.
+    HasToVouch(DeviceId),
+    /// The device was not removed, and it does not have everything that has arrived.
+    IsIncomplete(DeviceId),
+}
+
+fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
+    let inputs = run.story.numbered();
     let removed = run.story.removed();
-    let left = run.devices().into_iter().filter(|id| !removed.contains(id));
-    let arrived = run
-        .story
-        .numbers()
-        .into_iter()
-        .filter(|step| !run.story.step(*step).lost);
-    let arrived: BTreeSet<StepNo> = arrived.collect();
-    left.into_iter().all(|id| {
-        held(&run.events_of(id))
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            == arrived
-    })
+    let mut broken = BTreeSet::new();
+    for step in run.story.numbers() {
+        let Some(entry) = entry(&run.story, step) else {
+            continue;
+        };
+        let author = entry.log.0;
+        if run.stolen.contains(&author) {
+            continue;
+        }
+        let events = run.events_of(author);
+        // Without its author, an entry is as if the author had seen nothing.
+        let count = events.iter().position(|event| *event == Event::Got(step));
+        let before = &events[..count.unwrap_or(0)];
+        let knows = |step: &StepNo| {
+            matches!(run.story.step(*step).action,
+                Action::CutDevice { device, .. } if device == author)
+        };
+        let had = held(before);
+        if had.iter().any(knows) {
+            broken.insert(Broken::Writes(step));
+        }
+        let Body::Readable { deps, ops, .. } = &entry.body else {
+            continue;
+        };
+        if !deps.is_empty() {
+            let seen = look(&received(&inputs, before), author);
+            for (dep, _) in deps {
+                let is_seen = match &inputs[dep] {
+                    Input::Entry(dep) => {
+                        seen.tips.contains(&dep.head()) || seen.vouch.contains(&dep.head())
+                    }
+                    Input::Cut(_) => false,
+                };
+                if !is_seen {
+                    broken.insert(Broken::Names(step, *dep));
+                }
+            }
+        }
+        for named in ops.iter().flat_map(named_in) {
+            if !had.contains(&named) {
+                broken.insert(Broken::Names(step, named));
+            }
+        }
+    }
+    let arrived = run.story.numbers().into_iter();
+    let arrived: BTreeSet<StepNo> = arrived.filter(|step| !run.story.step(*step).lost).collect();
+    for device in run.devices().difference(&removed) {
+        let events = run.events_of(*device);
+        if readable(&events) != arrived {
+            broken.insert(Broken::IsIncomplete(*device));
+        }
+        if !look(&received(&inputs, &events), *device).vouch.is_empty() {
+            broken.insert(Broken::HasToVouch(*device));
+        }
+    }
+    broken
+}
+
+/// The entries whose operations this one names.
+fn named_in(op: &Op) -> Vec<StepNo> {
+    let versions = match op {
+        Op::Put { base, .. } | Op::Delete { base, .. } => &base[..],
+        Op::Pin { version, .. } => std::slice::from_ref(version),
+        Op::Unpin { pins, .. } => &pins[..],
+        _ => &[],
+    };
+    let steps = versions.iter().filter_map(|version| match version {
+        VersionId::OtherEntry { hash, .. } => step_of(*hash),
+        VersionId::SameEntry { .. } => None,
+    });
+    steps.collect()
 }
 
 fn keep_if(run: &mut Run, fails: &impl Fn(&Run) -> bool, change: impl FnOnce(&mut Run)) {
@@ -70,7 +158,9 @@ fn shrink_steps(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
             keep_if(run, fails, |run| {
                 for step in steps {
                     run.story = run.story.without(step);
-                    remove_events(run, |event| event == Event::Got(step));
+                    remove_events(run, |event| {
+                        [Event::Got(step), Event::Locked(step)].contains(&event)
+                    });
                 }
             });
             end = start;
@@ -79,8 +169,8 @@ fn shrink_steps(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
     }
 }
 
-/// A device, a restored backup or a second arrival. Other arrivals stay, or the devices would not
-/// have the same steps.
+/// A device, a restored backup, an arrival without the key or a second one. Other arrivals stay,
+/// or the devices would not have the same steps.
 fn shrink_events(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
     for device in run.devices() {
         keep_if(run, fails, |run| {
@@ -98,8 +188,8 @@ fn shrink_events(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
             .filter(|(id, _)| *id == device)
             .count();
         let is_spare = match event {
-            Event::Restored(_) => true,
-            Event::Got(step) => held(&run.events_of(device)[..count]).contains(&step),
+            Event::Restored(_) | Event::Locked(_) => true,
+            Event::Got(step) => readable(&run.events_of(device)[..count]).contains(&step),
         };
         if is_spare {
             keep_if(run, fails, |run| remove_event(run, at));
@@ -194,14 +284,17 @@ fn base_len(op: &Op) -> usize {
     }
 }
 
+fn place(numbers: &[StepNo], step: StepNo) -> usize {
+    numbers.binary_search(&step).expect("the step is there")
+}
+
 /// The same history without gaps between the numbers of the steps.
 fn renumbered(run: &Run) -> Run {
     let numbers = run.story.numbers();
     let events = run.events.iter().map(|(device, event)| {
         let event = match event {
-            Event::Got(step) => Event::Got(StepNo(
-                numbers.binary_search(step).expect("the step is there"),
-            )),
+            Event::Got(step) => Event::Got(StepNo(place(&numbers, *step))),
+            Event::Locked(step) => Event::Locked(StepNo(place(&numbers, *step))),
             Event::Restored(_) => *event,
         };
         (*device, event)
@@ -224,6 +317,7 @@ pub fn as_code(run: &Run) -> String {
     }
     let events = run.events.iter().map(|(device, event)| match event {
         Event::Got(step) => format!("({}, Got(s{}))", print_device(*device), step.0),
+        Event::Locked(step) => format!("({}, Locked(s{}))", print_device(*device), step.0),
         Event::Restored(count) => format!("({}, Restored({count}))", print_device(*device)),
     });
     let stolen = run.stolen.iter().map(|device| print_device(*device));
@@ -248,7 +342,7 @@ pub fn as_code(run: &Run) -> String {
     }
     // In the order that the formatter wants.
     let imports: [(&str, &[&str]); 6] = [
-        ("hikae_sim::generate::Event", &["Got", "Restored"]),
+        ("hikae_sim::generate::Event", &["Got", "Locked", "Restored"]),
         ("hikae_sim::generate", &["Run"]),
         ("hikae_sim::story", &["Story", "node_id", "version"]),
         ("model::input", &["Content"]),
@@ -298,16 +392,22 @@ fn print_step(lines: &mut Vec<String>, no: usize, step: &Step) {
         None => "None".to_owned(),
     };
     match &step.action {
-        Action::CutLog { log, at } => lines.push(format!(
-            "let s{no} = story.cut_log({}, {});",
-            print_log(*log),
-            some(at)
-        )),
-        Action::CutDevice { device, at } => lines.push(format!(
-            "let s{no} = story.cut_device({}, &[{}]);",
-            print_device(*device),
-            join(at.iter().map(name))
-        )),
+        Action::CutLog { log, at } => {
+            lines.push(format!(
+                "let s{no} = story.cut_log({}, {});",
+                print_log(*log),
+                some(&at.map(|(at, _)| at))
+            ));
+            print_wrong_numbers(lines, no, at.as_slice());
+        }
+        Action::CutDevice { device, at } => {
+            lines.push(format!(
+                "let s{no} = story.cut_device({}, &[{}]);",
+                print_device(*device),
+                join(at.iter().map(|(at, _)| name(at)))
+            ));
+            print_wrong_numbers(lines, no, at);
+        }
         Action::Write(entry) => {
             let (log, prev) = (print_log(entry.log), some(&entry.prev));
             match &entry.body {
@@ -327,11 +427,7 @@ fn print_step(lines: &mut Vec<String>, no: usize, step: &Step) {
                     if *wall_time_ms != 0 {
                         lines.push(format!("story.set_wall_time(s{no}, {wall_time_ms});"));
                     }
-                    for (dep, seq) in deps {
-                        if let Some(seq) = seq {
-                            lines.push(format!("story.misnumber(s{no}, s{}, {seq});", dep.0));
-                        }
-                    }
+                    print_wrong_numbers(lines, no, deps);
                 }
             }
             if let Some(epoch) = entry.epoch {
@@ -348,6 +444,14 @@ fn print_step(lines: &mut Vec<String>, no: usize, step: &Step) {
     }
     if step.lost {
         lines.push(format!("story.lose(s{no});"));
+    }
+}
+
+fn print_wrong_numbers(lines: &mut Vec<String>, no: usize, names: &[(StepNo, Option<u64>)]) {
+    for (name, seq) in names {
+        if let Some(seq) = seq {
+            lines.push(format!("story.misnumber(s{no}, s{}, {seq});", name.0));
+        }
     }
 }
 
