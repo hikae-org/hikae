@@ -42,7 +42,8 @@
 //!   program is updated. The user sees the error all this time.
 //!
 //! Step 3 comes before all these errors, so nothing that a removed device writes after its
-//! removal can stop a log, not even an unknown operation.
+//! removal can stop a log for good, not even an unknown operation. While the named end of
+//! the log is missing, such an entry can stop this log, but only until the end arrives.
 
 mod aead;
 mod check;

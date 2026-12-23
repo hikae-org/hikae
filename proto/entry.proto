@@ -185,7 +185,8 @@
 // and sends them to others.
 //
 // Step 4 comes before all these errors, so nothing that a removed device writes after its
-// removal can stop a log, not even an unknown operation.
+// removal can stop a log for good, not even an unknown operation. While the named end of
+// the log is missing, such an entry can stop this log, but only until the end arrives.
 syntax = "proto3";
 
 package hikae.entry.v1;
