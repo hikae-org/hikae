@@ -3,7 +3,7 @@
 use prost::Message;
 
 use crate::ids::{EntryRef, EpochId, FolderId, Hash32, LogHead};
-use crate::limits::{MAX_BODY_BYTES, MAX_ENTRY_BYTES, MAX_OPS_PER_ENTRY};
+use crate::limits::{ENTRY_SIZES, MAX_BODY_BYTES, MAX_OPS_PER_ENTRY};
 use crate::ops::Op;
 use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
 use crate::{WireError, proto};
@@ -40,10 +40,13 @@ pub struct EntryBody {
     pub ops: Vec<Op>,
 }
 
-/// Accepts only the bytes that [`encode_raw`] would produce, so the entry hash
-/// can be computed from a [`RawEntry`].
+/// Accepts only one of the standard lengths, which is checked before anything else, and
+/// only the bytes that [`encode_raw`] would produce, so the entry hash can be computed
+/// from a [`RawEntry`].
 pub fn decode_raw(bytes: &[u8]) -> Result<(RawEntry, EntryHeader), WireError> {
-    check_size(bytes, "entry", MAX_ENTRY_BYTES)?;
+    if !ENTRY_SIZES.contains(&bytes.len()) {
+        return Err(WireError::EntrySize);
+    }
     let mut header_bytes = Slot::new("header");
     let mut nonce = Slot::new("nonce");
     let mut ciphertext = Slot::new("ciphertext");
@@ -90,7 +93,7 @@ pub fn encode_unsigned(entry: &RawEntry) -> Vec<u8> {
     unsigned(entry).encode_to_vec()
 }
 
-/// Empty fields are not written.
+/// Empty fields are not written, and the length is not checked.
 fn unsigned(entry: &RawEntry) -> proto::Entry {
     proto::Entry {
         header: entry.header_bytes.clone(),
@@ -142,7 +145,12 @@ pub fn encode_header(header: &EntryHeader) -> Vec<u8> {
 /// Does not know the header, so the caller has to check that `deps` does not name the
 /// log of the entry itself.
 pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
-    check_size(bytes, "body", MAX_BODY_BYTES)?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(WireError::OverLimit {
+            what: "body",
+            max: MAX_BODY_BYTES,
+        });
+    }
     check_count(bytes, 4, "ops", MAX_OPS_PER_ENTRY)?;
     let mut deps = Vec::new();
     let mut wall_time_ms = Slot::new("wall_time_ms");
@@ -176,11 +184,4 @@ pub fn encode_body(body: &EntryBody) -> Vec<u8> {
         ops: body.ops.iter().map(Op::to_proto).collect(),
     }
     .encode_to_vec()
-}
-
-fn check_size(bytes: &[u8], what: &'static str, max: usize) -> Result<(), WireError> {
-    if bytes.len() > max {
-        return Err(WireError::OverLimit { what, max });
-    }
-    Ok(())
 }

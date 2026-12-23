@@ -5,19 +5,22 @@
 //!
 //! # Reading an entry
 //!
-//! 1. [`wire::decode_raw`] reads the entry and its header.
+//! 1. [`wire::decode_raw`] checks the length of the entry and reads it with its header.
 //! 2. [`verify_entry`] checks who wrote it. The caller takes the public keys of the
-//!    author from the group. If the author is not known yet, the entry waits.
-//! 3. The caller decides whether entries of this author still count, looking at
-//!    [`VerifiedEntry::header`]: a removed device may have written entries after its
-//!    removal.
-//! 4. [`ChainVerifier::accept`] checks the place of the entry in its log.
-//! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known
-//!    yet, the entry waits.
+//!    author from the group. An entry of an unknown author is dropped, and asked for again
+//!    when the group changes.
+//! 3. The caller decides whether entries of this author count, looking at
+//!    [`VerifiedEntry::header`]. Only administrators and members write entries, and a
+//!    removed device may have written more of them after its removal.
+//! 4. [`ChainVerifier::accept`] checks the place of the entry in its log. An accepted
+//!    entry has its number for good, whatever happens next.
+//! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
+//!    the entry waits, and so do the later entries of this log.
 //!
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after
-//! step 4.
+//! step 4. Because a full device does not open an entry before that step, both of them see
+//! the same logs.
 //!
 //! An error in the first two steps says nothing about the device in the header, because
 //! anyone can write any bytes. Such an entry is dropped. A later error is the fault of

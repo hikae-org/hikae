@@ -1,6 +1,8 @@
 //! Upper bounds on data received from other devices.
 
-/// An encoded entry with its header, nonce and signatures.
+/// The lengths an encoded entry can have, with its header, nonce and signatures. Any
+/// other length would tell something about the contents.
+pub const ENTRY_SIZES: [usize; 4] = [4 * 1024, 16 * 1024, 64 * 1024, MAX_ENTRY_BYTES];
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 /// An encoded body. The last 4 KiB of an entry are left for the signatures, the
 /// header, the nonce, the authentication tag and padding, so that any accepted

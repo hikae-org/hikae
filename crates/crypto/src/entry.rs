@@ -6,16 +6,14 @@
 use std::collections::BTreeMap;
 
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EpochId, FolderId, Hash32, RawEntry, WireError, decode_body,
-    decode_header, encode_body, encode_header,
+    DeviceId, ENTRY_SIZES, EntryBody, EntryHeader, EpochId, FolderId, Hash32, RawEntry, WireError,
+    decode_body, decode_header, encode_body, encode_header,
 };
 
 use crate::aead::{open, seal};
 use crate::suite::{ENTRY_SIGNATURE, FolderKey, SUITE_V1};
 use crate::{CryptoError, DevicePublic, DeviceSecret, HybridSignature, entry_hash, verify};
 
-/// Lengths of an encoded entry.
-const SIZES: [usize; 4] = [4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024];
 /// Ends the body inside the plaintext.
 const MARKER: u8 = 0x80;
 const NONCE_LEN: usize = 24;
@@ -73,7 +71,8 @@ pub fn seal_entry(
     Ok(raw)
 }
 
-/// An entry that the device in its header has signed. Only [`verify_entry`] makes one.
+/// An entry of a standard size that the device in its header has signed. Only
+/// [`verify_entry`] makes one.
 ///
 /// This says nothing about the contents, the place in the log, or whether entries of
 /// this device still count.
@@ -110,10 +109,22 @@ impl VerifiedEntry {
 /// Take the keys from the group, not from the sender of the entry. Whoever knows only
 /// the secret of an epoch, like a removed device, cannot write for another device.
 ///
-/// An error says nothing about the device in the header: the entry may come from anyone.
-/// If it breaks several rules, the error is about the first of them: the header, the
-/// suite, the author, the signatures. The size and the contents are not looked at.
+/// An error says nothing about the device in the header, because the entry may come from
+/// anyone:
+///
+/// - [`CryptoError::BadPublicKey`] is about `author`. A device with such a key should
+///   never have been added to the group, see [`DevicePublic::check`].
+/// - [`CryptoError::WrongAuthor`] is a mistake of the caller.
+/// - With any other error, drop the entry. After [`CryptoError::UnknownSuite`], ask for it
+///   again once the program is updated.
+///
+/// If an entry breaks several rules, the error is about the first of them: the size, the
+/// header, the suite, the author, the signatures. The contents are not looked at.
 pub fn verify_entry(author: &DevicePublic, raw: RawEntry) -> Result<VerifiedEntry, CryptoError> {
+    // `decode_raw` has checked this, but `raw` may have been put together by hand.
+    if !has_standard_size(&raw) {
+        return Err(CryptoError::EntrySize);
+    }
     let header = read_header(&raw.header_bytes)?;
     if header.entry.device != author.id() {
         return Err(CryptoError::WrongAuthor);
@@ -130,22 +141,24 @@ pub fn verify_entry(author: &DevicePublic, raw: RawEntry) -> Result<VerifiedEntr
 /// Decrypts an entry and checks all of its contents. Its place in the log is the task of
 /// [`ChainVerifier`].
 ///
-/// Before the call, check that entries of the author still count. The documentation of
-/// the [crate] shows the whole order. An error here is not a reason to skip the entry:
+/// Before the call, check that entries of the author still count and add the entry to its
+/// log. The documentation of the [crate] shows the whole order. An error here is not a
+/// reason to skip the entry:
 ///
 /// - [`CryptoError::WrongKey`] is a mistake of the caller. The entry was not looked at.
-/// - Any other error is the fault of the author, who has signed these bytes. With
+/// - Any other error is the fault of the author, who has signed these bytes. The entry
+///   keeps its number, and neither it nor a later entry of this log may be applied. With
 ///   [`WireError::UnknownOp`] or [`WireError::UnknownField`] inside
 ///   [`CryptoError::Body`], the author probably has a newer version of the program.
 ///
 /// If an entry breaks several rules, the error is about the first of them: the key, the
-/// size, the encryption, the padding, the body.
+/// encryption, the padding, the body.
+///
+/// Not checked here: whether the numbers in `deps` are higher than those that earlier
+/// entries of the log named. That takes the earlier entries.
 pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, CryptoError> {
     let VerifiedEntry { raw, header, .. } = entry;
     check_key(key, header)?;
-    if !has_standard_size(raw) {
-        return Err(CryptoError::EntrySize);
-    }
     let plain = open(&key.bytes, &raw.nonce, &raw.header_bytes, &raw.ciphertext)?;
     read_body(unpad(&plain)?, header)
 }
@@ -200,8 +213,6 @@ struct Last {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChainError {
-    #[error("the entry does not have one of the standard sizes")]
-    EntrySize,
     /// Accept the missing entries first, then this one again.
     #[error("entries before this one are missing")]
     Gap,
@@ -227,15 +238,11 @@ impl ChainVerifier {
     /// hash. It may come with other signatures, because they are not part of the hash. An
     /// error changes nothing either.
     ///
-    /// If an entry breaks several rules, the error is about the first of them: the size,
-    /// the number, the previous hash, the epoch. The epoch comes last because it is
-    /// compared with the entry before this one, and only the previous hash shows which
-    /// entry that is.
+    /// If an entry breaks several rules, the error is about the first of them: the number,
+    /// the previous hash, the epoch. The epoch comes last because it is compared with the
+    /// entry before this one, and only the previous hash shows which entry that is.
     pub fn accept(&mut self, entry: &VerifiedEntry) -> Result<Hash32, ChainError> {
-        let VerifiedEntry { raw, header, hash } = entry;
-        if !has_standard_size(raw) {
-            return Err(ChainError::EntrySize);
-        }
+        let VerifiedEntry { header, hash, .. } = entry;
         let (device, incarnation) = header.entry.log();
         let log = (header.folder, device, incarnation);
         let seq = header.entry.seq;
@@ -301,11 +308,11 @@ fn read_body(bytes: &[u8], header: &EntryHeader) -> Result<EntryBody, CryptoErro
 }
 
 fn has_standard_size(raw: &RawEntry) -> bool {
-    SIZES.contains(&encoded_len(raw.header_bytes.len(), raw.ciphertext.len()))
+    ENTRY_SIZES.contains(&encoded_len(raw.header_bytes.len(), raw.ciphertext.len()))
 }
 
 fn pad(plain: &mut Vec<u8>, header_len: usize) {
-    let len = SIZES
+    let len = ENTRY_SIZES
         .into_iter()
         .map(|size| ciphertext_len(header_len, size) - TAG_LEN)
         .find(|len| plain.len() < *len)
@@ -385,7 +392,7 @@ mod tests {
     #[test]
     fn every_size_is_reached_with_every_header() {
         for header_len in 1..=400 {
-            for size in SIZES {
+            for size in ENTRY_SIZES {
                 let raw = RawEntry {
                     header_bytes: vec![0; header_len],
                     ..entry_of(&HEADER, vec![0; ciphertext_len(header_len, size)])
@@ -427,7 +434,7 @@ mod tests {
         let mut header = HEADER;
         header.entry.seq = seq;
         header.prev_hash = prev_hash;
-        let len = ciphertext_len(encode_header(&header).len(), SIZES[0]);
+        let len = ciphertext_len(encode_header(&header).len(), ENTRY_SIZES[0]);
         let raw = entry_of(&header, vec![fill; len]);
         let hash = entry_hash(&raw);
         VerifiedEntry { raw, header, hash }

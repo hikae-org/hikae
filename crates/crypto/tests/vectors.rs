@@ -103,12 +103,13 @@ fn key(vector: &Value) -> FolderKey {
     folder_key(number, &secret, &folder())
 }
 
+fn repeated(part: &Value) -> Vec<u8> {
+    unhex(&part["hex"]).repeat(number(&part["times"]) as usize)
+}
+
 fn body_bytes(vector: &Value) -> Vec<u8> {
     let parts = vector["body"].as_array().unwrap();
-    parts
-        .iter()
-        .flat_map(|part| unhex(&part["hex"]).repeat(number(&part["times"]) as usize))
-        .collect()
+    parts.iter().flat_map(repeated).collect()
 }
 
 /// The entry as the file describes it, without the functions that seal entries.
@@ -157,6 +158,7 @@ fn wire_error(error: WireError) -> String {
         WireError::BadValue(name) => format!("bad value: {name}"),
         WireError::BadName => "bad name".into(),
         WireError::NotCanonical => "not canonical".into(),
+        WireError::EntrySize => "entry size".into(),
         other => panic!("no words for {other:?}"),
     }
 }
@@ -174,7 +176,6 @@ fn crypto_error(error: CryptoError) -> String {
 
 fn chain_error(error: ChainError) -> &'static str {
     match error {
-        ChainError::EntrySize => "entry size",
         ChainError::Gap => "gap",
         ChainError::Fork => "fork",
         ChainError::BadPrevHash => "previous hash",
@@ -386,13 +387,14 @@ fn an_entry_has_one_encoding() {
         let parts = vector["parts"].as_array().unwrap();
         let bytes: Vec<u8> = parts
             .iter()
-            .flat_map(|part| match text(part) {
-                "header" => first.header_bytes.clone(),
-                "nonce" => first.nonce.to_vec(),
-                "ciphertext" => first.ciphertext.clone(),
-                "ed25519" => first.ed25519.to_vec(),
-                "mldsa65" => first.mldsa65.to_vec(),
-                hex => from_hex(hex),
+            .flat_map(|part| match part.as_str() {
+                None => repeated(part),
+                Some("header") => first.header_bytes.clone(),
+                Some("nonce") => first.nonce.to_vec(),
+                Some("ciphertext") => first.ciphertext.clone(),
+                Some("ed25519") => first.ed25519.to_vec(),
+                Some("mldsa65") => first.mldsa65.to_vec(),
+                Some(hex) => from_hex(hex),
             })
             .collect();
         let result = decode_raw(&bytes).map(|(raw, _)| raw);
@@ -409,19 +411,29 @@ fn an_entry_has_one_encoding() {
     assert!(vectors.len() > 1);
 }
 
+/// An entry of the smallest size with this header and junk in all other fields.
+fn entry_with(header_bytes: Vec<u8>) -> RawEntry {
+    let mut raw = RawEntry {
+        header_bytes,
+        nonce: [0; 24],
+        ciphertext: vec![0; 200],
+        ed25519: [0; 64],
+        mldsa65: [0; 3309],
+    };
+    // Lengths from 128 to 16383 take two bytes.
+    let missing = 4096 - encode_raw(&raw).len();
+    raw.ciphertext.resize(200 + missing, 0);
+    assert_eq!(encode_raw(&raw).len(), 4096);
+    raw
+}
+
 #[test]
 fn rejected_headers_are_refused() {
     let vectors = list("rejected_headers");
     assert!(!vectors.is_empty());
     for vector in vectors {
         let name = text(&vector["name"]);
-        let raw = RawEntry {
-            header_bytes: unhex(&vector["hex"]),
-            nonce: [0; 24],
-            ciphertext: vec![0],
-            ed25519: [0; 64],
-            mldsa65: [0; 3309],
-        };
+        let raw = entry_with(unhex(&vector["hex"]));
         let error = verify_entry(&AUTHOR.public, raw).expect_err(name);
         assert_eq!(crypto_error(error), text(&vector["error"]), "{name}");
     }

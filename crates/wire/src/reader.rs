@@ -214,7 +214,8 @@ pub(crate) fn check_distinct<T, K: Ord>(
     name: &'static str,
     key: impl Fn(&T) -> K,
 ) -> Result<(), WireError> {
-    // Sorting references takes less memory than the items took on the wire.
+    // An item takes at least two bytes on the wire and a reference takes eight, so this
+    // needs at most four times the length of the list.
     let mut sorted: Vec<&T> = items.iter().collect();
     sorted.sort_unstable_by_key(|item| key(item));
     if sorted.windows(2).any(|pair| key(pair[0]) == key(pair[1])) {

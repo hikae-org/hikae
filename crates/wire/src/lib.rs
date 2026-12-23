@@ -12,7 +12,8 @@ pub use entry::{
 };
 pub use ids::{DeviceId, EntryRef, EpochId, FolderId, Hash32, LogHead, NodeId, VersionId};
 pub use limits::{
-    MAX_BODY_BYTES, MAX_CONTROL_BYTES, MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_OPS_PER_ENTRY,
+    ENTRY_SIZES, MAX_BODY_BYTES, MAX_CONTROL_BYTES, MAX_ENTRY_BYTES, MAX_NAME_BYTES,
+    MAX_OPS_PER_ENTRY,
 };
 pub use ops::{ChunkRef, Manifest, Mtime, NodeKind, Op};
 
@@ -24,6 +25,8 @@ mod proto {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum WireError {
+    #[error("an entry does not have this length")]
+    EntrySize,
     #[error("{what} is over the limit of {max}")]
     OverLimit { what: &'static str, max: usize },
     #[error("the bytes are not valid protobuf")]

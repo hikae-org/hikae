@@ -11,7 +11,6 @@ use hikae_crypto::*;
 use wire::*;
 
 const KIB: usize = 1024;
-const SIZES: [usize; 4] = [4 * KIB, 16 * KIB, 64 * KIB, 256 * KIB];
 const FOLDER: FolderId = FolderId([0xf0; 16]);
 const NONCE: [u8; 24] = *b"twenty-four nonce bytes!";
 const NO_HASH: Hash32 = Hash32([0; 32]);
@@ -279,7 +278,7 @@ fn every_standard_size_is_filled_to_the_last_byte() {
             assert_eq!(open_genuine(&raw), Ok(body_of(len)));
             encode_raw(&raw).len()
         };
-        for sizes in SIZES.windows(2) {
+        for sizes in ENTRY_SIZES.windows(2) {
             let marker = 1;
             let longest = sizes[0] - overhead(header_len, sizes[0]) - marker;
             assert_eq!(size_of(longest - 1), sizes[0]);
@@ -514,22 +513,25 @@ fn signature_is_not_part_of_the_hash() {
 }
 
 /// The entry has every fault at once, and they are repaired one by one. Until the author
-/// is proven, nothing is said about the rest of the entry. After that, the caller can
-/// look at the header before anything can go wrong with the body.
+/// is proven, nothing is said about the contents. After that, the caller can look at the
+/// header before anything can go wrong with the body.
 #[test]
 fn author_is_checked_before_the_contents() {
     let mut other = header(2, NO_HASH);
     other.suite = 2;
     let unknown_op = [4 << 3 | 2, 2, 10 << 3 | 2, 0, 0x80];
     let mut bad = seal_filled(&other, &unknown_op, 4 * KIB);
-    bad.ciphertext.push(0);
+    bad.ciphertext[0] ^= 1;
     bad = signed_by(&LAPTOP, &bad);
 
     let good_header = encode_header(&header(2, NO_HASH));
-    let truncated = RawEntry {
+    let mut truncated = RawEntry {
         header_bytes: good_header[..good_header.len() - 1].to_vec(),
         ..bad.clone()
     };
+    let result = verify_entry(&LAPTOP.public, truncated.clone());
+    assert_eq!(result, Err(CryptoError::EntrySize));
+    truncated.ciphertext.push(0);
     let result = verify_entry(&LAPTOP.public, truncated);
     assert_eq!(result, Err(CryptoError::Header(WireError::Malformed)));
     let result = verify_entry(&LAPTOP.public, bad.clone());
@@ -545,9 +547,6 @@ fn author_is_checked_before_the_contents() {
     let other_key = folder_key(2, &secret(), &FOLDER);
     let result = open_entry(&other_key, &entry);
     assert_eq!(result, Err(CryptoError::WrongKey));
-    assert_eq!(open_entry(&key(), &entry), Err(CryptoError::EntrySize));
-    bad.ciphertext.pop();
-    let entry = verified(&signed_by(&PHONE, &bad));
     assert_eq!(open_entry(&key(), &entry), Err(CryptoError::Open));
     let entry = verified(&seal_filled(entry.header(), &unknown_op, 4 * KIB));
     let error = CryptoError::Body(WireError::UnknownOp);
@@ -713,11 +712,13 @@ fn wrong_padding_fails() {
     assert_eq!(open_genuine(&nothing), Err(CryptoError::Padding));
 }
 
+/// [`decode_raw`] refuses any other length, but a [`RawEntry`] can also be put together
+/// by hand.
 #[test]
-fn only_standard_sizes_open() {
+fn only_standard_sizes_are_verified() {
     let header = header(1, NO_HASH);
     let marked = [encode_body(&small_body()), vec![0x80]].concat();
-    for size in SIZES {
+    for size in ENTRY_SIZES {
         // A larger size than needed hides more and is allowed.
         let raw = seal_filled(&header, &marked, size);
         assert_eq!(open_genuine(&raw), Ok(small_body()), "{size}");
@@ -727,9 +728,9 @@ fn only_standard_sizes_open() {
     let len = good.ciphertext.len() - 16;
     let fails = |raw: &RawEntry| {
         let len = raw.ciphertext.len();
-        assert_eq!(open_genuine(raw), Err(CryptoError::EntrySize), "{len}");
-        let result = ChainVerifier::default().accept(&verified(raw));
-        assert_eq!(result, Err(ChainError::EntrySize), "{len}");
+        assert_eq!(verify_error(raw), Some(CryptoError::EntrySize), "{len}");
+        let read = decode_raw(&encode_raw(raw));
+        assert_eq!(read, Err(WireError::EntrySize), "{len}");
     };
     // The size without the signatures is a standard one here.
     let signatures = overhead(0, 4 * KIB) - (1 + 2) - (1 + 1 + 24) - (1 + 2) - 16;
@@ -1049,11 +1050,6 @@ fn broken_rules_are_reported_in_order() {
 
     let mut bad = header(9, SOME_HASH);
     bad.epoch = epoch(4, [0; 32]);
-    let mut raw = junk(&bad, 1).into_raw();
-    raw.ciphertext.push(0);
-    let entry = verified(&signed_by(&PHONE, &raw));
-    assert_eq!(chain.accept(&entry), Err(ChainError::EntrySize));
-
     assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::Gap));
     bad.entry.seq = 2;
     assert_eq!(chain.accept(&junk(&bad, 1)), Err(ChainError::Old));

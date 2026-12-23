@@ -210,18 +210,25 @@ fn op_error(kind: u64, message: &[u8]) -> WireError {
     decode_body(&body_with(&[len(kind, &[message])])).unwrap_err()
 }
 
+/// The size of the entries here, unless a test says otherwise.
+const SMALLEST: usize = 4096;
+
+/// How long a ciphertext makes an entry take `size` bytes. Its other fields take `rest`.
+fn ciphertext_len(rest: usize, size: usize) -> usize {
+    (1..size - rest)
+        .find(|count| 1 + varint(*count as u64).len() + count == size - rest)
+        .expect("the size can be reached")
+}
+
 fn entry_with(header: &[u8]) -> Vec<u8> {
     [unsigned_with(header), signatures()].concat()
 }
 
 /// The part of an entry that its hash covers.
 fn unsigned_with(header: &[u8]) -> Vec<u8> {
-    [
-        len(1, &[header]),
-        len(2, &[[7u8; 24]]),
-        len(3, &[b"ciphertext"]),
-    ]
-    .concat()
+    let first = [len(1, &[header]), len(2, &[[7u8; 24]])].concat();
+    let count = ciphertext_len(first.len() + signatures().len(), SMALLEST);
+    [first, len(3, &[vec![0xc7; count]])].concat()
 }
 
 fn signatures() -> Vec<u8> {
@@ -229,10 +236,15 @@ fn signatures() -> Vec<u8> {
 }
 
 fn raw_with(header_bytes: Vec<u8>) -> RawEntry {
+    raw_of_size(header_bytes, SMALLEST)
+}
+
+fn raw_of_size(header_bytes: Vec<u8>, size: usize) -> RawEntry {
+    let rest = [len(1, &[&header_bytes]), len(2, &[[7u8; 24]]), signatures()].concat();
     RawEntry {
         header_bytes,
         nonce: [7; 24],
-        ciphertext: b"ciphertext".to_vec(),
+        ciphertext: vec![0xc7; ciphertext_len(rest.len(), size)],
         ed25519: [0x44; 64],
         mldsa65: [0x55; 3309],
     }
@@ -821,6 +833,7 @@ fn removed_fields_are_unknown() {
 
 #[test]
 fn limits_are_pinned() {
+    assert_eq!(limits::ENTRY_SIZES, [4096, 16_384, 65_536, 262_144]);
     assert_eq!(limits::MAX_ENTRY_BYTES, 262_144);
     assert_eq!(limits::MAX_BODY_BYTES, 258_048);
     assert_eq!(limits::MAX_OPS_PER_ENTRY, 1000);
@@ -1088,20 +1101,45 @@ fn malformed_protobuf_rejected() {
     ] {
         assert_eq!(decode_body(bytes), Err(WireError::Malformed), "{bytes:x?}");
     }
+}
 
-    let entry = entry_with(&join(&header_parts()));
+/// The length comes first, so junk of a wrong length costs nothing, and an entry of a
+/// wrong length is not blamed on anyone.
+#[test]
+fn entry_has_a_standard_size() {
+    let header_bytes = join(&header_parts());
+    for size in limits::ENTRY_SIZES {
+        let raw = raw_of_size(header_bytes.clone(), size);
+        let bytes = encode_raw(&raw);
+        assert_eq!(bytes.len(), size);
+        assert_eq!(decode_raw(&bytes), Ok((raw, header())));
+        for other in [size - 1, size + 1] {
+            let raw = raw_of_size(header_bytes.clone(), other);
+            let bytes = encode_raw(&raw);
+            assert_eq!(bytes.len(), other);
+            assert_eq!(decode_raw(&bytes), Err(WireError::EntrySize), "{other}");
+        }
+        let longer = [&bytes[..], &[0]].concat();
+        assert_eq!(decode_raw(&longer), Err(WireError::EntrySize));
+        // Nothing else is looked at before the length.
+        assert_eq!(decode_raw(&vec![0; size]), Err(WireError::Malformed));
+        assert_eq!(decode_raw(&vec![0; size + 1]), Err(WireError::EntrySize));
+    }
+    let entry = entry_with(&header_bytes);
     for end in 0..entry.len() {
-        assert!(decode_raw(&entry[..end]).is_err(), "cut at {end}");
+        let result = decode_raw(&entry[..end]);
+        assert_eq!(result, Err(WireError::EntrySize), "cut at {end}");
     }
 }
 
 #[test]
 fn entry_has_one_encoding() {
     let header = join(&header_parts());
+    let ciphertext = raw_with(header.clone()).ciphertext;
     let parts = [
         len(1, &[&header]),
         len(2, &[[7u8; 24]]),
-        len(3, &[b"ciphertext"]),
+        len(3, &[&ciphertext]),
         len(4, &[[0x44; 64]]),
         len(5, &[[0x55; 3309]]),
     ];
@@ -1109,10 +1147,22 @@ fn entry_has_one_encoding() {
     assert_eq!(entry, entry_with(&header));
     assert!(decode_raw(&entry).is_ok());
 
+    // The ciphertext makes up for the bytes that the change adds or takes away, so the
+    // length of the entry is never the reason.
+    let filled = |mut parts: Vec<Vec<u8>>, place: usize| {
+        parts[place].clear();
+        let rest = parts.concat().len();
+        // Two ML-DSA signatures do not fit in the smallest size.
+        let size = if rest < 4000 { SMALLEST } else { 4 * SMALLEST };
+        parts[place] = len(3, &[vec![0xc7; ciphertext_len(rest, size)]]);
+        let entry = parts.concat();
+        assert_eq!(entry.len(), size);
+        decode_raw(&entry)
+    };
     let with = |index: usize, part: &[u8]| {
         let mut parts = parts.to_vec();
         parts[index] = part.to_vec();
-        decode_raw(&parts.concat())
+        filled(parts, 2)
     };
     for index in 0..4 {
         let mut swapped = parts.to_vec();
@@ -1121,12 +1171,23 @@ fn entry_has_one_encoding() {
         assert_eq!(result, Err(WireError::NotCanonical), "{index}");
     }
     for (index, part) in [
-        (2, b"\x1a\x8a\x00ciphertext".to_vec()),
-        (2, b"\x9a\x00\x0aciphertext".to_vec()),
+        (0, [&[0x8a, 0x00][..], &parts[0][1..]].concat()),
         (3, [&[0x22, 0xc0, 0x00][..], &[0x44; 64]].concat()),
         (4, [&[0xaa, 0x00, 0xed, 0x19][..], &[0x55; 3309]].concat()),
     ] {
         assert_eq!(with(index, &part), Err(WireError::NotCanonical));
+    }
+    // One byte more in the key or in the length, one byte less in the ciphertext.
+    let count = ciphertext.len() - 1;
+    let long_key = [&[0x9a, 0x00][..], &varint(count as u64)].concat();
+    let mut long_length = [&[0x1a][..], &varint(count as u64), &[0x00]].concat();
+    long_length[2] |= 0x80;
+    for start in [long_key, long_length] {
+        let mut parts = parts.to_vec();
+        parts[2] = [&start, &ciphertext[1..]].concat();
+        let entry = parts.concat();
+        assert_eq!(entry.len(), SMALLEST);
+        assert_eq!(decode_raw(&entry), Err(WireError::NotCanonical));
     }
 
     for (index, number, name, size) in [
@@ -1141,18 +1202,25 @@ fn entry_has_one_encoding() {
         // All zeros are read. They are just not a valid signature.
         assert!(with(index, &len(number, &[vec![0; size]])).is_ok());
     }
-    assert_eq!(
-        with(2, &len(3, &[b""])),
-        Err(WireError::MissingField("ciphertext"))
-    );
-    for (index, part) in parts.iter().enumerate() {
+    for index in [0, 1, 3, 4] {
         assert!(matches!(with(index, b""), Err(WireError::MissingField(_))));
-        let doubled = [&entry[..], part].concat();
-        let result = decode_raw(&doubled);
+        let doubled = [&parts[..], &parts[index..=index]].concat();
+        let result = filled(doubled, 2);
         assert!(matches!(result, Err(WireError::DuplicateField(_))));
     }
-    let extended = [&entry[..], &num(6, 1)].concat();
-    assert_eq!(decode_raw(&extended), Err(WireError::UnknownField(6)));
+    let doubled = [&parts[..], &[len(3, &[b"ciphertext"])]].concat();
+    let error = Err(WireError::DuplicateField("ciphertext"));
+    assert_eq!(filled(doubled, 2), error);
+    // Without a ciphertext, the other fields do not add up to a standard size.
+    for empty in [vec![], len(3, &[b""])] {
+        let mut parts = parts.to_vec();
+        parts[2] = empty;
+        let result = decode_raw(&parts.concat());
+        assert_eq!(result, Err(WireError::EntrySize));
+    }
+
+    let extended = [&parts[..], &[num(6, 1)]].concat();
+    assert_eq!(filled(extended, 2), Err(WireError::UnknownField(6)));
 }
 
 fn any_entry_ref() -> impl Strategy<Value = EntryRef> {
@@ -1366,9 +1434,12 @@ proptest! {
     fn raw_round_trip(
         header in any_header(),
         nonce in any::<[u8; 24]>(),
-        ciphertext in vec(any::<u8>(), 1..2000),
+        size in prop::sample::select(&limits::ENTRY_SIZES[..3]),
+        fill in any::<u8>(),
     ) {
-        let raw = RawEntry { nonce, ciphertext, ..raw_with(encode_header(&header)) };
+        let mut raw = raw_of_size(encode_header(&header), size);
+        raw.nonce = nonce;
+        raw.ciphertext.fill(fill);
         let bytes = encode_raw(&raw);
         let unsigned = [encode_unsigned(&raw), signatures()].concat();
         prop_assert_eq!(&unsigned, &bytes);

@@ -133,7 +133,7 @@ fn limits_checked_before_allocation() {
     assert!(decode_raw(&largest).is_ok());
     let too_large = entry_of_size(MAX_ENTRY_BYTES + 1);
     let (result, allocated) = measure(|| decode_raw(&too_large));
-    assert_eq!(result, Err(over("entry", MAX_ENTRY_BYTES)));
+    assert_eq!(result, Err(WireError::EntrySize));
     assert_eq!(allocated, 0);
 
     let body_limit = over("body", MAX_BODY_BYTES);
@@ -142,16 +142,17 @@ fn limits_checked_before_allocation() {
     assert!(decode_body(&largest_body).is_ok());
     let padding_marker = [0x80];
     let tag = [0; 16];
+    // What is left for the zeros of the padding.
+    let zeros = [0; 514];
     let sealed = RawEntry {
         header_bytes: longest_header(),
         nonce: [0xff; 24],
-        ciphertext: [&largest_body[..], &padding_marker, &tag].concat(),
+        ciphertext: [&largest_body[..], &padding_marker, &zeros, &tag].concat(),
         ed25519: [0xff; 64],
         mldsa65: [0xff; 3309],
     };
     let sealed = encode_raw(&sealed);
-    // 514 bytes are left for the zeros of the padding.
-    assert_eq!(sealed.len(), MAX_ENTRY_BYTES - 514);
+    assert_eq!(sealed.len(), MAX_ENTRY_BYTES);
     assert!(decode_raw(&sealed).is_ok());
 
     let delete = Op::Delete {

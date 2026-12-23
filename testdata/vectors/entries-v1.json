@@ -9,7 +9,7 @@
     "`hash` is the entry hash. It covers everything except the signatures, so it fixes every byte before them. It is the `prev_hash` of the next entry.",
     "The ML-DSA signatures here were made without random bytes, so that this file can be made again. An author adds random bytes and gets other signatures, so these can only be verified, not compared.",
     "`rejected_entries` have the same fields, and all their other parts are right. `after` tells how many of `entries` were accepted before, and `step` is the step in proto/entry.proto that refuses the entry. `associated_data`, if present, was used for the encryption instead of the header.",
-    "`encodings` are encodings of the first entry of `entries`. Each part is either hex or the name of a field whose bytes stand there. Only the one without an error is right.",
+    "`encodings` are encodings of an entry. Each part is hex, or hex repeated `times`, or the name of a field of the first of `entries` whose bytes stand there. Only the one without an error is right.",
     "`rejected_headers` are EntryHeader messages. `rejected_bodies` are EntryBody messages before padding.",
     "Every rejected item breaks one rule, which `error` names. A program may use other words. `missing` means a required field that is absent, zero or, for a list, empty."
   ],
@@ -398,7 +398,7 @@
     },
     {
       "after": 2,
-      "step": 5,
+      "step": 1,
       "error": "entry size",
       "name": "one byte longer than a standard size",
       "incarnation": "0102030405060708",
@@ -699,8 +699,11 @@
         "header",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1aa264",
+        {
+          "hex": "c7",
+          "times": 12834
+        },
         "22c000",
         "ed25519",
         "2aed19",
@@ -715,8 +718,11 @@
         "header",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1aa264",
+        {
+          "hex": "c7",
+          "times": 12834
+        },
         "2240",
         "ed25519",
         "aa00ed19",
@@ -731,8 +737,11 @@
         "header",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1a937e",
+        {
+          "hex": "c7",
+          "times": 16147
+        },
         "2240",
         "ed25519"
       ],
@@ -745,27 +754,15 @@
         "header",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1ae564",
+        {
+          "hex": "c7",
+          "times": 12901
+        },
         "2aed19",
         "mldsa65"
       ],
       "error": "missing: ed25519"
-    },
-    {
-      "name": "empty ciphertext",
-      "parts": [
-        "0a8b01",
-        "header",
-        "1218",
-        "nonce",
-        "1a00",
-        "2240",
-        "ed25519",
-        "2aed19",
-        "mldsa65"
-      ],
-      "error": "missing: ciphertext"
     },
     {
       "name": "nonce twice",
@@ -776,8 +773,11 @@
         "nonce",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1a8964",
+        {
+          "hex": "c7",
+          "times": 12809
+        },
         "2240",
         "ed25519",
         "2aed19",
@@ -792,8 +792,11 @@
         "header",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1aa464",
+        {
+          "hex": "c7",
+          "times": 12836
+        },
         "223f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
         "2aed19",
         "mldsa65"
@@ -807,8 +810,11 @@
         "header",
         "1218",
         "nonce",
-        "1aa364",
-        "ciphertext",
+        "1aa164",
+        {
+          "hex": "c7",
+          "times": 12833
+        },
         "2240",
         "ed25519",
         "2aed19",
@@ -816,6 +822,94 @@
         "3001"
       ],
       "error": "unknown field: 6"
+    },
+    {
+      "name": "empty ciphertext",
+      "parts": [
+        "0a8b01",
+        "header",
+        "1218",
+        "nonce",
+        "1a00",
+        "2240",
+        "ed25519",
+        "2aed19",
+        "mldsa65"
+      ],
+      "error": "entry size"
+    },
+    {
+      "name": "one byte less than a standard size",
+      "parts": [
+        "0a8b01",
+        "header",
+        "1218",
+        "nonce",
+        "1aa264",
+        {
+          "hex": "c7",
+          "times": 12834
+        },
+        "2240",
+        "ed25519",
+        "2aed19",
+        "mldsa65"
+      ],
+      "error": "entry size"
+    },
+    {
+      "name": "one byte more than a standard size",
+      "parts": [
+        "0a8b01",
+        "header",
+        "1218",
+        "nonce",
+        "1aa464",
+        {
+          "hex": "c7",
+          "times": 12836
+        },
+        "2240",
+        "ed25519",
+        "2aed19",
+        "mldsa65"
+      ],
+      "error": "entry size"
+    },
+    {
+      "name": "no bytes",
+      "parts": [],
+      "error": "entry size"
+    },
+    {
+      "name": "4096 zero bytes",
+      "parts": [
+        {
+          "hex": "00",
+          "times": 4096
+        }
+      ],
+      "error": "malformed"
+    },
+    {
+      "name": "4097 zero bytes",
+      "parts": [
+        {
+          "hex": "00",
+          "times": 4097
+        }
+      ],
+      "error": "entry size"
+    },
+    {
+      "name": "262145 zero bytes",
+      "parts": [
+        {
+          "hex": "00",
+          "times": 262145
+        }
+      ],
+      "error": "entry size"
     }
   ],
   "rejected_headers": [
