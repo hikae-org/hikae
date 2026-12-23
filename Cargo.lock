@@ -469,6 +469,7 @@ dependencies = [
  "hikae-crypto",
  "hikae-model",
  "hikae-wire",
+ "proptest",
  "serde_json",
 ]
 

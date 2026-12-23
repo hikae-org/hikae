@@ -1,7 +1,17 @@
 //! Operations, folder tree, conflicts and checkpoints.
 //!
-//! So far this crate only has the types that the synchronization rules take and give. The
-//! rules turn a set of [entries and cuts](input) into the [state of a folder](snapshot).
+//! [`FolderState`] takes the [entries](input) of all devices and computes the
+//! [state of the folder](snapshot). The same set of entries gives the same state, in whatever
+//! order they arrive.
+//!
+//! Two parts of the rules are still missing. A `Move` is kept, but it does not move anything: a
+//! node stays where it was created. And there is no way yet to pass in [cuts](input::Cut), so
+//! the entries of all devices count, and no log is ever closed.
 
 pub mod input;
+mod log;
 pub mod snapshot;
+mod state;
+mod versions;
+
+pub use state::{Changed, FolderState};
