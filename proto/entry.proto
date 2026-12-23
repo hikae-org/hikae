@@ -517,6 +517,11 @@ message Put {
 
 // A new name and place of a node. It has no effect if it would put the node into itself. All
 // places count for this, also those of directories without a Create.
+//
+// A directory whose versions are all deleted is still shown while something inside it is. To
+// give it a new name or place, a device writes two operations in one entry: a Create with the
+// same node and the new parent and name, and after it the Move. So the directory has a version
+// again and does not disappear once it is empty.
 message Move {
   bytes node = 1; // 16 bytes, required
   bytes parent = 2; // 16 bytes, not the same as `node`, required

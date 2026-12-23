@@ -218,6 +218,9 @@ pub enum Notice {
     /// The author of a `Delete` had seen a rename if its entry, or one before it on its branch, is
     /// in the log of the rename and has the same number or a larger one, or names such an entry in
     /// `deps`. The branches of a log are not told apart here.
+    ///
+    /// It does not matter whether the author of the rename had seen the `Delete`: it may have had no
+    /// effect at that time. Without this message, the node would then just be gone.
     RenamedAndDeleted(NodeId),
     /// Two different entries of this log that count, readable or not, have the same number. Not
     /// shown once the log is closed.
