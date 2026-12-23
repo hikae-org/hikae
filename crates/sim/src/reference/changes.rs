@@ -199,7 +199,7 @@ fn operations<'a>(logs: &Logs<'a>, times: &BTreeMap<Hash32, u64>) -> Vec<Operati
 }
 
 /// The operation that is named in an entry with this hash.
-pub(crate) fn op_id(name: VersionId, entry: Hash32) -> OpId {
+fn op_id(name: VersionId, entry: Hash32) -> OpId {
     match name {
         VersionId::SameEntry { op } => OpId { entry, op },
         VersionId::OtherEntry { hash, op } => OpId { entry: hash, op },

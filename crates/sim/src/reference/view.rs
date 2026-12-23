@@ -6,10 +6,10 @@ use model::input::{Content, Entry, LogId};
 use model::snapshot::{LogEnd, LogView, NodeView, Notice, OpId, Snapshot, Stop, VersionView};
 use wire::{EntryRef, Hash32, LogHead, NodeId, Op};
 
-use super::chains;
 use super::changes::{Changes, Operation};
 use super::entries::{NO_ENTRY, deps};
 use super::logs::Logs;
+use super::lost;
 use super::time::times;
 use super::tree::Tree;
 
@@ -79,8 +79,9 @@ fn stops(logs: &Logs, id: LogId) -> BTreeMap<LogHead, Stop> {
 
 /// Why the branch stops at this entry. `None` if it does not, or if it has stopped before.
 ///
-/// If the log is closed, its cuts explain bad entries and missing previous ones, so these are not
-/// shown. But they are shown again if the log goes past its cuts.
+/// If the log is closed, its cuts explain damaged entries and missing previous ones, so these are
+/// not shown. But they are shown again if the log goes past its cuts. Closing a log does not end any
+/// waiting: for a secret, for an update of the program, or for `deps`.
 fn stop(logs: &Logs, entry: &Entry) -> Option<Stop> {
     let log = entry.at.log();
     let is_explained = logs.end(log) == LogEnd::Closed && !logs.goes_past_its_cuts(log);
@@ -108,7 +109,7 @@ fn stop(logs: &Logs, entry: &Entry) -> Option<Stop> {
     match entry.content {
         Content::Locked => Some(Stop::Locked),
         Content::Damaged => (!is_explained).then_some(Stop::Damaged),
-        Content::NewerFormat => (!is_explained).then_some(Stop::NewerFormat),
+        Content::NewerFormat => Some(Stop::NewerFormat),
         Content::Opened(_) => Some(Stop::Dependencies(logs.waits_for(entry))),
     }
 }
@@ -198,18 +199,22 @@ fn notices(
         }
     }
     notices.extend(forked(logs).into_iter().map(Notice::Forked));
-    // A message about a deletion that waits for the user ends when nothing is left to delete.
+    // The user is asked about a deletion as long as there is something left to delete, and nobody has
+    // settled its entry.
+    let settled = lost::settled(logs);
     for (id, versions) in &changes.unconfirmed_deletes {
-        if versions.iter().any(|v| !changes.closed.contains_key(v)) {
+        let is_open = versions.iter().any(|v| !changes.closed.contains_key(v));
+        if is_open && !settled.contains(&id.entry) {
             notices.insert(Notice::UnconfirmedDelete(*id));
         }
     }
     for (id, pins) in &changes.unconfirmed_unpins {
-        if pins.iter().any(|pin| changes.pins.contains_key(pin)) {
+        let is_open = pins.iter().any(|pin| changes.pins.contains_key(pin));
+        if is_open && !settled.contains(&id.entry) {
             notices.insert(Notice::UnconfirmedUnpin(*id));
         }
     }
-    let chains = chains::recoverable(logs, changes).into_iter();
+    let chains = lost::recoverable(logs, &settled).into_iter();
     notices.extend(chains.map(Notice::Recoverable));
     notices
 }
