@@ -167,7 +167,12 @@
 // entries, see "Ends of logs" below. While an entry that counts waits for an epoch secret,
 // no checkpoint is made and nothing is cleaned up, even if its log is closed: it is not
 // known which chunks the entry needs. The same is true if the entry does not count yet
-// because it also waits for the entry before it.
+// because it also waits for the entry before it. If its author has been removed, there may be
+// a time limit for this, see "Ends of logs" below.
+//
+// If the entry before some entry is missing, no checkpoint is made and nothing is cleaned up
+// until it arrives or the log is closed. If the entry after it cannot be read yet, closing the
+// log is not enough, as above.
 //
 // An item of `deps` names an entry only if the log, the number and the hash all fit. If
 // one of them does not, there is no such entry, and the item is treated like a missing
@@ -222,8 +227,8 @@
 // Which entries count:
 //
 // - In a log of a device that is not removed, all accepted entries. CloseLog does not
-//   change this. It only ends the waiting for this log and allows cleaning up, unless an
-//   entry there cannot be read yet, see below.
+//   change this. It only ends the waiting for this log and allows cleaning up. But cleaning
+//   up still has to wait for some entries that cannot be read yet, see below.
 // - In a log of a removed device, an entry that every RemoveMember record of this device
 //   covers. A record covers the entries that it names and those before them, found
 //   through prev_hash. A named entry that is missing covers nothing yet.
@@ -290,14 +295,17 @@
 //
 // An entry of a removed device that does not count and waits for an epoch secret or for an
 // update holds back cleaning up for 30 days only. They begin on the day when this device learns
-// of the removal of that device. If the entry still counted after that, they begin on the day
-// when this device learns of the removal that ended this. It does not matter when the entry
-// arrives, because otherwise a thief could hold back cleaning up forever. A damaged entry does not
-// do this at all, because nobody will ever read it.
+// of the first removal of the author. If the entry held back cleaning up without a time limit
+// even after that, they begin on the day when this ended: because the author was removed again, or
+// because the device that vouched for the entry was removed. Other than that, new removals do not
+// make the time longer. It does not matter when the entry arrives, because otherwise a thief could
+// hold back cleaning up forever. A damaged entry does not do this at all, because nobody will ever
+// read it.
 //
 // This time limit also applies if such an entry waits for the entry before it, because a thief
 // could have made up a name for that one. There is no limit if all RemoveMember records about the
-// device cover the entry, or if another entry vouches for it.
+// device cover the entry, or if another entry vouches for it. For this, the entry itself does not
+// have to be accepted yet.
 //
 // What else is different after a removal:
 //

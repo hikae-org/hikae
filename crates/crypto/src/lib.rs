@@ -15,7 +15,8 @@
 //!    group, an entry counts only if all records about the removal cover it, or if an entry
 //!    of a device that is not removed names it, or a later entry of its branch, in `deps`. If
 //!    it does not count, it is kept but not applied, because such `deps` may still arrive.
-//!    `proto/entry.proto` has all rules about the ends of logs. No code applies them yet.
+//!    `proto/entry.proto` has all rules about the ends of logs. So far, only the reference model
+//!    in `crates/sim` applies them.
 //! 4. The place of the entry is checked against the entry that its `prev_hash` names. An
 //!    entry in a wrong place is not accepted: for all other rules it does not exist. It stops
 //!    nothing, and there is no need to keep it. The user is told. A fork is not an error: a

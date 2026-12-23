@@ -55,10 +55,11 @@ pub struct Order {
     /// entries of its log with smaller numbers stand in.
     ///
     /// So an acting entry has a larger time than all acting entries that its author had seen. There
-    /// is one exception: a log has a fork, some entries have not arrived, and the entries that
-    /// stand in for others would make a circle together with real names. Those are left out, and an
-    /// older name or place can win until the missing entries arrive. This does not change which
-    /// versions are closed.
+    /// is one exception: a log has a fork, some entries do not act here, because they are missing,
+    /// cannot be read or do not count, and the entries that stand in for others would make a circle
+    /// together with real names. Those are left out, and an older name or place can win. Once the
+    /// entries that did not act do, the order is right. This does not change which versions are
+    /// closed.
     pub time: u64,
     pub at: EntryRef,
     /// Decides between two branches of one log.
