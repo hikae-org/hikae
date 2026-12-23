@@ -22,15 +22,14 @@
 // - Field number 0, a field key above 32 bits, a wire type 3, 4, 6 or 7, a length
 //   beyond the end of the message.
 // - A varint of more than 10 bytes or with a value above 64 bits.
+// - A varint with more bytes than its value needs, whether it is a number, a field key or
+//   a length. In other words, only a varint of one byte can end with a zero byte.
 // - A number outside the range stated for the field. It is never cut to fit. A bool
 //   is 0 or 1, and an enum has one of the listed values.
 // - Bytes of another length than stated.
 // - A list that names an item twice, where the list says "at most once".
 //
-// These are allowed, except in Entry, whose encoding is unique:
-//
-// - Fields in any order. Only the order within one list matters.
-// - A varint, a key or a length that takes more bytes than it needs.
+// Fields can be in any order, except in Entry. Only the order within one list matters.
 //
 // A number that is absent reads as zero, and a zero that is written means the same as
 // an absent number. A list that is absent is empty. "Required" means:
@@ -125,12 +124,19 @@
 //     Such an entry can come from anyone, so it is no reason to tell the user to update.
 //     A signed NewEpoch with an unknown suite or format level is, see membership.proto.
 //  2. Check that the folder is known, and find the public keys of the author, which is
-//     the device in the header. An unknown folder or author is not an error. Drop the
-//     entry and ask for it again when the list of folders or devices changes.
+//     the device in the header. It may have been removed from the group since. An unknown
+//     folder or author is not an error. Drop the entry and ask for it again when the list
+//     of folders or devices changes.
 //  3. Check both signatures.
-//  4. Check that entries of this author count. Only administrators and members write
-//     entries. Drop an entry of any other device, an entry after the last one that counts
-//     of a removed device, and an entry after the end of a closed log.
+//  4. Check that the entry counts:
+//     - Only administrators and members write entries. Drop an entry of any other device.
+//     - A log can have an end: the number and the hash of one of its entries. CloseLog
+//       gives an end to one log, and RemoveMember to all logs of a device. In a log with
+//       an end, only the named entry and those before it, found through prev_hash, count.
+//       Drop all others, even accepted ones.
+//     - If the named entry is missing, the log waits for it. Until then, drop only entries
+//       with a higher number and those with the same number and another hash.
+//     A blind node does not know the ends of logs. It keeps all branches of a fork.
 //  5. Check the place of the entry in its log:
 //     - The number is one more than that of the last entry accepted in this log. The
 //       first entry has the number 1.
@@ -141,8 +147,8 @@
 //     nothing, even if its signatures are different. Another hash under the same number
 //     is a fork, which is an error. If entries in between are missing, keep the entry and
 //     wait for them.
-//     An entry that passes is accepted. It has its number for good, whatever the next
-//     steps say.
+//     An entry that passes is accepted. It keeps its number, whatever the next steps say.
+//     Only the end of its log can take the number away, see step 4.
 //  6. Find the epoch secret whose number and epoch hash are the ones in the header. If
 //     it is not known yet, keep the entry and wait.
 //  7. Decrypt, remove the padding, read EntryBody, and check that `deps` does not name
@@ -152,32 +158,43 @@
 //     the hash is.
 //
 // Then the entry is applied, once the entry before it in its log and all entries in its
-// `deps` are applied. An entry that waits for them or for an epoch secret waits without a
-// time limit, and other logs go on.
+// `deps` are applied. An entry in `deps` that was dropped in step 4 counts as applied. An
+// entry that waits for them or for an epoch secret waits without a time limit, and other
+// logs go on.
 //
 // A blind node stores entries without keys, so it stops after step 5.
 //
 // The order matters. An error in steps 1 to 3 says nothing about the device in the
 // header, because anyone can write any bytes. Such an entry is dropped. After step 4, an
-// error is the fault of the author. The folder stops and the user is told, because
-// skipping the entry would make devices disagree:
+// error is the fault of the author. The entry is not skipped, because that would make
+// devices disagree. Its log stops, but the folder does not:
 //
-// - An entry that fails in step 5 is not accepted and takes no number.
-// - One that fails in step 7 or 8 has its number already. A full device keeps the entry
-//   and applies neither it nor later entries of this log. A blind node cannot notice this
-//   and goes on. The way out is a CloseLog record that ends the log at the entry before.
+// - The entry, the later ones in its log and all entries that depend on them are not
+//   applied. After a fork, the entry that was accepted first stays in force.
+// - Entries of other logs are applied, and the device publishes its own changes. If the
+//   log is its own, it goes on in a new incarnation.
+// - No checkpoint is made and nothing is cleaned up until the log is closed or the program
+//   is updated. The user sees the error all this time.
 //
-// Step 4 comes first, so nothing that a removed device writes can stop the folder, not
-// even an unknown operation.
+// An entry that fails in step 5 is not accepted and takes no number. One that fails in
+// step 7 or 8 has its number already. A blind node cannot notice this and goes on.
+//
+// A CloseLog record closes the log at the entry before the bad one. After a fork, this is
+// the last entry that both branches share. To find it, go back through prev_hash to two
+// different entries with the same prev_hash. So every device keeps both branches of a fork
+// and sends them to others.
+//
+// Step 4 comes before all these errors, so nothing that a removed device writes after its
+// removal can stop a log for good, not even an unknown operation. While the named end of
+// the log is missing, such an entry can stop this log, but only until the end arrives.
 syntax = "proto3";
 
 package hikae.entry.v1;
 
 // An entry as it is stored and sent: 4096, 16384, 65536 or 262144 bytes.
 //
-// Its encoding is unique: all five fields are present, in this order, and every key
-// and length is as short as possible. An encoded header has its own bytes inside the
-// field `header`, and there the general rules apply.
+// Its encoding is unique, because all five fields are present and in this order. Inside
+// the field `header`, the encoded header can have its own fields in any order.
 message Entry {
   // An encoded EntryHeader. It is kept as bytes because it is authenticated and
   // hashed exactly as received: protobuf does not promise a stable encoding.

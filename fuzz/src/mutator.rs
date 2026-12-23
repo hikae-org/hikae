@@ -1,7 +1,7 @@
 //! A mutator that knows how protobuf nests messages.
 //!
 //! Plain byte mutations seldom get past the lengths of nested messages: a third
-//! version in the `base` of an operation, or a longer number in the header of an
+//! version in the `base` of an operation, or a larger number in the header of an
 //! entry, means changing two or three lengths to match. This mutator reads the
 //! input as a tree of fields, edits the tree and writes it again, so the lengths
 //! stay right. It knows nothing about the schema.
@@ -26,8 +26,9 @@ pub fn mutate(
         return bytes(data, size, max_size);
     };
     edit(&mut message, &mut random, max_size, bytes);
-    // Now and then one number takes a byte more than it needs.
-    let mut long_number = (random.below(8) == 0).then(|| random.below(16));
+    // Now and then one number takes a byte more than it needs. The format refuses such an
+    // input whatever else is in it, so this is rare.
+    let mut long_number = (random.below(32) == 0).then(|| random.below(16));
     let mut out = Vec::new();
     write(&message, &mut long_number, &mut out);
     if out.len() > max_size {

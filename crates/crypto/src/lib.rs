@@ -6,27 +6,44 @@
 //! # Reading an entry
 //!
 //! 1. [`wire::decode_raw`] checks the length of the entry and reads it with its header.
-//! 2. [`verify_entry`] checks who wrote it. The caller takes the public keys of the
-//!    author from the group. An entry of an unknown author is dropped, and asked for again
-//!    when the group changes.
-//! 3. The caller decides whether entries of this author count, looking at
-//!    [`VerifiedEntry::header`]. Only administrators and members write entries, and a
-//!    removed device may have written more of them after its removal.
+//! 2. The caller checks that the folder is known, and takes the public keys of the author
+//!    from the group. With them, [`verify_entry`] checks who wrote the entry. An entry of
+//!    an unknown folder or author is dropped, and asked for again when the list of folders
+//!    or devices changes.
+//! 3. The caller decides whether the entry counts, looking at [`VerifiedEntry::header`].
+//!    Only administrators and members write entries. A log has an end if it was closed or
+//!    its device was removed. Then only the entry named as the end and those before it,
+//!    found through `prev_hash`, count. All others are dropped, even accepted ones.
 //! 4. [`ChainVerifier::accept`] checks the place of the entry in its log. An accepted
-//!    entry has its number for good, whatever happens next.
+//!    entry keeps its number, whatever the next steps say. Only the end of its log can take
+//!    the number away.
 //! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
 //!    the entry waits, and so do the later entries of this log.
+//! 6. The caller checks that each number in `deps` is higher than the last one that an
+//!    earlier entry of this log named for the same log. That takes the earlier entries, so
+//!    it is the task of the `model` crate.
 //!
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after
 //! step 4. Because a full device does not open an entry before that step, both of them see
-//! the same logs.
+//! the same logs. Only the ends of logs are unknown to a blind node, so it keeps all
+//! branches of a fork.
 //!
 //! An error in the first two steps says nothing about the device in the header, because
 //! anyone can write any bytes. Such an entry is dropped. A later error is the fault of
-//! the author, and skipping the entry would make devices disagree about the folder. So
-//! step 3 has to come first: nothing that a removed device writes, not even an unknown
-//! operation, may stop the folder.
+//! the author. The entry is not skipped, because that would make devices disagree about
+//! the folder. Its log stops, but the folder does not:
+//!
+//! - The entry, the later ones in its log and all entries that depend on them are not
+//!   applied. After a fork, the entry that was accepted first stays in force.
+//! - Entries of other logs are applied, and the device publishes its own changes. If the
+//!   log is its own, it goes on in a new incarnation.
+//! - No checkpoint is made and nothing is cleaned up until the log is closed or the
+//!   program is updated. The user sees the error all this time.
+//!
+//! Step 3 comes before all these errors, so nothing that a removed device writes after its
+//! removal can stop a log for good, not even an unknown operation. While the named end of
+//! the log is missing, such an entry can stop this log, but only until the end arrives.
 
 mod aead;
 mod check;

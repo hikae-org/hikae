@@ -56,13 +56,16 @@ message SetRole {
 
 message RemoveMember {
   bytes device = 1; // 32 bytes
-  // Later entries of the removed device are discarded, and so are its logs that are not
-  // named here.
+  // The ends of its logs. In each of them, only the named entry and those before it, found
+  // through prev_hash, count. All its other entries are dropped, even accepted ones, and so
+  // are its logs that are not named here. See step 4 in entry.proto.
   repeated LastEntry last_entries = 2;
 }
 
-// Ends one log at the named entry. Later entries of this log are discarded. Unlike
-// RemoveMember, it does not touch the other logs of the device.
+// Ends one log at the named entry. Only this entry and those before it, found through
+// prev_hash, count. All others in this log are dropped, even accepted ones. After a fork,
+// the named entry is the last one that both branches share. Unlike RemoveMember, this does
+// not touch the other logs of the device.
 message CloseLog {
   bytes folder = 1; // 16 bytes
   bytes device = 2; // 32 bytes
@@ -113,4 +116,6 @@ message AccessList {
   // signatures of entries.
   repeated PublicKeys devices = 1;
   repeated PublicKeys admins = 2; // whose signatures to accept
+  // Removed devices. They may not connect, but their entries are still stored.
+  repeated PublicKeys former = 3;
 }

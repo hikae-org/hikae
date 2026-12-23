@@ -67,12 +67,11 @@ pub fn within_limit<T>(code: impl FnOnce() -> T) -> T {
 /// fuzzer would seldom keep the length. So such an input is also read once more after
 /// [`fitted`].
 ///
-/// An accepted entry must encode to the same bytes. Returns whether the input is an
-/// accepted entry, after `fitted` if it was needed.
+/// An accepted entry must encode to the same bytes, and an accepted header to as many
+/// bytes. Returns whether the input is an accepted entry, after `fitted` if it was needed.
 pub fn check_decode_raw(data: &[u8]) -> bool {
     if let Ok(header) = within_limit(|| decode_header(data)) {
-        assert_eq!(decode_header(&encode_header(&header)), Ok(header));
-        check_numbers(data, &header);
+        check_header(data, &header);
     }
     if !SIZES.contains(&data.len()) {
         let result = within_limit(|| decode_raw(data));
@@ -95,6 +94,7 @@ fn check_entry(data: &[u8]) -> bool {
         "an accepted entry has one encoding"
     );
     assert_eq!(decode_header(&raw.header_bytes), Ok(header));
+    check_header(&raw.header_bytes, &header);
     // The entry hash covers all but the two signatures, which come last. Each of them has
     // a byte for its number and two or less for its length.
     let signatures = data
@@ -133,9 +133,13 @@ fn content_len(size: usize) -> Option<usize> {
     })
 }
 
-/// Compares the numbers of a header with the ones in its bytes. The parser is
-/// not used here, so a number that it cuts short is noticed.
-fn check_numbers(bytes: &[u8], header: &EntryHeader) {
+/// Compares an accepted header with its bytes. The parser is not used to find the numbers,
+/// so one that it cuts short is noticed.
+fn check_header(bytes: &[u8], header: &EntryHeader) {
+    let encoded = encode_header(header);
+    assert_eq!(decode_header(&encoded), Ok(*header));
+    // Only the order of the fields is free.
+    assert_eq!(encoded.len(), bytes.len(), "a header with bytes to spare");
     let entry = field(bytes, 3).1;
     let epoch = field(bytes, 5).1;
     for (name, read, sent) in [
@@ -152,28 +156,35 @@ fn check_numbers(bytes: &[u8], header: &EntryHeader) {
     }
 }
 
-/// The number and the bytes of a field in an accepted message, which has only
-/// numbers and fields with a length. A field that is absent is 0 and empty.
+/// The value and the bytes of a field in an accepted message. A field that is absent is 0
+/// and empty.
 fn field(mut bytes: &[u8], wanted: u128) -> (u128, &[u8]) {
     while !bytes.is_empty() {
-        let key = number(&mut bytes);
-        let (value, content) = match key & 7 {
-            0 => (number(&mut bytes), &[][..]),
-            1 => {
-                let value = bytes.split_off(..8).unwrap().try_into().unwrap();
-                (u64::from_le_bytes(value).into(), &[][..])
-            }
-            2 => {
-                let len = number(&mut bytes);
-                (len, bytes.split_off(..len as usize).unwrap())
-            }
-            kind => panic!("a field of kind {kind} was accepted"),
-        };
-        if key >> 3 == wanted {
+        let (field, value, content) = next_field(&mut bytes);
+        if field == wanted {
             return (value, content);
         }
     }
     (0, &[])
+}
+
+/// The number, the value and the bytes of the next field in an accepted message, which has
+/// only numbers and fields with a length.
+fn next_field<'a>(bytes: &mut &'a [u8]) -> (u128, u128, &'a [u8]) {
+    let key = number(bytes);
+    let (value, content) = match key & 7 {
+        0 => (number(bytes), &[][..]),
+        1 => {
+            let value = bytes.split_off(..8).unwrap().try_into().unwrap();
+            (u64::from_le_bytes(value).into(), &[][..])
+        }
+        2 => {
+            let len = number(bytes);
+            (len, bytes.split_off(..len as usize).unwrap())
+        }
+        kind => panic!("a field of kind {kind} was accepted"),
+    };
+    (key >> 3, value, content)
 }
 
 /// Wide enough for every number of ten bytes, so nothing is lost here.
@@ -183,10 +194,33 @@ fn number(bytes: &mut &[u8]) -> u128 {
         let byte = *bytes.split_off_first().unwrap();
         number |= u128::from(byte & 0x7f) << shift;
         if byte < 0x80 {
+            assert!(byte > 0 || shift == 0, "a number with a byte to spare");
             return number;
         }
     }
     panic!("a number longer than ten bytes was accepted");
+}
+
+/// Reads every number, key and length of an accepted body once more, with [`number`].
+/// `path` has the numbers of the fields that lead to the message in `bytes`.
+fn check_numbers(mut bytes: &[u8], path: &mut Vec<u128>) {
+    while !bytes.is_empty() {
+        let (field, _, content) = next_field(&mut bytes);
+        path.push(field);
+        let is_message = match path[..] {
+            // `deps`, and the entry in each of them.
+            [2] | [2, 1] => true,
+            // Operations, and the versions that they name.
+            [4] | [4, _] | [4, 2 | 4 | 8 | 9, 2] => true,
+            // Chunks of a pack and of a file.
+            [4, 5, 3] | [4, 2, 4 | 5] | [4, 2, 4 | 5, 1] => true,
+            _ => false,
+        };
+        if is_message {
+            check_numbers(content, path);
+        }
+        path.pop();
+    }
 }
 
 /// Reads the input as the body of an entry.
@@ -208,6 +242,8 @@ pub fn check_decode_body(data: &[u8]) -> bool {
     for (place, op) in body.ops.iter().enumerate() {
         check_limits(place, op);
     }
+
+    check_numbers(data, &mut vec![]);
 
     let bytes = within_limit(|| encode_body(&body));
     // Otherwise a body that is read could be too long to be sealed again.

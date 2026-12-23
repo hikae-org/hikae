@@ -147,7 +147,8 @@ pub fn verify_entry(author: &DevicePublic, raw: RawEntry) -> Result<VerifiedEntr
 ///
 /// - [`CryptoError::WrongKey`] is a mistake of the caller. The entry was not looked at.
 /// - Any other error is the fault of the author, who has signed these bytes. The entry
-///   keeps its number, and neither it nor a later entry of this log may be applied. With
+///   keeps its number and stops its log: neither it nor a later entry of this log may be
+///   applied, nor an entry that depends on them. With
 ///   [`WireError::UnknownOp`] or [`WireError::UnknownField`] inside
 ///   [`CryptoError::Body`], the author probably has a newer version of the program.
 ///
@@ -182,6 +183,8 @@ pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, C
 ///   folder key nobody sees that.
 /// - That the epoch in the header is real. Only [`open_entry`] compares it with a secret.
 /// - That the log is complete: newer entries may be withheld.
+/// - That the entry stays in the log. If the log gets an end, accepted entries can be
+///   dropped, and this type cannot take them back.
 /// - That entries of the device still count. After a removal, the device can continue its
 ///   own logs or start new ones, in an old epoch too. The epoch rule stops this only in
 ///   logs that already have an entry in a newer epoch. It does not replace a decision
@@ -216,6 +219,8 @@ pub enum ChainError {
     /// Accept the missing entries first, then this one again.
     #[error("entries before this one are missing")]
     Gap,
+    /// The accepted entry stays in force. Store the other branch too: it takes both of them
+    /// to find the last entry that they share, where the log is closed.
     #[error("a different entry with this number was accepted before")]
     Fork,
     /// For the first entry of a log, the hash must be all zeros.
@@ -350,12 +355,13 @@ fn varint_len(number: usize) -> usize {
     (number.max(1).ilog2() / 7 + 1) as usize
 }
 
-/// How long a ciphertext makes an entry exactly `size` bytes long.
+/// How long a ciphertext makes an entry exactly `size` bytes long, for a standard size and
+/// any valid header.
 fn ciphertext_len(header_len: usize, size: usize) -> usize {
-    (0..size)
-        .rev()
-        .find(|len| encoded_len(header_len, *len) == size)
-        .expect("the length field does not grow near a standard size")
+    let field = size - encoded_len(header_len, 0);
+    // The length of the bytes takes as much space as that of the whole field would: with
+    // a header of up to 154 bytes, neither of them is near 2^7 or 2^14.
+    field - 1 - varint_len(field)
 }
 
 #[cfg(test)]
@@ -389,26 +395,10 @@ mod tests {
         },
     };
 
-    /// The header of another device may spell its numbers with more bytes than needed,
-    /// so it can be longer than [`encode_header`] makes it.
-    #[test]
-    fn every_size_is_reached_with_every_header() {
-        for header_len in 1..=400 {
-            for size in ENTRY_SIZES {
-                let raw = RawEntry {
-                    header_bytes: vec![0; header_len],
-                    ..entry_of(&HEADER, vec![0; ciphertext_len(header_len, size)])
-                };
-                assert_eq!(encode_raw(&raw).len(), size, "{header_len}");
-                assert!(has_standard_size(&raw), "{header_len}");
-            }
-        }
-    }
-
-    /// 154 bytes is the longest header that [`encode_header`] makes.
-    #[test]
-    fn every_body_fits_with_every_header() {
-        let longest = encode_header(&EntryHeader {
+    /// How long a header can be. Numbers have only one form, so this is true for the
+    /// headers of all devices.
+    fn longest_header() -> usize {
+        let header = EntryHeader {
             suite: u16::MAX,
             entry: EntryRef {
                 incarnation: u64::MAX,
@@ -420,9 +410,28 @@ mod tests {
                 ..HEADER.epoch
             },
             ..HEADER
-        });
-        assert_eq!(longest.len(), 154);
-        for header_len in 1..=longest.len() {
+        };
+        encode_header(&header).len()
+    }
+
+    #[test]
+    fn every_size_is_reached_with_every_header() {
+        assert_eq!(longest_header(), 154);
+        for header_len in 1..=longest_header() {
+            for size in ENTRY_SIZES {
+                let raw = RawEntry {
+                    header_bytes: vec![0; header_len],
+                    ..entry_of(&HEADER, vec![0; ciphertext_len(header_len, size)])
+                };
+                assert_eq!(encode_raw(&raw).len(), size, "{header_len}");
+                assert!(has_standard_size(&raw), "{header_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_body_fits_with_every_header() {
+        for header_len in 1..=longest_header() {
             let mut plain = vec![0; MAX_BODY_BYTES];
             pad(&mut plain, header_len);
             let len = encoded_len(header_len, plain.len() + TAG_LEN);

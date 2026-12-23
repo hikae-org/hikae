@@ -1,8 +1,9 @@
 //! A protobuf reader that borrows from its input, and checks for repeated fields.
 //!
-//! Generated decoders skip unknown fields, cut numbers to the field size and let
-//! the last duplicate win. They also build all nested values before a limit can
-//! be checked. None of that is acceptable for data from other devices.
+//! Generated decoders skip unknown fields, cut numbers to the field size, accept
+//! numbers with more bytes than needed and let the last duplicate win. They also build
+//! all nested values before a limit can be checked. None of that is acceptable for data
+//! from other devices.
 
 use crate::WireError;
 
@@ -61,6 +62,10 @@ impl<'a> Fields<'a> {
             }
             value |= bits << shift;
             if byte & 0x80 == 0 {
+                // Without this last byte, the number would be the same.
+                if byte == 0 && shift > 0 {
+                    return Err(WireError::NotCanonical);
+                }
                 return Ok(value);
             }
         }

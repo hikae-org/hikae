@@ -177,6 +177,20 @@ fn a_segment_changes_its_length() {
     ));
 }
 
+/// The fields of a body can be in any order, so only a long number gives this error.
+#[test]
+fn a_number_takes_more_bytes_than_needed() {
+    let delete = Op::Delete {
+        node: NodeId([8; 16]),
+        base: vec![version(1)],
+    };
+    assert!(reaches(
+        &body(vec![], delete),
+        |bytes| decode_body(bytes).is_ok(),
+        |bytes| decode_body(bytes) == Err(WireError::NotCanonical),
+    ));
+}
+
 #[test]
 fn an_entry_gets_a_second_spelling() {
     assert!(reaches(&entry(), is_read, |bytes| decode_raw(&fitted(

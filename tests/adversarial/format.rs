@@ -110,8 +110,8 @@ fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
 ///
 /// The entry takes its number: a blind node cannot notice anything, and full devices must
 /// have the same log as the blind node. They cannot open it, and nothing in this log may
-/// be applied after it. Entries of other logs are accepted and opened as before. Stopping
-/// the folder and telling the user is not the task of this reader.
+/// be applied after it. Entries of other logs are accepted and opened as before. Telling
+/// the user is not the task of this reader.
 #[test]
 fn entry_without_the_secret_of_its_epoch_stops_only_its_log() {
     let [old, new] = [1, 2].map(Epoch::new);
