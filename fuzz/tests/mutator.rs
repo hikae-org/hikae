@@ -93,7 +93,7 @@ fn a_list_inside_two_messages_grows() {
     let body = body(
         vec![],
         Op::Delete {
-            node: NodeId([8; 16]),
+            node: NodeId([1; 16]),
             base: vec![version(1), version(2)],
         },
     );
@@ -178,7 +178,7 @@ fn a_segment_changes_its_length() {
         len: rows * 36,
     };
     let put = Op::Put {
-        node: NodeId([8; 16]),
+        node: NodeId([1; 16]),
         base: vec![],
         manifest: Manifest::Segmented {
             segments: vec![segment(1, 1024), segment(2, 100), segment(3, 5)],
@@ -211,7 +211,7 @@ fn a_segment_changes_its_length() {
 #[test]
 fn a_number_takes_more_bytes_than_needed() {
     let delete = Op::Delete {
-        node: NodeId([8; 16]),
+        node: NodeId([1; 16]),
         base: vec![version(1)],
     };
     assert!(reaches(

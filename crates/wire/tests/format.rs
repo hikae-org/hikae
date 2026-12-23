@@ -116,7 +116,7 @@ fn op_parts() -> Vec<(u64, Parts)> {
     let parent = || (2, len(2, &[[2u8; 16]]));
     let name = || (3, len(3, &["файл"]));
     vec![
-        (1, vec![(1, node()), parent(), name(), (4, num(4, 3))]),
+        (1, vec![(1, node()), parent(), name()]),
         (
             2,
             vec![
@@ -156,7 +156,6 @@ fn ops() -> Vec<Op> {
             node,
             parent,
             name: "файл".into(),
-            kind: NodeKind::Symlink,
         },
         Op::Put {
             node,
@@ -779,6 +778,7 @@ fn root_is_only_a_parent() {
     }
     for kind in [1, 3] {
         let mut parts = op_parts()[kind as usize - 1].1.clone();
+        parts[0].1 = len(1, &[[2u8; 16]]);
         parts[1].1 = len(2, &[[0u8; 16]]);
         let bytes = body_with(&[len(kind, &[join(&parts)])]);
         let body = decode_body(&bytes).unwrap();
@@ -787,7 +787,7 @@ fn root_is_only_a_parent() {
             [Op::Create { parent, .. } | Op::Move { parent, .. }] if parent == NodeId::ROOT
         ));
         // The same bytes as in `node`.
-        parts[1].1 = len(2, &[[1u8; 16]]);
+        parts[1].1 = len(2, &[[2u8; 16]]);
         assert_eq!(
             op_error(kind, &join(&parts)),
             WireError::BadValue("parent"),
@@ -854,6 +854,10 @@ fn removed_fields_are_unknown() {
     let content_id = len(3, &[[0xc0; 32]]);
     let put = [join(&op_parts()[1].1), content_id].concat();
     assert_eq!(op_error(2, &put), WireError::UnknownField(3));
+    for kind in 0..5 {
+        let create = [join(&op_parts()[0].1), num(4, kind)].concat();
+        assert_eq!(op_error(1, &create), WireError::UnknownField(4), "{kind}");
+    }
 }
 
 #[test]
@@ -866,27 +870,119 @@ fn limits_are_pinned() {
     assert_eq!(limits::MAX_NAME_BYTES, 1024);
     assert_eq!(limits::MAX_INLINE_MANIFEST_ROWS, 1024);
     assert_eq!(limits::MAX_CHUNK_BYTES, 4_194_304);
+    assert_eq!(limits::MAX_LINK_TARGET_BYTES, 4095);
     assert_eq!(limits::SEGMENT_ROW_BYTES, 36);
     assert_eq!(limits::MIN_SEGMENT_ROWS, 64);
     assert_eq!(limits::MAX_SEGMENT_ROWS, 1024);
 }
 
+/// An ID that ends with the given byte.
+fn id_ending(last: u8) -> [u8; 16] {
+    let mut id = [0xa5; 16];
+    id[15] = last;
+    id
+}
+
+/// The result for operation `op` with other bytes in one of its fields.
+fn op_with(op: u64, field: u64, id: [u8; 16]) -> Result<EntryBody, WireError> {
+    let mut parts = op_parts()[op as usize - 1].1.clone();
+    parts[field as usize - 1].1 = len(field, &[id]);
+    decode_body(&body_with(&[len(op, &[join(&parts)])]))
+}
+
 #[test]
 fn node_kinds_are_pinned() {
-    for (kind, number) in [
-        (NodeKind::File, 1),
-        (NodeKind::Dir, 2),
-        (NodeKind::Symlink, 3),
+    for last in 0..=255 {
+        let kind = match last {
+            1 => Some(NodeKind::File),
+            2 => Some(NodeKind::Dir),
+            3 => Some(NodeKind::Symlink),
+            _ => None,
+        };
+        assert_eq!(NodeId(id_ending(last)).kind(), kind, "{last}");
+    }
+    assert_eq!(NodeId::ROOT.kind(), Some(NodeKind::Dir));
+}
+
+/// The kind is a part of the ID, so no operation of another device can change it.
+#[test]
+fn node_has_a_known_kind() {
+    for op in [1, 2, 3, 4, 8, 9] {
+        for last in 0..=255 {
+            let result = op_with(op, 1, id_ending(last)).map(drop);
+            let expected = match (op, last) {
+                (2, 2) => Err(WireError::BadValue("node")),
+                // The manifest here has two chunks.
+                (2, 3) => Err(WireError::BadValue("manifest")),
+                (_, 1..=3) => Ok(()),
+                _ => Err(WireError::BadValue("node")),
+            };
+            assert_eq!(result, expected, "operation {op}, last byte {last}");
+        }
+    }
+}
+
+#[test]
+fn parent_is_a_folder() {
+    for op in [1, 3] {
+        for last in 0..=255 {
+            let result = op_with(op, 2, id_ending(last)).map(drop);
+            let expected = match last {
+                2 => Ok(()),
+                _ => Err(WireError::BadValue("parent")),
+            };
+            assert_eq!(result, expected, "operation {op}, last byte {last}");
+        }
+        // One byte away from the root.
+        for place in 0..15 {
+            let mut id = [0; 16];
+            id[place] = 1;
+            let result = op_with(op, 2, id).map(drop);
+            assert_eq!(result, Err(WireError::BadValue("parent")), "{place}");
+        }
+    }
+}
+
+/// The versions of a folder are the operations that create it.
+#[test]
+fn folder_has_no_content() {
+    let put = |id: u8, manifest: Vec<u8>| {
+        let node = len(1, &[id_ending(id)]);
+        decode_body(&body_with(&[len(2, &[node, manifest])])).map(drop)
+    };
+    let segmented = len(5, &[join(&segmented_parts(&[1024 * 36, 36], 1025))]);
+    for manifest in [
+        len::<&[u8]>(4, &[]),
+        len(4, &[chunk(1, 1, 1)]),
+        len(4, &[chunk(1, 1, 1), chunk(1, 2, 1)]),
+        segmented,
     ] {
-        let mut parts = op_parts()[0].1.clone();
-        parts[3].1 = num(4, number);
-        let bytes = body_with(&[len(1, &[join(&parts)])]);
-        let body = decode_body(&bytes).unwrap();
-        assert!(
-            matches!(body.ops[..], [Op::Create { kind: decoded, .. }] if decoded == kind),
-            "{number} was read as {body:?}"
-        );
-        assert_eq!(encode_body(&body), bytes);
+        assert_eq!(put(1, manifest.clone()), Ok(()));
+        assert_eq!(put(2, manifest), Err(WireError::BadValue("node")));
+    }
+}
+
+#[test]
+fn link_has_one_short_chunk() {
+    let put = |id: u8, manifest: Vec<u8>| {
+        let node = len(1, &[id_ending(id)]);
+        decode_body(&body_with(&[len(2, &[node, manifest])])).map(drop)
+    };
+    for size in [1, 2, 4094, 4095] {
+        assert_eq!(put(3, len(4, &[chunk(1, 1, size)])), Ok(()), "{size}");
+    }
+    let segmented = len(5, &[join(&segmented_parts(&[1024 * 36, 36], 1025))]);
+    for manifest in [
+        len::<&[u8]>(4, &[]),
+        len(4, &[chunk(1, 1, 4096)]),
+        len(4, &[chunk(1, 1, 4_194_304)]),
+        len(4, &[chunk(1, 1, 1), chunk(1, 2, 1)]),
+        segmented,
+    ] {
+        assert_eq!(put(1, manifest.clone()), Ok(()), "{manifest:x?}");
+        let result = put(3, manifest.clone());
+        let expected = Err(WireError::BadValue("manifest"));
+        assert_eq!(result, expected, "{manifest:x?}");
     }
 }
 
@@ -1075,7 +1171,7 @@ fn wrong_lengths_and_types_rejected() {
 
 #[test]
 fn numbers_out_of_range_rejected() {
-    let allowed: [(&str, u64, &[u64], &[u64]); 10] = [
+    let allowed: [(&str, u64, &[u64], &[u64]); 9] = [
         ("header", 1, &[1, 65535], &[65536, 1 << 32 | 1, u64::MAX]),
         ("header.entry", 3, &[1, u64::MAX], &[]),
         ("header.epoch", 1, &[1, u32::MAX as u64], &[1 << 32]),
@@ -1088,7 +1184,6 @@ fn numbers_out_of_range_rejected() {
             &[1, 4194304],
             &[4194305, 1 << 32 | 1],
         ),
-        ("operation 1", 4, &[1, 2, 3], &[4, 1 << 32 | 1]),
         (
             "operation 2",
             7,
@@ -1105,7 +1200,6 @@ fn numbers_out_of_range_rejected() {
         ("body.deps.entry", 3),
         ("put.inline.chunk", 2),
         ("put.segmented", 2),
-        ("operation 1", 4),
     ];
     let mut checked = 0;
     for (name, parts, decode) in messages() {
@@ -1392,44 +1486,40 @@ fn any_mtime() -> impl Strategy<Value = Mtime> {
 }
 
 fn any_op() -> impl Strategy<Value = Op> {
-    let id = |first| {
-        any::<[u8; 16]>().prop_map(move |mut id| {
+    let id = |first, kinds: std::ops::RangeInclusive<u8>| {
+        (any::<[u8; 16]>(), kinds).prop_map(move |(mut id, kind)| {
             // Keeps `node` apart from the root and from every parent.
             id[0] = id[0] & 0xfe | first;
+            id[15] = kind;
             NodeId(id)
         })
     };
-    let node = || id(1);
-    let parent = || prop_oneof![id(0), Just(NodeId::ROOT)];
+    let node = || id(1, 1..=3);
+    let parent = || prop_oneof![id(0, 2..=2), Just(NodeId::ROOT)];
+    let target = (any_chunk(), 1..=limits::MAX_LINK_TARGET_BYTES)
+        .prop_map(|(chunk, len)| Manifest::Inline(vec![ChunkRef { len, ..chunk }]));
+    let content = prop_oneof![
+        3 => (id(1, 1..=1), any_manifest()),
+        1 => (id(1, 3..=3), target),
+    ];
     let hash = || any::<[u8; 32]>().prop_map(Hash32);
     let device = || any::<[u8; 32]>().prop_map(DeviceId);
-    let kind = prop_oneof![
-        Just(NodeKind::File),
-        Just(NodeKind::Dir),
-        Just(NodeKind::Symlink)
-    ];
     let chunks = vec(any_chunk(), 0..20).prop_map(|list| distinct(list, |chunk| chunk.id));
     prop_oneof![
-        (node(), parent(), any_name(), kind).prop_map(|(node, parent, name, kind)| Op::Create {
+        (node(), parent(), any_name()).prop_map(|(node, parent, name)| Op::Create {
             node,
             parent,
-            name,
-            kind
+            name
         }),
-        (
-            node(),
-            any_versions(0),
-            any_manifest(),
-            any_mtime(),
-            any::<bool>()
-        )
-            .prop_map(|(node, base, manifest, mtime, exec)| Op::Put {
+        (content, any_versions(0), any_mtime(), any::<bool>()).prop_map(
+            |((node, manifest), base, mtime, exec)| Op::Put {
                 node,
                 base,
                 manifest,
                 mtime,
                 exec
-            }),
+            }
+        ),
         (node(), parent(), any_name()).prop_map(|(node, parent, name)| Op::Move {
             node,
             parent,

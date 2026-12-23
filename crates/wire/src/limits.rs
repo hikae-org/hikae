@@ -16,6 +16,8 @@ pub const MAX_NAME_BYTES: usize = 1024;
 /// Rows of a manifest stored inside an operation.
 pub const MAX_INLINE_MANIFEST_ROWS: usize = 1024;
 pub const MAX_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
+/// The target of a symbolic link. This is the longest one that Linux allows.
+pub const MAX_LINK_TARGET_BYTES: u32 = 4095;
 /// A row of a manifest inside a segment: the ID of a chunk and its length.
 pub const SEGMENT_ROW_BYTES: usize = 36;
 /// Rows of a segment. The last segment of a manifest can have fewer.

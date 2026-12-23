@@ -54,7 +54,6 @@ fn create(name_len: usize) -> Op {
         node: NodeId([1; 16]),
         parent: NodeId([2; 16]),
         name: "n".repeat(name_len),
-        kind: NodeKind::File,
     }
 }
 
