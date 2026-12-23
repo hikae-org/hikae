@@ -209,7 +209,7 @@ pub enum Refusal {
 pub struct BlindNode {
     members: BTreeMap<DeviceId, DevicePublic>,
     chain: ChainVerifier,
-    /// Every entry that has taken its number.
+    /// The accepted entries. Each log has one branch here.
     pub logs: BTreeMap<(FolderId, EntryRef), Hash32>,
 }
 

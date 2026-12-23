@@ -42,7 +42,9 @@ pub enum Op {
         storage_node: DeviceId,
         pack_id: Hash32,
     },
-    /// The author has applied everything that its log and all `deps` in it cover.
+    /// The author has applied its own branch of the log up to this entry, every entry that
+    /// this branch names in `deps`, and all entries before those. This says nothing about
+    /// other branches.
     Ack {
         /// Hash of the state of the group that the author knows. How it is computed is
         /// not defined yet.

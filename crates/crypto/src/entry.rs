@@ -224,7 +224,8 @@ struct Last {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChainError {
-    /// Accept the missing entries first, then this one again.
+    /// If the entry belongs to the branch that is followed, accept the missing entries first,
+    /// then this one again. That does not help an entry of another branch.
     #[error("entries before this one are missing")]
     Gap,
     /// This is another branch of the log, which is not an error of the format. The entry has
@@ -233,8 +234,8 @@ pub enum ChainError {
     /// branch.
     #[error("a different entry with this number was accepted before")]
     Fork,
-    /// The entry before it may be on another branch. For the first entry of a log, the hash
-    /// must be all zeros, so a first entry with this error can never be accepted.
+    /// The entry before it may be on another branch. The number 1 and a hash of zeros are only
+    /// right together, so an entry with just one of them can never be accepted.
     #[error("the entry names a different previous entry")]
     BadPrevHash,
     /// Not a failure by itself: an old entry may simply arrive again. Its hash is no

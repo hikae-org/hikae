@@ -17,11 +17,14 @@
 //!    it does not count, it is kept but not applied, because such `deps` may still arrive.
 //!    `proto/entry.proto` has all rules about the ends of logs. No code applies them yet.
 //! 4. The place of the entry is checked against the entry that its `prev_hash` names. An
-//!    entry in a wrong place is not accepted: for all other rules it does not exist. A fork
-//!    is not an error: a log can have several branches, and all of them count.
-//!    [`ChainVerifier::accept`] does this check for one branch of each log. It refuses the
-//!    entries of all other branches, even if nothing is wrong with them. The caller must not
-//!    take that for a fault of the entry or of its author.
+//!    entry in a wrong place is not accepted: for all other rules it does not exist. It stops
+//!    nothing, and there is no need to keep it. The user is told. A fork is not an error: a
+//!    log can have several branches, and all of them count. But no checkpoint is made and
+//!    nothing is cleaned up until the log is closed. [`ChainVerifier::accept`] does this
+//!    check for one branch of each log. It refuses the entries of all other branches, even if
+//!    nothing is wrong with them. The caller must not take that for a fault of the entry or
+//!    of its author. It also does not notice that the previous hash is the one of an entry in
+//!    another log. The answer is then the same as for a missing entry or another branch.
 //! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
 //!    the entry waits, and so do the later entries of its branch.
 //!

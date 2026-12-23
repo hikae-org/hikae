@@ -85,10 +85,15 @@
 //   parameter. The public key comes from the list of devices of the group.
 //
 // An entry is authentic only if both signatures are valid. A device with a weak key is
-// never added to the group. A key is weak if it is an Ed25519 key whose y is not below
-// 2^255 - 19 or that is one of the points of small order, or an ML-DSA-65 key whose bytes
-// after the first 32 are all zero. Other device IDs, as in `deps` and `storage_node`, are
-// checked only for their length.
+// never added to the group. An ML-DSA-65 key is weak if its bytes after the first 32 are
+// all zero. An Ed25519 key is weak in any of these cases:
+//
+// - Its y is not below 2^255 - 19.
+// - It is one of the points of small order.
+// - Its y is 1 or 2^255 - 20 and its sign bit is 1. At these two y, x is 0, so RFC 8032
+//   does not decode such a key at all, and it is not one of the points above.
+//
+// Other device IDs, as in `deps` and `storage_node`, are checked only for their length.
 //
 // Encryption. The cipher is XChaCha20-Poly1305 with the folder key, the nonce of the
 // entry and the bytes of the header field, exactly as received, as associated data.
@@ -136,16 +141,20 @@
 //     A blind node does not know the ends of logs. It keeps all entries of removed devices.
 //  5. Check the place of the entry in its log. It comes after the entry whose hash is its
 //     prev_hash, and only that one matters here:
+//     - The first entry of a log has the number 1 and 32 zero bytes as its prev_hash. An
+//       entry with only one of the two is in a wrong place, and there is nothing to wait for.
 //     - The entry before it is in the same log, and the number is one more than its number.
-//       The first entry of a log has the number 1 and 32 zero bytes as its prev_hash.
+//       A prev_hash that names an accepted entry of another log is wrong too, not missing.
 //     - The epoch is not lower than the one of the entry before it. Epochs are compared by
 //       number and then by hash, byte by byte from the first.
-//     If the entry before it is missing, keep the entry and wait.
+//     If the entry before it is not accepted yet, keep the entry and wait.
 //     An entry with the hash of an accepted one is a repeat and changes nothing, even if its
 //     signatures are different.
 //     An entry that passes is accepted. It stays in the log, whatever the next steps say.
-//     An entry in a wrong place is not accepted: for all other rules it does not exist. The
-//     user is told. A blind node does the same check, so it has the same entries.
+//     An entry in a wrong place is not accepted: for all other rules it does not exist. It
+//     stops nothing and does not hold back cleaning up. There is no need to keep it or to
+//     ask for it again. The user is told. A blind node does the same check, so it has the
+//     same entries.
 //  6. Find the epoch secret whose number and epoch hash are the ones in the header. If
 //     it is not known yet, keep the entry and wait.
 //  7. Decrypt, remove the padding, read EntryBody, and check that `deps` does not name
@@ -164,9 +173,10 @@
 //
 // The order matters. An error in steps 1 to 3 says nothing about the device in the
 // header, because anyone can write any bytes. Such an entry is dropped. An error in step
-// 5 or 7 is the fault of the author. An entry that fails in step 7 is in the log already,
-// and a blind node cannot notice the error. The entry is not skipped, because that would
-// make devices disagree. Its branch of the log stops, but the folder does not:
+// 5 or 7 is the fault of the author. After an error in step 5, the entry is not in the log
+// and stops nothing. An entry that fails in step 7 is in the log already, and a blind node
+// cannot notice the error. Such an entry is not skipped, because that would make devices
+// disagree. Its branch of the log stops, but the folder does not:
 //
 // - The entry, the later ones in its branch and all entries that depend on them are not
 //   applied.
@@ -180,9 +190,9 @@
 //
 // Two different entries of one log with the same prev_hash are a fork. A device that was
 // restored from a backup can make one by mistake. A fork is not an error: the log splits
-// into branches, and each of them goes on like a log of its own. All branches count,
-// unless the author is removed. Changes on different branches are treated as made at the
-// same time. Keep all branches and send them to others.
+// into branches, and each of them goes on like a log of its own. All branches count. If the
+// author is removed, see "Ends of logs". Changes on different branches are treated as made
+// at the same time. Keep all branches and send them to others.
 //
 // An author that finds a fork in its own log goes on in a new incarnation. There it can
 // name the last entries of all branches in `deps`.
@@ -193,13 +203,15 @@
 //
 // ENDS OF LOGS
 //
-// The records that end a log are only a draft, and no code here applies them yet.
+// The records that close a log are only a draft, and no code here applies them yet.
 //
-// CloseLog ends one log, and RemoveMember ends all logs of a device. Both name entries by
-// their number and hash. RemoveMember names the last applied entry of every branch, so a
-// log can be there several times. A log that it does not name ends before its first
-// entry. A record is here if all entries that it names in this log are accepted here,
-// readable or not. A record that ends the log before its first entry is always here.
+// CloseLog closes one log and names one entry of it. RemoveMember closes all logs of a
+// device and names the last applied entry of every branch, so a log can be there several
+// times. A log that it does not name ends before its first entry. Entries are named by
+// their number and hash.
+//
+// A record is here if all entries that it names in this log are accepted here, readable or
+// not. A record that ends the log before its first entry is always here.
 //
 // Which entries count:
 //
@@ -212,7 +224,8 @@
 //   accepted entry of a device that is not removed vouches for the entries in its `deps`
 //   and for those before them, if it and all entries before it are readable. It does so
 //   even while it waits. Entries of a removed device never vouch, not even those that
-//   count. So one pass over all other entries finds everything that is vouched for.
+//   count. So one pass over the entries of devices that are not removed finds everything
+//   that is vouched for.
 //
 // Keep the entries of a removed device that do not count and send them to others, because
 // an entry that vouches for them can still arrive. A device may limit the space for them.
@@ -228,7 +241,9 @@
 // log has stopped or is closed, it writes them in a new incarnation. If there is no epoch
 // that it can write in, it waits for one. After the last of these entries it computes the
 // folder again, and only then it changes files. So the applied changes stay in force on
-// all devices.
+// all devices. This is the same for a device that only sends or only receives changes in
+// this folder: an entry is applied once it is part of the state that the device keeps, even
+// if no file changes.
 //
 // The device may first wait for the entries that the record names, but until then it
 // changes no files. It looks for such entries again after every removal, when entries
@@ -242,23 +257,26 @@
 // How to close a log:
 //
 // - If a branch has stopped, at the entry before the bad one.
-// - If an entry is lost for good, close the log that it belongs to, not the log that
-//   waits for it.
+// - If an entry is lost for good, at the last entry before it. This is about the log that
+//   the lost entry belongs to, not the log that waits for it.
 // - After a fork, at an entry of any branch.
 //
 // A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
-// then on, it does not stop checkpoints and cleaning up, and the user does not see its bad
-// or lost entries as errors any more.
+// then on, it does not hold back checkpoints and cleaning up. The user does not see its bad
+// entries, unknown operations and lost earlier entries as errors any more, but can restore
+// the changes. An entry that waits for its `deps` or for an epoch secret is shown as
+// before.
 //
 // What else is different after a removal:
 //
-// - An entry that does not count and that no member has applied stays without effect. The
-//   user is told and can restore its changes.
+// - An entry that does not count and that this device has not applied stays without effect.
+//   The user is told and can restore its changes.
 // - A Delete of the removed device has an effect only if at least one RemoveMember record
-//   covers its entry. While none of these records is here, it is enough that the number
-//   of the entry is lower than the number of a named entry of this log that is missing.
-//   Otherwise the Delete has no effect, even if another entry vouches for its entry. The
-//   user is told. If the user confirms the deletion, a device writes its own Delete.
+//   covers its entry. While no RemoveMember record is here for this log, it is enough that
+//   the number of the entry is lower than the number of an entry of this log that such a
+//   record names and that is missing. CloseLog does not matter for any of this. Otherwise
+//   the Delete has no effect, even if another entry vouches for its entry. The user is told.
+//   If the user confirms the deletion, a device writes its own Delete.
 //
 // Once a RemoveMember record is here, nothing in the log of the removed device can make
 // other logs wait, not even an unknown operation.
@@ -398,7 +416,9 @@ message PackRetired {
   bytes pack_id = 2; // 32 bytes, required
 }
 
-// The author has applied everything that its log and all `deps` in it cover.
+// The author has applied its own branch of the log up to this entry, every entry that this
+// branch names in `deps`, and all entries before those, found through prev_hash. This says
+// nothing about other branches.
 message Ack {
   // Hash of the state of the group that the author knows, 32 bytes, required. How it is
   // computed is not defined yet. Readers check only the length.
