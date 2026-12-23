@@ -295,6 +295,10 @@
 // arrives, because otherwise a thief could hold back cleaning up forever. A damaged entry does not
 // do this at all, because nobody will ever read it.
 //
+// This time limit also applies if such an entry waits for the entry before it, because a thief
+// could have made up a name for that one. There is no limit if all RemoveMember records about the
+// device cover the entry, or if another entry vouches for it.
+//
 // What else is different after a removal:
 //
 // - An entry that does not count and that this device has not applied stays without effect.
