@@ -131,11 +131,34 @@ fn a_number_of_fixed_length_changes() {
     let ack = Op::Ack {
         group: Hash32([5; 32]),
     };
-    // Another log of the same device, which takes a new incarnation in a copy of `head`.
     assert!(reaches(
         &body(vec![head], ack),
         |bytes| decode_body(bytes).is_ok(),
-        |bytes| decode_body(bytes).is_ok_and(|body| body.deps.len() >= 2),
+        |bytes| {
+            let deps = decode_body(bytes).map_or(vec![], |body| body.deps);
+            deps.iter().any(|dep| dep.entry.incarnation != 7)
+        },
+    ));
+}
+
+/// The hash tells the entries in `deps` apart, so a copy with another number is refused.
+#[test]
+fn a_log_gets_a_second_branch() {
+    let head = LogHead {
+        entry: FIRST,
+        hash: Hash32([4; 32]),
+    };
+    let ack = Op::Ack {
+        group: Hash32([5; 32]),
+    };
+    assert!(reaches(
+        &body(vec![head], ack),
+        |bytes| decode_body(bytes).is_ok(),
+        |bytes| {
+            let deps = decode_body(bytes).map_or(vec![], |body| body.deps);
+            let of_one_log = |dep: &&LogHead| dep.entry.log() == FIRST.log();
+            deps.iter().filter(of_one_log).count() >= 2
+        },
     ));
 }
 

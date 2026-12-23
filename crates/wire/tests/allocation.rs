@@ -199,15 +199,15 @@ fn limits_checked_before_allocation() {
 
     // Lists without a count limit are held down by the size of the body.
     let dep = |index: u32| {
-        let mut device = [1; 32];
-        device[..4].copy_from_slice(&index.to_le_bytes());
+        let mut hash = [2; 32];
+        hash[..4].copy_from_slice(&index.to_le_bytes());
         LogHead {
             entry: EntryRef {
-                device: DeviceId(device),
+                device: DeviceId([1; 32]),
                 incarnation: 1,
                 seq: 1,
             },
-            hash: Hash32([2; 32]),
+            hash: Hash32(hash),
         }
     };
     let mut full = EntryBody {

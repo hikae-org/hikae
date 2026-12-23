@@ -572,20 +572,45 @@ fn lists_name_each_item_once() {
         false => Err(WireError::DuplicateItem(name)),
     };
 
-    // One log is a device with an incarnation, whatever the number of the entry.
-    let logs = [
-        (vec![entry(1, 1, 5), entry(1, 1, 3)], false),
-        (vec![entry(1, 1, 3), entry(1, 1, 3)], false),
-        (vec![entry(1, 1, 5), entry(2, 1, 5), entry(1, 1, 6)], false),
-        (vec![entry(2, 1, 5), entry(1, 2, 5), entry(1, 1, 5)], true),
+    // An entry is known by its hash. The rest of the item does not make it another entry.
+    let heads = [
+        (vec![(entry(1, 1, 3), 7), (entry(1, 1, 3), 7)], false),
+        (vec![(entry(1, 1, 3), 7), (entry(1, 1, 5), 7)], false),
+        (vec![(entry(1, 1, 3), 7), (entry(1, 2, 3), 7)], false),
+        (vec![(entry(1, 1, 3), 7), (entry(2, 1, 3), 7)], false),
+        (
+            vec![
+                (entry(1, 1, 3), 7),
+                (entry(1, 1, 3), 8),
+                (entry(2, 9, 4), 7),
+            ],
+            false,
+        ),
+        // After a fork, one log has several last entries.
+        (vec![(entry(1, 1, 3), 7), (entry(1, 1, 3), 8)], true),
+        (
+            vec![
+                (entry(1, 1, 5), 9),
+                (entry(1, 1, 3), 7),
+                (entry(1, 1, 4), 8),
+            ],
+            true,
+        ),
+        (
+            vec![
+                (entry(2, 1, 5), 9),
+                (entry(1, 2, 5), 7),
+                (entry(1, 1, 5), 8),
+            ],
+            true,
+        ),
     ];
-    for (list, distinct) in logs {
-        // A different hash does not make it a different log.
-        let head = |(i, entry)| LogHead {
+    for (list, distinct) in heads {
+        let head = |(entry, hash)| LogHead {
             entry,
-            hash: Hash32([i as u8; 32]),
+            hash: Hash32([hash; 32]),
         };
-        let deps = list.into_iter().enumerate().map(head).collect();
+        let deps = list.into_iter().map(head).collect();
         check(body(deps, vec![]), expected("deps", distinct));
     }
 
@@ -1298,11 +1323,13 @@ fn distinct<T, K: Ord>(mut list: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
 }
 
 fn any_deps() -> impl Strategy<Value = Vec<LogHead>> {
-    let head = (any_entry_ref(), any::<[u8; 32]>()).prop_map(|(entry, hash)| LogHead {
+    // A few hashes repeat, and several entries of one log are common.
+    let hash = prop_oneof![any::<[u8; 32]>(), (0..9u8).prop_map(|byte| [byte; 32])];
+    let head = (any_entry_ref(), hash).prop_map(|(entry, hash)| LogHead {
         entry,
         hash: Hash32(hash),
     });
-    vec(head, 0..8).prop_map(|list| distinct(list, |head| head.entry.log()))
+    vec(head, 0..8).prop_map(|list| distinct(list, |head| head.hash))
 }
 
 fn any_versions(min: usize) -> impl Strategy<Value = Vec<VersionId>> {

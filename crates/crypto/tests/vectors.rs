@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
@@ -199,7 +199,6 @@ fn crypto_error(error: CryptoError) -> String {
 fn chain_error(error: ChainError) -> &'static str {
     match error {
         ChainError::Gap => "gap",
-        ChainError::Fork => "fork",
         ChainError::BadPrevHash => "previous hash",
         ChainError::OlderEpoch => "older epoch",
         other => panic!("no words for {other:?}"),
@@ -396,6 +395,45 @@ fn unusual_entries_are_accepted() {
         assert_eq!(body, expected, "{name}");
         assert!(body.is_ok(), "{name}");
     }
+}
+
+/// The place of an entry depends only on the entry that its `prev_hash` names. A
+/// [`ChainVerifier`] follows one branch, so each branch gets its own here.
+#[test]
+fn entries_of_other_branches_are_right() {
+    let first_branch = list("entries");
+    let vectors = list("other_branches");
+    let hash = |vector: &Value| Hash32(array(&vector["hash"]));
+    let all: BTreeMap<_, _> = first_branch
+        .iter()
+        .chain(vectors)
+        .map(|vector| (hash(vector), vector))
+        .collect();
+    let mut continued = 0;
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        let mut branch = vec![vector];
+        while let Some(before) = all.get(&header(branch.last().unwrap()).prev_hash) {
+            branch.push(before);
+        }
+        let mut chain = ChainVerifier::default();
+        for vector in branch.iter().rev() {
+            let entry = verify_entry(&AUTHOR.public, assembled(vector)).unwrap();
+            assert_eq!(chain.accept(&entry), Ok(entry.hash()), "{name}");
+            let body = open_entry(&key(vector), &entry);
+            let expected = decode_body(&body_bytes(vector)).map_err(CryptoError::Body);
+            assert_eq!(body, expected, "{name}");
+        }
+
+        // The number belongs to another entry of the first branch.
+        let taken = &first_branch[number(&vector["seq"]) as usize - 1];
+        assert_eq!(number(&taken["seq"]), number(&vector["seq"]), "{name}");
+        assert_ne!(hash(taken), hash(vector), "{name}");
+        let before = branch.get(1);
+        continued += usize::from(before.is_some_and(|before| vectors.contains(before)));
+    }
+    assert!(continued > 0, "no branch has a second entry");
+    assert!(vectors.len() > continued);
 }
 
 #[test]

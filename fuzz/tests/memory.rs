@@ -28,7 +28,7 @@ fn first(i: u32) -> EntryRef {
 fn head(i: u32) -> LogHead {
     LogHead {
         entry: first(i),
-        hash: Hash32([5; 32]),
+        hash: Hash32(id(i)),
     }
 }
 
