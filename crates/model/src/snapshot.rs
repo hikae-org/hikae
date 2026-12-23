@@ -10,6 +10,9 @@
 //!   before it acts. Only then do its operations change the folder.
 //! - An entry *covers* itself, the entries before it, all entries that it or those name in
 //!   `deps`, and the entries before these. The `deps` of other logs do not add anything.
+//! - The author of an entry *had seen* what the entry covers. For `base`, `Pin` and `Unpin`,
+//!   this includes the entries that stand in for a named entry that does not act, even those
+//!   that are left out of the logical time because of a circle.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -204,11 +207,12 @@ pub enum Notice {
     /// after the last acting entry or after a missing one. An unreadable entry does not split a
     /// chain, a missing one does.
     ///
-    /// The message ends when the last entry of the chain acts, or when every version of the
-    /// chain that no later operation of the chain closes is there again: the same node has a
+    /// The message ends when the last entry of the chain acts, or when every version that a
+    /// `Put` of the chain makes and no later `Put` or `Delete` of the chain names in `base` is
+    /// there again: the same node has a
     /// version with the same manifest from an acting entry that the entry with the lost version
     /// does not cover. If the chain begins after a missing entry, accepted entries of the log
-    /// with smaller numbers are taken as covered too. If it has no such versions, only the first
+    /// with a smaller number than the entry with the lost version are taken as covered too. If it has no such versions, only the first
     /// case ends the message.
     Recoverable(LogHead),
 }
