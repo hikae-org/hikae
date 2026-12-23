@@ -6,8 +6,8 @@
 //! from a few functions that are written from the specification for such masks, not from the
 //! reference.
 //!
-//! An ignored test either takes minutes or shows a weakness that is still open. To run those that
-//! take minutes: `cargo test --release -p hikae-sim --test cut_rules large -- --ignored`.
+//! The ignored tests take minutes. To run them:
+//! `cargo test --release -p hikae-sim --test cut_rules large -- --ignored`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -469,8 +469,19 @@ impl History {
     /// The entries that an entry of a device that was not removed names, and those before them.
     /// The naming entry and all before it are here and can be read.
     fn vouched_for(&self, here: Set, cuts: &[SmallCut]) -> Set {
+        self.vouched_for_by(0..self.logs.len(), here, cuts)
+    }
+
+    /// The same for the entries of some logs only.
+    fn vouched_for_by(
+        &self,
+        logs: impl Iterator<Item = usize>,
+        here: Set,
+        cuts: &[SmallCut],
+    ) -> Set {
+        let of_logs = logs.fold(0, |set, log| set | self.of_log(log));
         let accepted = self.accepted(here);
-        let vouching = members(accepted).filter(|entry| {
+        let vouching = members(accepted & of_logs).filter(|entry| {
             !self.is_removed(self.items[*entry].log, cuts)
                 && self.branch(*entry) & !self.readable == 0
         });
@@ -1170,9 +1181,10 @@ fn check_arrivals(table: &Table) {
 /// If the author of an entry had seen another one and both act, the entry has a larger time. This
 /// has to hold although only names are left of what is missing.
 ///
-/// The only exception is a circle: the entry, or one before it on its branch, named the other one,
-/// and links lead back from there. See [`later_entry_has_a_later_time_in_a_circle`]. Without a
-/// fork, there are no circles.
+/// The only exception is a circle: links and replacements lead from the seen entry to the one that
+/// named it. That is the later entry or one before it on its branch. If several of them named it,
+/// they are all in the circle. See [`later_entry_has_a_later_time_in_a_circle`]. Without a fork,
+/// there are no circles at all.
 #[test]
 fn later_entry_has_a_later_time() {
     small(&[X, B], 5).each_in_parallel(|items| {
@@ -1198,6 +1210,9 @@ fn check_times(table: &Table) {
     let has_fork = history.has_fork();
     for (here, state) in table.each() {
         let (times, reached) = history.times(state.acting);
+        let mut acting = members(state.acting);
+        let has_circle = acting.any(|entry| has(reached[&entry], entry));
+        assert!(has_fork || !has_circle, "{}", table.describe(here));
         for entry in members(state.acting) {
             let what = || format!("#{entry} {}", table.describe(here));
             assert_eq!(state.time(entry), times[&entry], "{}", what());
@@ -1208,7 +1223,6 @@ fn check_times(table: &Table) {
                     .filter(|by| has(history.branches(history.items[*by].deps), seen));
                 let is_in_a_circle =
                     !has(branch, seen) && named_by.all(|by| has(reached[&seen], by));
-                assert!(has_fork || !is_in_a_circle, "{}", what());
                 assert!(
                     is_in_a_circle || state.time(entry) > state.time(seen),
                     "it is not later than #{seen}, {}",
@@ -1243,43 +1257,66 @@ fn circle_with_one_replacement() -> Vec<Item> {
     ])
 }
 
-/// Y:1a, Y:2a, X:1 names Y:2a, X:2, B:1 names X:2, Y:1b names B:1. Y:1a, Y:2a and X:2 are missing.
-/// X:1 and B:1 rename the same file.
+/// The scenario `circle_can_hide_who_was_later`: A:1, Y:1a, Y:2a, X:1 names Y:2a, X:2, B:1 names
+/// X:2, Y:1b names B:1. X:1, B:1 and Y:1b name A:1 too. Y:1a and Y:2a are missing. X:1 and B:1
+/// rename the file of A:1.
 ///
-/// B had seen X:1, so B:1 is later. But Y:1b takes the place of Y:2a, and X:1 takes the place of
-/// X:2. Together with the real link from Y:1b to B:1, this is a circle, so both replacements are
-/// left out. Nothing says any more that B:1 is later, and the older name wins.
+/// B had seen X:1, so B:1 is later. But without X:2, Y:1b takes the place of Y:2a, and X:1 takes
+/// the place of X:2. Together with the real link from Y:1b to B:1, this is a circle, so both
+/// replacements are left out. Nothing says any more that B:1 is later, and the older name wins.
+/// Once X:2 arrives, the order is right.
 ///
-/// This takes a device that goes on with one branch after it has seen the other one, as a thief
-/// can, and entries that are missing in two closed logs. From what has arrived, nobody can tell
-/// which of the two replacements is wrong: X:2 could also follow another first entry of X that is
-/// missing, and Y:2 could follow Y:1b. Then X:1 would be the later one.
+/// No rule can do better with what has arrived. In another history, X:2 follows an X:1b that is
+/// missing, and Y:2 follows Y:1b. The same four entries arrive and name the same places. But X:1
+/// comes after Y:1b, and Y:1b after B:1, so there the name from X:1 is the right one.
 #[test]
-#[ignore = "open: missing entries of two logs can make a circle that hides who was later"]
 fn later_entry_has_a_later_time_in_a_circle() {
     let list = items(&[
         (0, None, &[]),
-        (0, Some(0), &[]),
-        (1, None, &[1]),
-        (1, Some(2), &[]),
-        (2, None, &[3]),
-        (0, None, &[4]),
+        (1, None, &[]),
+        (1, Some(1), &[]),
+        (2, None, &[0, 2]),
+        (2, Some(3), &[]),
+        (3, None, &[0, 4]),
+        (1, None, &[0, 5]),
     ]);
-    let history = History::new(&[Y, X, B], &list, |entry| {
-        let mut ops = own_files(entry);
+    let [a1, x1, x2, b1, y1] = [0, 3, 4, 5, 6];
+    let history = History::new(&[A, Y, X, B], &list, |entry| {
+        let mut ops = vec![create(own(entry), ROOT, &format!("{entry}.txt"))];
+        ops.extend(own_files(entry));
         match entry {
-            2 => ops.push(rename(F, ROOT, "older")),
-            4 => ops.push(rename(F, ROOT, "newer")),
+            0 => ops.extend([create(F, ROOT, "a.txt"), put(F, &[], 1)]),
+            3 => ops.push(rename(F, ROOT, "old.txt")),
+            5 => ops.push(rename(F, ROOT, "new.txt")),
             _ => {}
         }
         ops
     });
-    let state = history.state(one(2) | one(4) | one(5), &history.all_closed());
-    assert_eq!(state.acting, one(2) | one(4) | one(5));
-    assert!(has(saw(&history.items, 4), 2));
-    let place = state.snapshot.nodes[&F].place.as_ref();
-    assert_eq!(place.map(|(_, name)| &name[..]), Some("newer"));
-    assert!(state.time(4) > state.time(2));
+    assert!(has(saw(&history.items, b1), x1));
+    let cuts = [history.closing(2, Some(x1)), history.closing(1, Some(y1))];
+
+    let without = one(a1) | one(x1) | one(b1) | one(y1);
+    for (here, times, name) in [
+        (without, vec![(a1, 1), (x1, 2), (b1, 2), (y1, 3)], "old.txt"),
+        (
+            without | one(x2),
+            vec![(a1, 1), (x1, 2), (x2, 3), (b1, 4), (y1, 5)],
+            "new.txt",
+        ),
+    ] {
+        let state = history.state(here, &cuts);
+        assert_eq!(state.acting, here);
+        for (entry, time) in times {
+            assert_eq!(state.time(entry), time, "#{entry}");
+        }
+        let place = state.snapshot.nodes[&F].place.as_ref();
+        assert_eq!(place.map(|(_, name)| &name[..]), Some(name));
+        assert!(!state.is_waiting());
+        assert_eq!(state.snapshot.notices, BTreeSet::new());
+        for order in permutations(&history.receive(here, &cuts)) {
+            assert_eq!(run(&order), state.snapshot);
+        }
+    }
 }
 
 /// Names of missing entries can lead from one branch of a fork to the other and back. The times are
@@ -1424,6 +1461,9 @@ fn check_versions(history: &History, state: &State, here: Set, cuts: &[SmallCut]
 
 // Devices that exchange what they have
 
+/// The devices of the thief. All others are honest.
+const STOLEN: [DeviceId; 2] = [X.0, Y.0];
+
 /// An honest device. It sees only what it has received.
 #[derive(Clone)]
 struct Device {
@@ -1439,6 +1479,10 @@ struct Device {
     /// Those that have acted while no removal that the device knew left them out, also before it
     /// was restored.
     applied_unaware: Set,
+    /// Those that have acted although a removal that the device knew left them out, because
+    /// another stolen device had vouched for them, and this one did not know yet that the other
+    /// one is removed. Also before it was restored.
+    applied_through_a_thief: Set,
     vouched: usize,
     /// It wrote an entry that names all that it had to vouch for, and still had to.
     is_unsettled: bool,
@@ -1467,6 +1511,7 @@ impl World {
             cuts: Vec::new(),
             applied: 0,
             applied_unaware: 0,
+            applied_through_a_thief: 0,
             vouched: 0,
             is_unsettled: false,
         };
@@ -1498,10 +1543,17 @@ impl World {
     fn receive(&mut self, device: usize, input: Input) {
         self.devices[device].got.push(input);
         let acting = self.acting(device);
+        let history = &self.history;
         let receiver = &mut self.devices[device];
-        let kept = self.history.kept_by_removals(receiver.here, &receiver.cuts);
+        let kept = history.kept_by_removals(receiver.here, &receiver.cuts);
         receiver.applied |= acting;
         receiver.applied_unaware |= acting & kept;
+        for thief in STOLEN {
+            let logs = (0..history.logs.len()).filter(|log| history.logs[*log].0 == thief);
+            let vouched = history.vouched_for_by(logs, receiver.here, &receiver.cuts);
+            let of_others = !history.of_device(thief);
+            receiver.applied_through_a_thief |= acting & !kept & vouched & of_others;
+        }
     }
 
     fn give(&mut self, device: usize, entries: Set) {
@@ -1661,6 +1713,40 @@ impl World {
         let Device { here, .. } = self.devices[device];
         self.acting(device) & !self.history.kept_by_removals(here, &self.cuts)
     }
+
+    /// What some honest device has applied in this way. Nobody can do this for its own entries. A
+    /// device that a bad administrator has removed is still honest.
+    fn applied(&self, how: impl Fn(&Device) -> Set) -> Set {
+        (0..self.devices.len()).fold(0, |set, device| {
+            let own = self.history.of_device(self.device_id(device));
+            set | how(&self.devices[device]) & !own
+        })
+    }
+
+    /// What acts for none of the three reasons:
+    ///
+    /// 1. All removals of its device cover it.
+    /// 2. An honest device has applied it while no removal that this device knew left it out.
+    /// 3. Another stolen device has vouched for it, and an honest one has applied it before it
+    ///    knew of the removal of the other one.
+    fn imposed(&self, device: usize) -> Set {
+        self.brought_in(device)
+            & !self.applied(|honest| honest.applied_unaware)
+            & !self.applied(|honest| honest.applied_through_a_thief)
+    }
+
+    fn check_nothing_is_imposed(&self) {
+        for device in self.honest() {
+            assert_eq!(self.imposed(device), 0, "{}", self.describe());
+        }
+    }
+
+    /// Only a second stolen device can give the third reason. With one, the first two are enough.
+    fn check_one_thief(&self) {
+        self.check_nothing_is_imposed();
+        let through_a_thief = self.applied(|honest| honest.applied_through_a_thief);
+        assert_eq!(through_a_thief, 0, "{}", self.describe());
+    }
 }
 
 /// The two logs of the stolen device, then those of the honest ones.
@@ -1749,63 +1835,86 @@ static RAIDS: LazyLock<Vec<(World, bool)>> = LazyLock::new(|| {
 
 // The thief and the bad administrator
 
-/// An entry of a stolen device acts only if all removals cover it, or if an honest device has
-/// applied it before it knew of the removal that leaves it out.
+/// An entry of the stolen device acts only if all removals cover it, or if an honest device has
+/// applied it while no removal that this device knew left it out.
 #[test]
 fn thief_imposes_nothing() {
     for (world, _) in RAIDS.iter() {
-        check_thief(world);
+        world.check_one_thief();
     }
 }
 
-fn check_thief(world: &World) {
-    let applied = world
-        .honest()
-        .fold(0, |set, device| set | world.devices[device].applied_unaware);
-    for device in world.honest() {
-        let imposed = world.brought_in(device) & !applied;
-        assert_eq!(imposed, 0, "{}", world.describe());
-    }
-}
-
-/// X was removed before anybody had its entry. But another stolen device vouches for the entry, so
-/// B applies it. Then the other device is removed too, and B has to vouch for what it has applied.
+/// The scenario `removed_voucher_is_replaced_by_another`, step by step. X was removed before
+/// anybody had its entry. But another stolen device vouches for the entry, so B applies it. Then
+/// the other device is removed too. Its entry does not vouch any more, but B has to vouch for what
+/// it has applied, and the entry of X stays.
 ///
 /// This cannot change without losing data somewhere else: if Y is honest and X:1 was its only copy
 /// of some work, B receives exactly the same.
 #[test]
-#[ignore = "open: a second stolen device brings in entries of the first one, and they stay"]
-fn second_stolen_device_imposes_nothing() {
-    let list = items(&[(0, None, &[]), (1, None, &[0])]);
-    let mut world = World::new(&[X, Y, A, B], &list, &[2, 3]);
-    let removal = world.remove(0, X.0);
-    world.give_cut(1, &removal);
-    world.give(1, one(0) | one(1));
-    world.remove(0, Y.0);
+fn second_stolen_device_brings_in_an_entry() {
+    let [x1, y1] = [0, 1];
+    let list = items(&[(0, None, &[]), (1, None, &[x1])]);
+    let mut world = World::new(&[X, Y, A, B, C], &list, &[2, 3, 4]);
+    let first = world.remove(0, X.0);
+    world.give_cut(1, &first);
+    world.give(1, one(x1));
+    assert_eq!(world.acting(1), 0);
+    world.give(1, one(y1));
+    assert_eq!(world.acting(1), one(x1) | one(y1));
+
+    // C knows of both removals before it has any entry, so it applies neither.
+    let second = world.remove(0, Y.0);
+    world.give_cut(2, &first);
+    world.give_cut(2, &second);
+    world.give(2, one(x1) | one(y1));
+    assert_eq!(world.acting(2), 0);
+    assert_eq!(world.devices[2].applied, 0);
+
     world.exchange();
-    check_thief(&world);
+    for device in 0..3 {
+        let entries = one(x1) | one(y1);
+        assert_eq!(world.acting(device) & entries, entries);
+    }
+    world.check_nothing_is_imposed();
+    // Y:1 has the second reason, and X:1 has only the third one.
+    assert_eq!(
+        world.applied(|honest| honest.applied_unaware) & 0b11,
+        one(y1)
+    );
+    let through_a_thief = world.applied(|honest| honest.applied_through_a_thief);
+    assert_eq!(through_a_thief, one(x1));
+    world.devices[1].applied_through_a_thief = 0;
+    assert_eq!(world.imposed(1), one(x1));
+
+    // Now B has applied X:1 before any removal, and Y:1 arrives after both. This is too late for
+    // the third reason, and Y:1 itself does not act.
+    let mut world = World::new(&[X, Y, A, B], &list, &[2, 3]);
+    world.give(1, one(x1));
+    for stolen in STOLEN {
+        let removal = world.remove(0, stolen);
+        world.give_cut(1, &removal);
+    }
+    world.give(1, one(y1));
+    assert_eq!(world.acting(1) & 0b11, one(x1));
+    world.check_nothing_is_imposed();
+    assert_eq!(world.applied(|honest| honest.applied_through_a_thief), 0);
 }
 
 /// Two stolen devices, removed one after the other. What gets in although a removal leaves it out
-/// has at least been applied by an honest device, and it stays the same for all.
+/// has one of the three reasons, and it stays the same for all.
 #[test]
 fn two_stolen_devices_bring_in_only_what_was_applied() {
-    const LOGS: &[LogId] = &[X, Y, A, B];
-    each_double_raid(LOGS, 2, |world| {
-        let applied = world
-            .honest()
-            .fold(0, |set, device| set | world.devices[device].applied);
-        for device in world.honest() {
-            assert_eq!(
-                world.brought_in(device) & !applied,
-                0,
-                "{}",
-                world.describe()
-            );
-        }
+    let through_a_thief = AtomicU64::new(0);
+    each_double_raid(&[X, Y, A, B], 2, |world| {
+        world.check_nothing_is_imposed();
         world.check_nothing_applied_is_lost();
         world.check_vouching_has_ended();
+        let unaware = world.applied(|honest| honest.applied_unaware);
+        let needs_the_third = world.brought_in(0) & !unaware != 0;
+        through_a_thief.fetch_add(u64::from(needs_the_third), Ordering::Relaxed);
     });
+    assert!(through_a_thief.into_inner() > 10);
 }
 
 /// B has some entries before the first removal and some more before the second one. A has some
@@ -2159,7 +2268,7 @@ fn restored_device_vouches_again() {
                     world.exchange();
                     world.check_nothing_applied_is_lost();
                     world.check_vouching_has_ended();
-                    check_thief(&world);
+                    world.check_one_thief();
                 }
             }
         }
@@ -2800,6 +2909,7 @@ const LONG: &[LogId] = &[X, X_NEW, Y, A, B, C, (B.0, 2), (C.0, 2)];
 struct Seen {
     vouched: AtomicU64,
     brought_in: AtomicU64,
+    through_a_thief: AtomicU64,
     circles: AtomicU64,
 }
 
@@ -2811,6 +2921,7 @@ fn long_histories() {
     let seen = each_long_history(0..1000);
     assert!(seen.vouched.into_inner() > 100);
     assert!(seen.brought_in.into_inner() > 100);
+    assert!(seen.through_a_thief.into_inner() > 10);
 }
 
 fn each_long_history(seeds: std::ops::Range<u64>) -> Seen {
@@ -2916,9 +3027,7 @@ fn play_long_history(seed: u64, seen: &Seen) {
 
     world.check_nothing_applied_is_lost();
     world.check_vouching_has_ended();
-    let applied = world
-        .honest()
-        .fold(0, |set, device| set | world.devices[device].applied);
+    let unaware = world.applied(|honest| honest.applied_unaware);
     for device in world.honest() {
         let what = || format!("seed {seed} {}", world.describe());
         let Device {
@@ -2930,7 +3039,9 @@ fn play_long_history(seed: u64, seen: &Seen) {
         } = &world.devices[device];
         assert!(!is_unsettled, "{}", what());
         let brought_in = world.brought_in(device);
-        assert_eq!(brought_in & !applied, 0, "{}", what());
+        assert_eq!(world.imposed(device), 0, "{}", what());
+        seen.through_a_thief
+            .fetch_add(u64::from(brought_in & !unaware != 0), Ordering::Relaxed);
         seen.brought_in
             .fetch_add(u64::from(brought_in != 0), Ordering::Relaxed);
         seen.vouched
@@ -3024,7 +3135,7 @@ fn large_raids() {
         let count = AtomicU64::new(0);
         each_raid(entries, devices, |world, _| {
             count.fetch_add(1, Ordering::Relaxed);
-            check_thief(&world);
+            world.check_one_thief();
             world.check_nothing_applied_is_lost();
             world.check_vouching_has_ended();
             for device in 0..devices {
@@ -3053,6 +3164,7 @@ fn large_double_raids() {
     let count = AtomicU64::new(0);
     each_double_raid(LOGS, 3, |world| {
         count.fetch_add(1, Ordering::Relaxed);
+        world.check_nothing_is_imposed();
         world.check_nothing_applied_is_lost();
         world.check_vouching_has_ended();
     });
@@ -3065,9 +3177,11 @@ fn large_number_of_long_histories() {
     let Seen {
         vouched,
         brought_in,
+        through_a_thief,
         circles,
     } = each_long_history(0..1_000_000);
     println!(
-        "{vouched:?} vouched, {brought_in:?} with entries after a removal, {circles:?} circles"
+        "{vouched:?} vouched, {brought_in:?} with entries after a removal, {through_a_thief:?} of \
+         them through a second stolen device, {circles:?} circles"
     );
 }
