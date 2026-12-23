@@ -131,14 +131,21 @@ fn a_number_of_fixed_length_changes() {
     let ack = Op::Ack {
         group: Hash32([5; 32]),
     };
-    assert!(reaches(
-        &body(vec![head], ack),
-        |bytes| decode_body(bytes).is_ok(),
-        |bytes| {
-            let deps = decode_body(bytes).map_or(vec![], |body| body.deps);
-            deps.iter().any(|dep| dep.entry.incarnation != 7)
-        },
-    ));
+    let mut body = body(vec![head], ack);
+    // The last number of an item changes in its copy, so the incarnation goes behind `seq`.
+    let incarnation = [&[0x11][..], &7_u64.to_le_bytes()].concat();
+    let seq = [0x18, 1];
+    let usual = [&incarnation[..], &seq].concat();
+    let place = body.windows(usual.len()).position(|part| part == usual);
+    let place = place.expect("the entry in deps");
+    body[place..][..usual.len()].copy_from_slice(&[&seq[..], &incarnation].concat());
+    assert!(decode_body(&body).is_ok());
+    // One step has to do it. With several, the copy could get another hash first, and then its
+    // incarnation could change like any other field.
+    assert!((0..200_000).any(|seed| {
+        let deps = decode_body(&mutated(&body, seed)).map_or(vec![], |body| body.deps);
+        deps.len() == 2 && deps[0].entry.incarnation != deps[1].entry.incarnation
+    }));
 }
 
 /// The hash tells the entries in `deps` apart, so a copy with another number is refused.

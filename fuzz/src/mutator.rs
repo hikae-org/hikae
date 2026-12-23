@@ -301,14 +301,17 @@ fn edit(
     match random.below(8) {
         // A second item of a list. Mostly it differs from the first, because lists of
         // the format refuse a repeat. Some of them tell their items apart by a number,
-        // others by a hash or an identifier.
+        // others by a hash or an identifier. With both, the copy in `deps` can be an
+        // entry of another log.
         0 => {
             let mut copy = target[index].clone();
-            match random.below(4) {
-                0 | 1 => change_a_number(&mut copy, random),
-                2 => change_bytes(&mut copy, random),
-                _ => false,
-            };
+            let change = random.below(4);
+            if change <= 1 {
+                change_a_number(&mut copy, random);
+            }
+            if (1..=2).contains(&change) {
+                change_bytes(&mut copy, random);
+            }
             target.insert(index, copy);
         }
         1 => {
