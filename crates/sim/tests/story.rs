@@ -470,6 +470,34 @@ fn wrong_number_keeps_the_hash() {
 }
 
 #[test]
+fn cut_can_name_a_wrong_number() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let closing = story.cut_log(X, Some(x1));
+    let removal = story.cut_device(X.0, &[x1, x2]);
+    story.misnumber(closing, x1, 7);
+    story.misnumber(removal, x2, 8);
+    let hash = |step| end(&story, step).hash;
+    let wrong = |seq, step| End {
+        seq,
+        hash: hash(step),
+    };
+    let closed = Cut::Log {
+        log: X,
+        end: Some(wrong(7, x1)),
+    };
+    assert_eq!(cut(&story, closing), closed);
+    let ends = BTreeSet::from([end(&story, x1), wrong(8, x2)]);
+    let removed = Cut::Device {
+        device: X.0,
+        logs: BTreeMap::from([(X.1, ends)]),
+    };
+    assert_eq!(cut(&story, removal), removed);
+    assert!(catch_unwind(AssertUnwindSafe(|| story.misnumber(closing, x2, 1))).is_err());
+}
+
+#[test]
 fn epoch_and_clock_are_set() {
     let epoch = EpochId {
         number: 3,

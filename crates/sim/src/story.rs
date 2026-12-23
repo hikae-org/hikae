@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crypto::{SUITE_V1, entry_hash};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
 use wire::{
-    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, Op, RawEntry,
-    VersionId, decode_body, encode_body, encode_header,
+    DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, NodeId,
+    NodeKind, Op, RawEntry, VersionId, decode_body, encode_body, encode_header,
 };
 
 const FOLDER: FolderId = FolderId([0xf0; 16]);
@@ -46,9 +46,12 @@ pub(crate) struct Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Write(Write),
-    CutLog { log: LogId, at: Option<StepNo> },
-    CutDevice { device: DeviceId, at: Vec<StepNo> },
+    CutLog { log: LogId, at: Option<Named> },
+    CutDevice { device: DeviceId, at: Vec<Named> },
 }
+
+/// An entry, and the number that it is named with if that is not its own.
+type Named = (StepNo, Option<u64>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Write {
@@ -64,8 +67,7 @@ pub(crate) struct Write {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
     Readable {
-        /// Each with the number it is named with, if that is not its own.
-        deps: Vec<(StepNo, Option<u64>)>,
+        deps: Vec<Named>,
         wall_time_ms: i64,
         ops: Vec<Op>,
     },
@@ -128,6 +130,7 @@ impl Story {
         if let Some(at) = at {
             assert_eq!(self.entry(at).log, log, "the entry is in another log");
         }
+        let at = at.map(|at| (at, None));
         self.add(Action::CutLog { log, at })
     }
 
@@ -143,11 +146,11 @@ impl Story {
         }
         self.add(Action::CutDevice {
             device,
-            at: at.to_vec(),
+            at: at.iter().map(|at| (*at, None)).collect(),
         })
     }
 
-    fn add(&mut self, action: Action) -> StepNo {
+    pub(crate) fn add(&mut self, action: Action) -> StepNo {
         self.steps.push(Some(Step {
             action,
             lost: false,
@@ -174,13 +177,19 @@ impl Story {
         }
     }
 
-    /// The entry of `step` names `target` in `deps` with the right hash, but with this number.
+    /// The entry or cut of `step` names `target` with the right hash, but with this number.
     pub fn misnumber(&mut self, step: StepNo, target: StepNo, seq: u64) {
-        let dep = match &mut self.entry_mut(step).body {
-            Body::Readable { deps, .. } => deps.iter_mut().find(|(dep, _)| *dep == target),
-            Body::Unreadable(_) => None,
+        let names = match self.steps[step.0].as_mut().map(|step| &mut step.action) {
+            Some(Action::Write(Write {
+                body: Body::Readable { deps: names, .. },
+                ..
+            })) => &mut names[..],
+            Some(Action::CutDevice { at, .. }) => &mut at[..],
+            Some(Action::CutLog { at, .. }) => at.as_mut_slice(),
+            _ => &mut [],
         };
-        dep.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
+        let name = names.iter_mut().find(|(name, _)| *name == target);
+        name.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
             .1 = Some(seq);
     }
 
@@ -200,50 +209,136 @@ impl Story {
     /// there are none.
     pub fn without(&self, step: StepNo) -> Self {
         let mut story = self.clone();
-        let Some(removed) = story.steps[step.0].take() else {
-            return story;
-        };
-        let before = match removed.action {
-            Action::Write(entry) => entry.prev,
-            Action::CutLog { .. } | Action::CutDevice { .. } => None,
-        };
+        if let Some(removed) = story.steps[step.0].take() {
+            let before = match removed.action {
+                Action::Write(entry) => entry.prev,
+                Action::CutLog { .. } | Action::CutDevice { .. } => None,
+            };
+            story.forget(self, step, None, before);
+        }
+        story
+    }
+
+    /// Takes one operation out of an entry. What names it goes too, as in
+    /// [`without`](Self::without). A `Settle` names entries, so only the removed one changes.
+    pub(crate) fn without_op(&self, step: StepNo, op: u16) -> Self {
+        let mut story = self.clone();
+        story.forget(self, step, Some(op), None);
+        story
+    }
+
+    /// Adds a step that was taken out. So the steps after it keep their numbers, and with them
+    /// their hashes.
+    pub fn skip(&mut self) {
+        self.steps.push(None);
+    }
+
+    /// Forgets a step that is gone, whose place `before` takes, or only one operation of it. `old`
+    /// is the history that still has it.
+    fn forget(&mut self, old: &Self, step: StepNo, gone: Option<u16>, before: Option<StepNo>) {
         // For every step, the new places of its operations.
-        let mut places: Vec<Vec<Option<u16>>> = vec![vec![]; story.steps.len()];
-        for no in 0..story.steps.len() {
-            let Some(Step { action, .. }) = &mut story.steps[no] else {
+        let mut places: Vec<Vec<Option<u16>>> = vec![vec![]; self.steps.len()];
+        for no in 0..self.steps.len() {
+            let Some(Step { action, .. }) = &mut self.steps[no] else {
                 continue;
             };
-            match action {
-                Action::CutLog { at, .. } => *at = at.filter(|at| *at != step),
-                Action::CutDevice { at, .. } => at.retain(|at| *at != step),
-                Action::Write(entry) => {
-                    if entry.prev == Some(step) {
-                        entry.prev = before;
-                    }
-                    if let Body::Readable { deps, ops, .. } = &mut entry.body {
-                        deps.retain(|(dep, _)| *dep != step);
-                        for mut op in std::mem::take(ops) {
-                            let stays = self.settles_without(&mut op, step)
-                                && retain_versions(&mut op, |version| match version {
-                                    VersionId::SameEntry { op } => new_place(&places[no], op)
-                                        .map(|op| VersionId::SameEntry { op }),
-                                    VersionId::OtherEntry { hash, op } => match step_of(hash) {
-                                        None => Some(version),
-                                        Some(target) if target == step => None,
-                                        Some(target) => new_place(&places[target.0], op)
-                                            .map(|op| VersionId::OtherEntry { hash, op }),
-                                    },
-                                });
-                            places[no].push(stays.then_some(ops.len() as u16));
-                            if stays {
-                                ops.push(op);
-                            }
+            if gone.is_none() {
+                match action {
+                    Action::CutLog { at, .. } => *at = at.filter(|(at, _)| *at != step),
+                    Action::CutDevice { at, .. } => at.retain(|(at, _)| *at != step),
+                    Action::Write(entry) => {
+                        if entry.prev == Some(step) {
+                            entry.prev = before;
+                        }
+                        if let Body::Readable { deps, .. } = &mut entry.body {
+                            deps.retain(|(dep, _)| *dep != step);
                         }
                     }
                 }
             }
+            let Action::Write(Write {
+                body: Body::Readable { ops, .. },
+                ..
+            }) = action
+            else {
+                continue;
+            };
+            for mut op in std::mem::take(ops) {
+                let is_gone = no == step.0 && gone == Some(places[no].len() as u16);
+                let stays = !is_gone
+                    && (gone.is_some() || old.settles_without(&mut op, step))
+                    && retain_versions(&mut op, |version| match version {
+                        VersionId::SameEntry { op } => {
+                            new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
+                        }
+                        VersionId::OtherEntry { hash, op } => match step_of(hash) {
+                            None => Some(version),
+                            Some(target) if target == step && gone.is_none() => None,
+                            Some(target) => new_place(&places[target.0], op)
+                                .map(|op| VersionId::OtherEntry { hash, op }),
+                        },
+                    });
+                places[no].push(stays.then_some(ops.len() as u16));
+                if stays {
+                    ops.push(op);
+                }
+            }
         }
-        story
+    }
+
+    /// The same steps without gaps between their numbers. The hashes change with the numbers.
+    pub(crate) fn renumbered(&self) -> Self {
+        let numbers = self.numbers();
+        let new = |step: &StepNo| StepNo(numbers.binary_search(step).expect("the step is there"));
+        let mut steps: Vec<Option<Step>> =
+            self.steps.iter().filter(|s| s.is_some()).cloned().collect();
+        for step in steps.iter_mut().flatten() {
+            match &mut step.action {
+                Action::CutLog { at, .. } => at.iter_mut().for_each(|(at, _)| *at = new(at)),
+                Action::CutDevice { at, .. } => at.iter_mut().for_each(|(at, _)| *at = new(at)),
+                Action::Write(entry) => {
+                    entry.prev = entry.prev.as_ref().map(new);
+                    let Body::Readable { deps, ops, .. } = &mut entry.body else {
+                        continue;
+                    };
+                    deps.iter_mut().for_each(|(dep, _)| *dep = new(dep));
+                    for op in ops {
+                        if let Op::Settle { last, .. } = op
+                            && let Some(step) = step_of(last.hash)
+                        {
+                            *last = head_of(new(&step));
+                        }
+                        retain_versions(op, |old| match old {
+                            VersionId::OtherEntry { hash, op } => {
+                                Some(step_of(hash).map_or(old, |step| version(new(&step), op)))
+                            }
+                            VersionId::SameEntry { .. } => Some(old),
+                        });
+                    }
+                }
+            }
+        }
+        Self { steps }
+    }
+
+    /// All steps that were not taken out.
+    pub fn numbers(&self) -> Vec<StepNo> {
+        let numbers = 0..self.steps.len();
+        numbers
+            .filter(|no| self.steps[*no].is_some())
+            .map(StepNo)
+            .collect()
+    }
+
+    /// Every device about which there is a removal.
+    pub fn removed(&self) -> BTreeSet<DeviceId> {
+        let steps = self.steps.iter().flatten();
+        steps
+            .filter_map(|step| match step.action {
+                Action::CutDevice { device, .. } => Some(device),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Takes `removed` out of the entries that `op` settles. Returns `false` if none is left.
@@ -281,48 +376,51 @@ impl Story {
     /// The input that each step stands for. Lost steps are here too.
     pub fn numbered(&self) -> BTreeMap<StepNo, Input> {
         let mut inputs = BTreeMap::new();
-        for (no, step) in self.steps.iter().enumerate() {
-            let Some(step) = step else { continue };
-            let input = match &step.action {
-                Action::Write(entry) => Input::Entry(build_entry(no, entry, &inputs)),
-                Action::CutLog { log, at } => Input::Cut(Cut::Log {
-                    log: *log,
-                    end: at.map(|at| end_at(&inputs, at)),
-                }),
-                Action::CutDevice { device, at } => {
-                    let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
-                    for at in at {
-                        let (_, incarnation) = self.entry(*at).log;
-                        logs.entry(incarnation)
-                            .or_default()
-                            .insert(end_at(&inputs, *at));
-                    }
-                    Input::Cut(Cut::Device {
-                        device: *device,
-                        logs,
-                    })
-                }
-            };
-            inputs.insert(StepNo(no), input);
+        for step in self.numbers() {
+            inputs.insert(step, self.input(step, &inputs));
         }
         inputs
     }
 
-    fn step(&self, step: StepNo) -> &Step {
+    /// The input of one step. `earlier` has those of all steps before it.
+    pub(crate) fn input(&self, step: StepNo, earlier: &BTreeMap<StepNo, Input>) -> Input {
+        match &self.step(step).action {
+            Action::Write(entry) => Input::Entry(build_entry(step.0, entry, earlier)),
+            Action::CutLog { log, at } => Input::Cut(Cut::Log {
+                log: *log,
+                end: at.map(|at| end_at(earlier, at)),
+            }),
+            Action::CutDevice { device, at } => {
+                let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
+                for at in at {
+                    let (_, incarnation) = self.entry(at.0).log;
+                    logs.entry(incarnation)
+                        .or_default()
+                        .insert(end_at(earlier, *at));
+                }
+                Input::Cut(Cut::Device {
+                    device: *device,
+                    logs,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn step(&self, step: StepNo) -> &Step {
         self.steps
             .get(step.0)
             .and_then(Option::as_ref)
             .unwrap_or_else(|| panic!("{step:?} does not exist"))
     }
 
-    fn entry(&self, step: StepNo) -> &Write {
+    pub(crate) fn entry(&self, step: StepNo) -> &Write {
         match &self.step(step).action {
             Action::Write(entry) => entry,
             other => panic!("{step:?} is not an entry: {other:?}"),
         }
     }
 
-    fn entry_mut(&mut self, step: StepNo) -> &mut Write {
+    pub(crate) fn entry_mut(&mut self, step: StepNo) -> &mut Write {
         match self.steps.get_mut(step.0) {
             Some(Some(Step {
                 action: Action::Write(entry),
@@ -370,8 +468,19 @@ fn head_of(step: StepNo) -> LogHead {
     }
 }
 
+/// The ID of a node, for histories that are made up. A real one is random except for the kind.
+pub const fn node_id(number: u8, kind: NodeKind) -> NodeId {
+    let mut id = [number; 16];
+    id[15] = match kind {
+        NodeKind::File => 1,
+        NodeKind::Dir => 2,
+        NodeKind::Symlink => 3,
+    };
+    NodeId(id)
+}
+
 /// `None` if this is a real hash.
-fn step_of(hash: Hash32) -> Option<StepNo> {
+pub(crate) fn step_of(hash: Hash32) -> Option<StepNo> {
     let number = hash.0.strip_prefix(&STEP_TAG)?;
     let number = u64::from_be_bytes(number.try_into().expect("8 bytes are left"));
     Some(StepNo(number as usize))
@@ -500,10 +609,101 @@ fn built(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> &Entry {
     }
 }
 
-fn end_at(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> End {
+fn end_at(inputs: &BTreeMap<StepNo, Input>, (step, seq): Named) -> End {
     let entry = built(inputs, step);
     End {
-        seq: entry.at.seq,
+        seq: seq.unwrap_or(entry.at.seq),
         hash: entry.hash,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use model::input::{Content, LogId};
+    use wire::{DeviceId, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
+
+    use crate::story::{StepNo, Story, built, head_of, node_id, settle, version};
+
+    const B: LogId = (DeviceId([2; 32]), 1);
+    const X: LogId = (DeviceId([3; 32]), 1);
+    const FILE: NodeId = node_id(1, NodeKind::File);
+
+    fn delete(base: &[VersionId]) -> Op {
+        Op::Delete {
+            node: FILE,
+            base: base.to_vec(),
+        }
+    }
+
+    /// X writes twice. `b1` gets the second of these entries.
+    fn settled(x2: Vec<Op>, b1: impl Fn(StepNo) -> Vec<Op>, b2: Vec<Op>) -> Story {
+        let mut story = Story::default();
+        let first = story.write(X, None, &[], vec![]);
+        let second = story.write(X, Some(first), &[], x2);
+        let b1 = story.write(B, None, &[], b1(second));
+        story.write(B, Some(b1), &[], b2);
+        story.numbered();
+        story
+    }
+
+    /// The entries stay, so they stay settled.
+    #[test]
+    fn settle_stays_without_an_operation() {
+        let [last, b1] = [1, 2].map(StepNo);
+        let all = |last| vec![delete(&[]), settle(last, 2), delete(&[])];
+        let names = |op| vec![delete(&[version(b1, op)])];
+        let story = settled(vec![delete(&[])], all, names(2));
+
+        let without = story.without_op(last, 0);
+        assert_eq!(without, settled(vec![], all, names(2)));
+
+        let before = |last| vec![settle(last, 2), delete(&[])];
+        let without = story.without_op(b1, 0);
+        assert_eq!(without, settled(vec![delete(&[])], before, names(1)));
+
+        let without = story.without_op(b1, 1);
+        let others = |_| vec![delete(&[]), delete(&[])];
+        assert_eq!(without, settled(vec![delete(&[])], others, names(1)));
+    }
+
+    /// A real hash is not the one of a step.
+    #[test]
+    fn settle_follows_the_new_numbers() {
+        let real = LogHead {
+            hash: Hash32([7; 32]),
+            ..head_of(StepNo(0))
+        };
+        let write = |gaps: bool| {
+            let mut story = Story::default();
+            let skip = |story: &mut Story| {
+                if gaps {
+                    story.skip();
+                }
+            };
+            skip(&mut story);
+            let x1 = story.write(X, None, &[], vec![]);
+            skip(&mut story);
+            let x2 = story.write(X, Some(x1), &[], vec![]);
+            let ops = vec![
+                settle(x2, 2),
+                settle(x1, 1),
+                Op::Settle {
+                    last: real,
+                    count: 1,
+                },
+            ];
+            skip(&mut story);
+            let b1 = story.write(B, None, &[], ops);
+            (story, x2, b1)
+        };
+        let (short, x2, b1) = write(false);
+        assert_eq!(write(true).0.renumbered(), short);
+
+        let inputs = short.numbered();
+        let Content::Opened(body) = &built(&inputs, b1).content else {
+            panic!("B:1 is readable");
+        };
+        let last = built(&inputs, x2).head();
+        assert_eq!(body.ops[0], Op::Settle { last, count: 2 });
     }
 }
