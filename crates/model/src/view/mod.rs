@@ -293,6 +293,28 @@ mod tests {
         assert_eq!(names(&state, &[E]), []);
     }
 
+    /// Every entry has a smaller `Create` than those before it. The third one closes a circle, and
+    /// the other folder loses its place. The last one opens the circle again.
+    #[test]
+    fn folder_loses_its_place_and_gets_it_back() {
+        let entries = [
+            (4, create(D, ROOT, "d"), vec![]),
+            (3, create(E, D, "e"), vec![]),
+            (2, create(D, E, "d"), vec![E]),
+            (1, create(D, ROOT, "d"), vec![]),
+        ];
+        let mut state = state([]);
+        for (device, op, expected) in entries {
+            state.insert([entry(device, vec![op])]);
+            assert_eq!(homeless(&state), BTreeSet::from_iter(expected), "{device}");
+            assert_eq!(
+                homeless(&state),
+                without_parent(&state.snapshot()),
+                "{device}"
+            );
+        }
+    }
+
     #[test]
     fn list_of_the_root_does_not_look_into_folders() {
         let mut state = state([vec![create(D, ROOT, "d")]]);

@@ -36,11 +36,12 @@ pub struct Shown {
 /// given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Suffix {
-    /// The node has no parent and is shown in the root.
-    NoParent,
     /// The program keeps its own files under this name. Nobody has a reason to give it to another
-    /// node, so the user has to know.
+    /// node, so the user has to know, and nothing else tells about it.
     ServiceFolder,
+    /// The node has no parent and is shown in the root. There is also a
+    /// [message](crate::snapshot::Notice::NoParent) about it.
+    NoParent,
     /// The file system does not allow the name.
     NotAllowed,
     /// The file system takes the name for the one of another node.
@@ -68,11 +69,9 @@ pub(super) fn arrange(
     for item in &mut items {
         let name = &item.shown.original;
         item.shown.suffix = match item.mark {
-            Mark::Always => Some(Suffix::NoParent),
             Mark::Nameless | Mark::Copy(_) => None,
-            Mark::IfNeeded if in_root && rules.is_service_folder(name) => {
-                Some(Suffix::ServiceFolder)
-            }
+            _ if in_root && rules.is_service_folder(name) => Some(Suffix::ServiceFolder),
+            Mark::Always => Some(Suffix::NoParent),
             Mark::IfNeeded if !rules.allow(name) => Some(Suffix::NotAllowed),
             Mark::IfNeeded if !taken.insert(rules.key(name)) => Some(Suffix::Taken),
             Mark::IfNeeded => {
@@ -540,6 +539,42 @@ mod tests {
                 assert_eq!(names(&children, &rules), [name]);
             }
         }
+    }
+
+    /// Whether the iota below a letter becomes a letter before the accents are put in order or after
+    /// it. APFS takes these names for two, the kernel of Android for one.
+    #[test]
+    fn accents_are_put_in_order_as_the_file_system_does_it() {
+        for (one, other) in [
+            ("\u{1fb3}\u{301}", "\u{3b1}\u{3af}"),
+            ("\u{1fbc}\u{301}", "\u{391}\u{38a}"),
+            ("\u{3b1}\u{345}\u{301}.txt", "\u{3b1}\u{3b9}\u{301}.TXT"),
+        ] {
+            let twins = [file(1, one, 1, &[1]), file(0x1a2b3c4d, other, 2, &[2])];
+            let suffixes = |rules| {
+                let shown = arrange(&twins, false, &rules, &device);
+                shown
+                    .iter()
+                    .filter(|shown| shown.suffix == Some(Suffix::Taken))
+                    .count()
+            };
+            assert_eq!(suffixes(ANDROID), 1, "{one:?}, {other:?}");
+            for rules in [LINUX, MACOS, WINDOWS] {
+                let is_one_name = rules == WINDOWS && other.ends_with("TXT");
+                assert_eq!(
+                    suffixes(rules),
+                    usize::from(is_one_name),
+                    "{one:?}, {other:?}"
+                );
+            }
+        }
+        // Here only APFS takes the names for one: the mark below comes first for it.
+        let twins = [
+            file(1, "\u{3b1}\u{345}\u{323}", 1, &[1]),
+            file(2, "\u{3b1}\u{323}\u{345}", 2, &[2]),
+        ];
+        assert_eq!(names(&twins, &MACOS).concat().matches('~').count(), 1);
+        assert_eq!(names(&twins, &ANDROID).concat().matches('~').count(), 0);
     }
 
     /// The list for the tests is written down by hand, so this shows that no character is missing.
@@ -1117,6 +1152,14 @@ mod tests {
         let same = [file(1, "a", 1, &[1]), file(2, "a", 2, &[2])];
         let shown = arrange(&same, true, &LINUX, &device);
         assert_eq!([shown[0].suffix, shown[1].suffix], [None, taken]);
+        // Nothing else tells about the name. There is a message about the missing parent anyway.
+        let mut homeless = dir(1, ".hikae", 1);
+        homeless.place = Some((SOME_DIR, ".hikae".to_owned()));
+        for rules in ALL {
+            let shown = arrange(&[homeless.clone()], true, &rules, &device);
+            assert_eq!(shown[0].name, ".hikae.~00000001");
+            assert_eq!(shown[0].suffix, Some(Suffix::ServiceFolder));
+        }
         let short = [file(1, "HIKAE~1", 1, &[1])];
         let shown = arrange(&short, true, &WINDOWS, &device);
         assert_eq!(shown[0].suffix, Some(Suffix::ServiceFolder));
@@ -1219,7 +1262,7 @@ mod tests {
     // Random folders
 
     /// Parts of names that some file systems forbid, or take for the same.
-    const PARTS: [&str; 52] = [
+    const PARTS: [&str; 55] = [
         "a",
         "A",
         "s",
@@ -1246,6 +1289,9 @@ mod tests {
         "\u{3b1}\u{345}",
         "\u{1fb3}",
         "\u{323}",
+        "\u{301}",
+        "\u{3b1}",
+        "\u{3af}",
         "😀",
         "👩\u{200d}💻",
         "漢",
@@ -1294,6 +1340,8 @@ mod tests {
             ".hikae",
             ".hi\u{200d}kae",
             "HIKAE~1",
+            "\u{1fb3}\u{301}",
+            "\u{3b1}\u{3af}",
         ];
         let few = select(few.to_vec());
         let name = prop_oneof![9 => few.prop_map(str::to_owned), 6 => short, 1 => long];
@@ -1404,8 +1452,10 @@ mod tests {
             let nfc = ComposingNormalizerBorrowed::new_nfc();
             nfc.normalize(&folded(&nfd.normalize(name))).into_owned()
         } else if *rules == ANDROID {
-            let visible = nfd.normalize(name).replace(is_invisible, "");
-            folded(&visible)
+            // Every character is replaced on its own, and only then the accents are put in order.
+            let each = name.chars().map(|c| folded(&nfd.normalize(&c.to_string())));
+            let all = each.collect::<String>();
+            nfd.normalize(&all).replace(is_invisible, "")
         } else if *rules == WINDOWS {
             folded(name)
         } else {

@@ -15,6 +15,9 @@ pub struct NameRules {
     /// Characters that are not visible do not count: a zero-width space, a soft hyphen, the joiner
     /// inside an emoji. Unicode calls them default ignorable.
     pub ignores_invisible: bool,
+    /// Ignores case before it puts accents in order. So the iota below a letter becomes a letter
+    /// first, and an accent after it belongs to this letter.
+    pub folds_first: bool,
     /// The longest name in UTF-8.
     pub max_bytes: Option<usize>,
     /// The longest name in UTF-16, counted in units of two bytes.
@@ -39,6 +42,7 @@ impl NameRules {
         case_insensitive: false,
         normalization_insensitive: false,
         ignores_invisible: false,
+        folds_first: false,
         max_bytes: Some(255),
         max_utf16: None,
         forbidden: &['\0', '/'],
@@ -52,6 +56,7 @@ impl NameRules {
         case_insensitive: true,
         normalization_insensitive: true,
         ignores_invisible: false,
+        folds_first: false,
         max_bytes: None,
         max_utf16: Some(255),
         forbidden: &['\0', '/'],
@@ -63,6 +68,7 @@ impl NameRules {
         case_insensitive: true,
         normalization_insensitive: true,
         ignores_invisible: true,
+        folds_first: true,
         max_bytes: Some(255),
         max_utf16: None,
         forbidden: FORBIDDEN,
@@ -73,6 +79,7 @@ impl NameRules {
         case_insensitive: true,
         normalization_insensitive: false,
         ignores_invisible: false,
+        folds_first: false,
         max_bytes: None,
         max_utf16: Some(255),
         forbidden: FORBIDDEN,
@@ -83,21 +90,26 @@ impl NameRules {
 impl NameRules {
     /// Two names are the same for the file system if their keys are equal.
     pub(super) fn key(&self, name: &str) -> String {
+        let without_case = |name: &str| CaseMapper::new().fold_string(name).into_owned();
         let mut key = name.to_owned();
+        // The kernel of Linux replaces every character on its own, and only then it puts the accents
+        // in order. It also takes letters apart first, but that gives the same.
+        if self.case_insensitive && self.folds_first {
+            key = without_case(&key);
+        }
         if self.normalization_insensitive {
             let nfd = DecomposingNormalizerBorrowed::new_nfd();
             key = nfd.normalize(&key).into_owned();
         }
-        // The kernel of Linux does this after it has put the accents in order. An invisible
-        // character between two accents still keeps them apart.
+        // An invisible character still keeps the accents around it apart, so it goes after that.
         if self.ignores_invisible {
             let invisible = CodePointSetData::new::<DefaultIgnorableCodePoint>();
             key.retain(|c| !invisible.contains(c));
         }
-        // This comes last: folding turns the iota below a letter into a letter, and then other
-        // marks can no longer be put in order around it.
-        if self.case_insensitive {
-            key = CaseMapper::new().fold_string(&key).into_owned();
+        // APFS puts all accents in order first, also the iota below a letter, which becomes a
+        // letter here.
+        if self.case_insensitive && !self.folds_first {
+            key = without_case(&key);
         }
         key
     }
