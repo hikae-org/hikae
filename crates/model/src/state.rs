@@ -27,6 +27,8 @@ pub struct FolderState {
     /// with the operation that has the name. Refused entries are left out: nobody will ever read
     /// them.
     unknown: BTreeSet<(OpId, OpNo)>,
+    /// The shown nodes without a place, and those in a folder that nothing creates.
+    homeless: BTreeSet<NodeId>,
 }
 
 /// What new entries have changed. If something is named here, the caller has to read it again.
@@ -60,6 +62,7 @@ impl FolderState {
             logs: Logs::default(),
             nodes: Nodes::default(),
             unknown: BTreeSet::new(),
+            homeless: BTreeSet::new(),
         }
     }
 
@@ -93,6 +96,13 @@ impl FolderState {
             self.apply(*entry, &mut nodes);
         }
         self.nodes.settle(&mut nodes);
+        for id in &nodes {
+            if self.is_homeless(*id) {
+                self.homeless.insert(*id);
+            } else {
+                self.homeless.remove(id);
+            }
+        }
         let applied = arrival.applied.iter();
         Changed {
             applied: applied.map(|entry| self.logs.head(*entry)).collect(),
@@ -236,9 +246,6 @@ impl FolderState {
             file: self.logs.op(version).and_then(file_version),
         });
         let created = node.created();
-        let place = created
-            .filter(|_| node.has_place())
-            .and_then(|created| self.logs.op(created));
         node.is_known().then(|| {
             let mut versions: Vec<VersionView> = versions.collect();
             versions.sort_unstable_by_key(|version| Reverse(version.order));
@@ -246,27 +253,63 @@ impl FolderState {
                 id,
                 kind: created.and_then(|_| id.kind()),
                 created: created.map(|created| self.logs.order(created)),
-                place: match place {
-                    Some(Op::Create { parent, name, .. }) => Some((*parent, name.clone())),
-                    _ => None,
-                },
+                place: self
+                    .place(node)
+                    .map(|(parent, name)| (parent, name.to_owned())),
                 versions,
                 shown: node.is_shown(),
             }
         })
     }
 
+    /// Where the node lies.
+    fn place(&self, node: &Node) -> Option<(NodeId, &str)> {
+        self.first_place(node).filter(|_| node.has_place())
+    }
+
+    /// The parent and the name in the smallest `Create`, even if it would close a circle.
+    fn first_place(&self, node: &Node) -> Option<(NodeId, &str)> {
+        match self.logs.op(node.created()?) {
+            Some(Op::Create { parent, name, .. }) => Some((*parent, name)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_created(&self, id: NodeId) -> bool {
+        let node = self.nodes.get(id);
+        id == NodeId::ROOT || node.is_some_and(|node| node.created().is_some())
+    }
+
+    fn is_homeless(&self, id: NodeId) -> bool {
+        let node = self.nodes.get(id).filter(|node| node.is_shown());
+        node.is_some_and(|node| {
+            let place = self.place(node);
+            place.is_none_or(|(parent, _)| !self.is_created(parent))
+        })
+    }
+
+    /// The nodes that are shown in the root because they have no parent. If the `Create` of a node
+    /// would close a circle, its name and parent are in `place` here, but not in
+    /// [`node`](Self::node).
+    pub(crate) fn homeless(&self) -> impl Iterator<Item = NodeView> {
+        self.homeless.iter().filter_map(|id| {
+            let node = self.nodes.get(*id)?;
+            let mut view = self.view(*id, node)?;
+            if view.place.is_none() {
+                let place = self.first_place(node);
+                view.place = place.map(|(parent, name)| (parent, name.to_owned()));
+            }
+            Some(view)
+        })
+    }
+
     fn add_notices(&self, view: &NodeView, notices: &mut BTreeSet<Notice>) {
         if view.shown {
-            let is_created = |id| {
-                let node = self.nodes.get(id);
-                id == NodeId::ROOT || node.is_some_and(|node| node.created().is_some())
-            };
             if view.created.is_none() {
                 notices.insert(Notice::NoCreate(view.id));
             }
             let has_parent = match &view.place {
-                Some((parent, _)) => is_created(*parent),
+                Some((parent, _)) => self.is_created(*parent),
                 // Without a `Create`, no parent was ever named.
                 None => view.created.is_none(),
             };
