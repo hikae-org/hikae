@@ -520,7 +520,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 62] = [
+const NAMES: [&str; 67] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -583,13 +583,19 @@ const NAMES: [&str; 62] = [
     "folder_without_a_create_is_not_a_parent",
     "branch_stays_in_its_log",
     "deletion_before_an_unaccepted_end_counts",
+    "every_create_of_a_folder_is_a_version",
+    "smallest_create_in_a_circle_gives_no_place",
+    "closed_log_shows_every_later_stop",
+    "circle_through_a_folder_without_create_is_skipped",
+    "chain_of_folders_keeps_its_message",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 4] = [
+const TWICE: [&str; 5] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
     "lost_version_has_to_be_named",
+    "closed_log_shows_every_later_stop",
 ];
 
 #[test]
@@ -598,7 +604,7 @@ fn scenarios_are_listed() {
     assert_eq!(names.len(), NAMES.len() + TWICE.len());
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 62);
+    assert_eq!(BTreeSet::from(NAMES).len(), 67);
 }
 
 /// Does not check the rules, only slips of the pen that would make an expected state

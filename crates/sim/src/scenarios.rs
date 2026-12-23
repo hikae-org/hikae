@@ -96,6 +96,12 @@ pub fn all() -> Vec<Scenario> {
         folder_without_a_create_is_not_a_parent(),
         branch_stays_in_its_log(),
         deletion_before_an_unaccepted_end_counts(),
+        every_create_of_a_folder_is_a_version(),
+        smallest_create_in_a_circle_gives_no_place(),
+        closed_log_shows_a_later_unknown_operation(),
+        closed_log_shows_a_later_gap(),
+        circle_through_a_folder_without_create_is_skipped(),
+        chain_of_folders_keeps_its_message(),
     ]
 }
 
@@ -397,6 +403,13 @@ impl Expected {
             shown: true,
         };
         assert!(self.state.nodes.insert(id, node).is_none());
+    }
+
+    /// A shown node that is created without a place.
+    fn without_place(&mut self, id: NodeId, created: (StepNo, u16), versions: &[(StepNo, u16)]) {
+        self.node(id, created, (ROOT, ""), versions);
+        let node = self.state.nodes.get_mut(&id).expect("just added");
+        node.place = None;
     }
 
     /// A shown node that nothing creates.
@@ -1582,17 +1595,17 @@ fn foreign_create_changes_only_the_place() -> Scenario {
     e.done("foreign_create_changes_only_the_place")
 }
 
-/// X is closed at X:1, but X:2 acts too, and X:3 is damaged.
-fn past_the_end() -> (Story, [StepNo; 4]) {
+/// X is closed at X:1, but X:2 acts too, and X:3 is not readable.
+fn past_the_end(content: Content) -> (Story, [StepNo; 4]) {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], file(G, "g.txt", "w1"));
     let x2 = s.write(X, Some(x1), &[], vec![put(G, &[version(x1, 1)], "w2")]);
-    let x3 = s.unreadable(X, Some(x2), Content::Damaged);
+    let x3 = s.unreadable(X, Some(x2), content);
     s.cut_log(X, Some(x1));
     (s, [a1, x1, x2, x3])
 }
 
-/// What both histories have in common.
+/// What the scenarios with an entry past the end have in common.
 fn both_edits_past_the_end(s: &Story, [a1, x1, x2, _]: [StepNo; 4]) -> Expected {
     let mut e = Expected::new(s, &[(a1, 1), (x1, 2), (x2, 3)]);
     e.log(A, &[a1]);
@@ -1604,7 +1617,7 @@ fn both_edits_past_the_end(s: &Story, [a1, x1, x2, _]: [StepNo; 4]) -> Expected 
 
 /// The end of the log says nothing about what comes after X:2, so the damaged entry is shown.
 fn log_that_goes_past_its_end_stops_visibly() -> Scenario {
-    let (s, steps) = past_the_end();
+    let (s, steps) = past_the_end(Content::Damaged);
     let [.., x3] = steps;
 
     let mut e = both_edits_past_the_end(&s, steps);
@@ -1614,7 +1627,7 @@ fn log_that_goes_past_its_end_stops_visibly() -> Scenario {
 
 /// The second end covers X:2.
 fn log_that_is_closed_again_shows_no_stop() -> Scenario {
-    let (mut s, steps) = past_the_end();
+    let (mut s, steps) = past_the_end(Content::Damaged);
     let [_, _, x2, _] = steps;
     s.cut_log(X, Some(x2));
 
@@ -1758,4 +1771,102 @@ fn deletion_before_an_unaccepted_end_counts() -> Scenario {
     let offered = e.head(x3);
     e.notice(Notice::Recoverable(offered));
     e.done("deletion_before_an_unaccepted_end_counts")
+}
+
+/// A:1 gives d its place. C deletes only the version that A:1 made, so the one of B:1 stays.
+fn every_create_of_a_folder_is_a_version() -> Scenario {
+    let mut s = Story::default();
+    let mut ops = file(F, "a.txt", "v1");
+    ops.push(create(D, ROOT, "a"));
+    let a1 = s.write(A, None, &[], ops);
+    let b1 = s.write(B, None, &[], vec![create(D, ROOT, "b")]);
+    let c1 = s.write(C, None, &[a1], vec![delete(D, &[version(a1, 2)])]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 1), (c1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.node(D, (a1, 2), (ROOT, "a"), &[(b1, 0)]);
+    e.done("every_create_of_a_folder_is_a_version")
+}
+
+/// B:1 creates d inside e, which lies in d already. C:1 offers a place in the root, but only the
+/// smallest `Create` counts.
+fn smallest_create_in_a_circle_gives_no_place() -> Scenario {
+    let mut s = Story::default();
+    let a1 = s.write(A, None, &[], vec![create(E, D, "e")]);
+    let b1 = s.write(B, None, &[], vec![create(D, E, "d")]);
+    let c1 = s.write(C, None, &[b1], vec![create(D, ROOT, "d")]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 1), (c1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.folder(E, (a1, 0), (D, "e"));
+    e.without_place(D, (b1, 0), &[(c1, 0), (b1, 0)]);
+    e.notice(Notice::NoParent(D));
+    e.done("smallest_create_in_a_circle_gives_no_place")
+}
+
+fn closed_log_shows_a_later_unknown_operation() -> Scenario {
+    let (s, steps) = past_the_end(Content::NewerFormat);
+    let [.., x3] = steps;
+
+    let mut e = both_edits_past_the_end(&s, steps);
+    e.stop(x3, Stop::NewerFormat);
+    e.done("closed_log_shows_every_later_stop")
+}
+
+/// X:3 is missing. The message about the lost edit is there too.
+fn closed_log_shows_a_later_gap() -> Scenario {
+    let (mut s, steps) = past_the_end(Content::Locked);
+    let [_, _, x2, x3] = steps;
+    let x4 = s.write(X, Some(x3), &[], vec![put(G, &[version(x2, 0)], "w3")]);
+    s.lose(x3);
+
+    let mut e = both_edits_past_the_end(&s, steps);
+    let missing = e.head(x3);
+    e.stop(x4, Stop::Previous(missing));
+    let offered = e.head(x4);
+    e.notice(Notice::Recoverable(offered));
+    e.done("closed_log_shows_every_later_stop")
+}
+
+/// Nothing creates p, but it lies in d. This is enough to skip the move of d into p: the `Create`
+/// of p can still arrive.
+fn circle_through_a_folder_without_create_is_skipped() -> Scenario {
+    let mut s = Story::default();
+    let mut ops = file(F, "a.txt", "v1");
+    ops.push(create(D, ROOT, "d"));
+    let a1 = s.write(A, None, &[], ops);
+    let b1 = s.write(B, None, &[a1], vec![rename(P, D, "p")]);
+    let c1 = s.write(C, None, &[a1, b1], vec![rename(D, P, "d")]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (c1, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.folder(D, (a1, 2), (ROOT, "d"));
+    e.uncreated(P, Some((D, "p")), &[]);
+    e.hidden(P);
+    let skipped = e.id(c1, 0);
+    e.notice(Notice::MoveSkipped(skipped));
+    e.done("circle_through_a_folder_without_create_is_skipped")
+}
+
+/// A folder has versions, but no `Put` makes them. So nobody can name what is lost, and the message
+/// stays. Nothing of the log of X counts, so it is not in the list of logs.
+fn chain_of_folders_keeps_its_message() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![create(D, ROOT, "d")]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = Expected::new(&s, &[(a1, 1)]);
+    e.log(A, &[a1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("chain_of_folders_keeps_its_message")
 }

@@ -153,7 +153,10 @@ pub struct NodeView {
     /// The versions that nothing has closed, the largest order first.
     pub versions: Vec<VersionView>,
     /// Whether the node has a version here or, if it is a folder, holds a shown node at any
-    /// depth. A folder that nothing creates holds nothing.
+    /// depth.
+    ///
+    /// A folder that nothing creates is not shown. The nodes in it are shown as if they had no
+    /// parent, so they do not keep any folder above it.
     pub shown: bool,
 }
 
@@ -177,9 +180,11 @@ pub struct FileVersion {
 /// Something that the user has to know. What a branch waits for is in [`LogView::stops`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Notice {
-    /// This `Move` would have put a node into itself, so it was skipped. If the smallest `Create`
-    /// would do so, no `Create` gives the node a place, see `NoParent`. There is no message about
-    /// a second `Create` of a node either.
+    /// This `Move` would have put a node into itself, so it was skipped. All places count for this,
+    /// also those of folders that nothing creates, because their `Create` can arrive later.
+    ///
+    /// If the smallest `Create` would do so, no `Create` gives the node a place, see `NoParent`.
+    /// There is no message about a second `Create` of a node either.
     MoveSkipped(OpId),
     /// A shown file or symbolic link that nothing creates.
     NoCreate(NodeId),
@@ -216,6 +221,6 @@ pub enum Notice {
     /// `Put` of the chain makes is named in `base` by a `Put` or `Delete` of the same node, from
     /// this chain or from an acting entry. A `Delete` of the chain is enough even if it would have
     /// no effect. A `Delete` of an acting entry is not enough while it is unconfirmed. If the
-    /// chain makes no versions, only the first case ends the message.
+    /// chain has no `Put`, only the first case ends the message.
     Recoverable(LogHead),
 }

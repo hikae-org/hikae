@@ -254,9 +254,9 @@
 // Vouching does not help a damaged or lost entry, or those after it, because they cannot
 // be applied. The author writes their changes once more in a new incarnation. If this
 // is not done when the log is closed, the user is told and can restore them. Whoever writes
-// the changes again also names the lost versions in `base`. This tells all devices that
-// nothing is missing any more, so an operation that does not replace a lost version never
-// names it.
+// the changes again also names the lost versions in `base`. So does a device whose new content
+// of a node is equal to a lost version of it. This tells all devices that nothing is missing
+// any more. In all other cases a lost version is not named.
 //
 // How to close a log:
 //
@@ -376,9 +376,10 @@ message Op {
 
 // A new file, directory or symbolic link.
 //
-// Several operations can create one node. Only the first of them, in the order of all
-// operations of the folder, gives the node its place, and only if no Move before it did. If
-// this would put the node into itself, none of them gives a place.
+// Several operations can create one node. Only the first of them gives the node its place, and
+// only if no Move before it did. If this would put the node into itself, none of them gives a
+// place. Which operation comes first is not described in this file: the order of `ops` is only
+// a part of it.
 //
 // Names are 1 to 1024 bytes of UTF-8 without "/" and the zero byte. "." and ".." are
 // not allowed.
@@ -412,6 +413,8 @@ message Put {
   bool exec = 8;
 }
 
+// A new name and place of a node. It has no effect if it would put the node into itself. All
+// places count for this, also those of directories without a Create.
 message Move {
   bytes node = 1; // 16 bytes, required
   bytes parent = 2; // 16 bytes, not the same as `node`, required
