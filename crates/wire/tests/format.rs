@@ -927,6 +927,61 @@ fn field_order_is_free_inside_header_and_body() {
     }
 }
 
+/// The varint at the start of `bytes`, and what follows it.
+fn split_varint(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let last = bytes.iter().position(|byte| *byte < 0x80).unwrap();
+    bytes.split_at(last + 1)
+}
+
+/// All longer ways to write a varint. It has no more than 10 bytes.
+fn longer(varint: &[u8]) -> Vec<Vec<u8>> {
+    let (last, first) = varint.split_last().unwrap();
+    (varint.len() + 1..=10)
+        .map(|len| {
+            let mut bytes = [first, &[last | 0x80]].concat();
+            bytes.resize(len - 1, 0x80);
+            bytes.push(0);
+            bytes
+        })
+        .collect()
+}
+
+#[test]
+fn numbers_keys_and_lengths_are_as_short_as_possible() {
+    let error = Err(WireError::NotCanonical);
+    for (name, parts, decode) in messages() {
+        let mut parts = parts.clone();
+        for (message, field) in OPTIONAL {
+            if message == name {
+                let place = parts.iter().position(|part| part.0 == field).unwrap();
+                parts[place].1 = num(field, 0);
+            }
+        }
+        assert_eq!(decode(&join(&parts)), Ok(()), "{name} with zeros");
+
+        for (place, (field, bytes)) in parts.iter().enumerate() {
+            let with = |start: &[u8], rest: &[u8]| {
+                let mut parts = parts.clone();
+                parts[place].1 = [start, rest].concat();
+                decode(&join(&parts))
+            };
+            let (key, rest) = split_varint(bytes);
+            for key in longer(key) {
+                assert_eq!(with(&key, rest), error, "{name}, key of {field}: {key:x?}");
+            }
+            // A value of eight bytes has no other form.
+            if key[0] & 7 == 1 {
+                continue;
+            }
+            let (number, rest) = split_varint(rest);
+            for number in longer(number) {
+                let result = with(&[key, &number].concat(), rest);
+                assert_eq!(result, error, "{name}, field {field}: {number:x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn wrong_lengths_and_types_rejected() {
     // Every field that holds bytes of a fixed length, by message.

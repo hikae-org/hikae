@@ -157,7 +157,7 @@ fn decode_raw_seeds() {
         assert!(!check_decode_raw(&header), "{}", vector["name"]);
         write("decode_raw", &format!("seed-bad-header-{i}"), &header);
     }
-    // The same header in other encodings, inside an entry.
+    // The same header with its fields in another order, inside an entry.
     let raw = &vectors()[0].raw;
     for (i, vector) in list(&file, "accepted_headers").iter().enumerate() {
         let entry = encode_raw(&RawEntry {
@@ -166,7 +166,7 @@ fn decode_raw_seeds() {
             ..raw.clone()
         });
         assert!(check_decode_raw(&entry), "{}", vector["name"]);
-        write("decode_raw", &format!("seed-spelled-{i}"), &entry);
+        write("decode_raw", &format!("seed-reordered-{i}"), &entry);
     }
 }
 
@@ -222,7 +222,7 @@ fn decode_body_seeds() {
             accepted += 1;
         }
     }
-    assert!(accepted > 15, "{accepted}");
+    assert!(accepted > 10, "{accepted}");
     let mut rejected = 0;
     for (i, vector) in list(&file, "rejected_bodies").iter().enumerate() {
         let body = body_of(vector);
@@ -232,7 +232,7 @@ fn decode_body_seeds() {
             rejected += 1;
         }
     }
-    assert!(rejected > 50, "{rejected}");
+    assert!(rejected > 60, "{rejected}");
 }
 
 /// Numbers that turn into suite 1 when their upper bits are lost.
@@ -373,8 +373,8 @@ fn chain_seed_from_vectors() {
     write("chain_accept", "seed-vectors", &steps);
 }
 
-/// A number may take more bytes than it needs. The hash covers the header as it
-/// was received, not as this program would write it.
+/// The fields of a header can be in any order. The hash covers the header as it was
+/// received, not as this program would write it.
 #[test]
 fn chain_seeds_with_other_encodings() {
     let file = file();
@@ -382,26 +382,8 @@ fn chain_seeds_with_other_encodings() {
         let steps = given(LINK, &unhex(&vector["hex"]), 1);
         let outcomes = check_chain(&steps);
         assert!(matches!(outcomes[..], [Ok(_)]), "{outcomes:?}");
-        write("chain_accept", &format!("seed-spelled-{i}"), &steps);
+        write("chain_accept", &format!("seed-reordered-{i}"), &steps);
     }
-}
-
-#[test]
-fn chain_seed_with_longer_numbers() {
-    let steps: Vec<u8> = vectors()[..3]
-        .iter()
-        .flat_map(|vector| {
-            let header = &vector.raw.header_bytes;
-            // The suite comes first.
-            assert_eq!(header[..2], [0x08, 0x01]);
-            let header = [&[0x08, 0x81, 0x00], &header[2..]].concat();
-            given(LINK, &header, 1)
-        })
-        .collect();
-    let outcomes = check_chain(&steps);
-    assert_eq!(outcomes.len(), 3);
-    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-    write("chain_accept", "seed-longer-numbers", &steps);
 }
 
 /// A field without bytes is not written at all, so this entry is two bytes shorter than
@@ -421,6 +403,10 @@ fn chain_seed_without_a_header() {
 fn chain_seed_with_every_answer() {
     let newer = 1;
     let older = 0;
+    // The suite comes first. Here it takes two bytes instead of one.
+    let header = &vectors()[0].raw.header_bytes;
+    assert_eq!(header[..2], [0x08, 0x01]);
+    let long_number = [&[0x08, 0x81, 0x00], &header[2..]].concat();
     let steps = [
         built(0, NEXT, LINKED, newer, SMALL, 1),
         built(0, NEXT, LINKED, newer, SMALL, 2),
@@ -447,7 +433,8 @@ fn chain_seed_with_every_answer() {
             ANOTHER_DEVICE,
         ),
         // The device of the vectors is not known here.
-        given(KEEP_DEVICE, &vectors()[0].raw.header_bytes, 12),
+        given(KEEP_DEVICE, header, 12),
+        given(LINK, &long_number, 12),
         // Another log starts on its own.
         built(1, NEXT, LINKED, older, SMALL, 13),
     ]
@@ -477,6 +464,7 @@ fn chain_seed_with_every_answer() {
             author(CryptoError::UnknownSuite(2)),
             author(CryptoError::Signature),
             author(CryptoError::WrongAuthor),
+            author(CryptoError::Header(WireError::NotCanonical)),
             None,
         ]
     );

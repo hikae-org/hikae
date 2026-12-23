@@ -22,15 +22,14 @@
 // - Field number 0, a field key above 32 bits, a wire type 3, 4, 6 or 7, a length
 //   beyond the end of the message.
 // - A varint of more than 10 bytes or with a value above 64 bits.
+// - A varint with more bytes than its value needs, whether it is a number, a field key or
+//   a length. In other words, only a varint of one byte can end with a zero byte.
 // - A number outside the range stated for the field. It is never cut to fit. A bool
 //   is 0 or 1, and an enum has one of the listed values.
 // - Bytes of another length than stated.
 // - A list that names an item twice, where the list says "at most once".
 //
-// These are allowed, except in Entry, whose encoding is unique:
-//
-// - Fields in any order. Only the order within one list matters.
-// - A varint, a key or a length that takes more bytes than it needs.
+// Fields can be in any order, except in Entry. Only the order within one list matters.
 //
 // A number that is absent reads as zero, and a zero that is written means the same as
 // an absent number. A list that is absent is empty. "Required" means:
@@ -175,9 +174,8 @@ package hikae.entry.v1;
 
 // An entry as it is stored and sent: 4096, 16384, 65536 or 262144 bytes.
 //
-// Its encoding is unique: all five fields are present, in this order, and every key
-// and length is as short as possible. An encoded header has its own bytes inside the
-// field `header`, and there the general rules apply.
+// Its encoding is unique, because all five fields are present and in this order. Inside
+// the field `header`, the encoded header can have its own fields in any order.
 message Entry {
   // An encoded EntryHeader. It is kept as bytes because it is authenticated and
   // hashed exactly as received: protobuf does not promise a stable encoding.

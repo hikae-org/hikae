@@ -45,6 +45,8 @@ pub enum WireError {
     BadValue(&'static str),
     #[error("the name is empty, reserved or contains a forbidden character")]
     BadName,
-    #[error("the entry is not in its unique encoding")]
+    /// Another program could read the bytes, but the format allows only one way to write
+    /// this.
+    #[error("a number is longer than needed, or the fields of the entry are out of order")]
     NotCanonical,
 }

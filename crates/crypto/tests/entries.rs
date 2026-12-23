@@ -711,12 +711,21 @@ fn wrong_padding_fails() {
             let result = open(&tail);
             assert_eq!(result, Err(CryptoError::Padding), "{byte:#x} at {place}");
         }
-        // The last marker counts, so the first one becomes a part of the body.
+        // The last marker counts, so the first one becomes a part of the body. There it
+        // is a field key without an end, or one that is longer than needed.
         let mut tail = vec![0; place + 1];
         tail[0] = 0x80;
         tail[place] = 0x80;
-        let error = CryptoError::Body(WireError::Malformed);
-        assert_eq!(open(&tail), Err(error), "second marker at {place}");
+        let error = match place {
+            1 => WireError::Malformed,
+            _ => WireError::NotCanonical,
+        };
+        let result = open(&tail);
+        assert_eq!(
+            result,
+            Err(CryptoError::Body(error)),
+            "second marker at {place}"
+        );
     }
 
     let nothing = seal_filled(&header, &[], 4 * KIB);
