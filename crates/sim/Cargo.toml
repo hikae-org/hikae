@@ -22,5 +22,9 @@ wire.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 
+[[test]]
+name = "reference"
+required-features = ["reference"]
+
 [lints]
 workspace = true
