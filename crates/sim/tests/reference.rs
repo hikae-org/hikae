@@ -653,10 +653,10 @@ mod corners_without_a_scenario {
         assert_eq!(state.notices, BTreeSet::new());
     }
 
-    /// X:1 acts, because C vouches for it. X:2 is lost. With or without the `Settle` in B:1, the
-    /// folder is the same.
+    /// X:1 acts, because C vouches for it. X:2 is lost. The `Settle` in B:1 names both, but it only
+    /// ends the message about X:2.
     #[test]
-    fn settle_changes_only_messages() {
+    fn settle_ends_only_the_message_about_a_loss() {
         let history = |settles: bool| {
             let mut s = Story::default();
             let mut ops = file(F, 1);
@@ -681,61 +681,155 @@ mod corners_without_a_scenario {
                 covered(&s.build(), head(&s, b1).hash),
                 hashes(&s, &[a1, b1])
             );
-            let messages = BTreeSet::from([
+            let questions = BTreeSet::from([
                 Notice::UnconfirmedDelete(id(&s, x1, 1)),
                 Notice::UnconfirmedUnpin(id(&s, x1, 2)),
-                Notice::Recoverable(head(&s, x2)),
             ]);
-            (state, messages)
+            (state, questions, Notice::Recoverable(head(&s, x2)))
         };
-        let (mut asked, messages) = history(false);
-        let (settled, _) = history(true);
-        assert_eq!(std::mem::take(&mut asked.notices), messages);
-        assert_eq!(settled, asked);
+        let (mut reported, questions, loss) = history(false);
+        let (settled, ..) = history(true);
+        assert_eq!(settled.notices, questions);
         assert_eq!(settled.nodes[&F].place, Some((ROOT, "x".to_owned())));
+        assert!(reported.notices.remove(&loss));
+        assert_eq!(settled, reported);
     }
 
-    /// X and Y want to delete f. The user keeps it, but was only asked about X.
-    #[test]
-    fn answer_is_about_one_entry() {
-        let (mut s, a1) = start();
-        let deletion = || vec![delete(F, &[version(a1, 1)])];
-        let x1 = s.write(X, None, &[a1], deletion());
-        let x2 = s.write(X, Some(x1), &[], deletion());
-        let y1 = s.write(Y, None, &[a1], deletion());
-        let b1 = s.write(B, None, &[x2, y1], vec![]);
-        s.cut_device(X.0, &[]);
-        s.cut_device(Y.0, &[]);
-        let asked = |s: &Story, steps: &[StepNo]| {
-            let ids = steps.iter().map(|step| id(s, *step, 0));
-            ids.map(Notice::UnconfirmedDelete).collect::<BTreeSet<_>>()
-        };
-        assert_eq!(state_of(&s).notices, asked(&s, &[x1, x2, y1]));
-        let b2 = s.write(B, Some(b1), &[], vec![settle(x2, 1)]);
-        assert_eq!(state_of(&s).notices, asked(&s, &[x1, y1]));
-        s.write(B, Some(b2), &[], vec![settle(x2, 2)]);
-        let state = state_of(&s);
-        assert_eq!(state.notices, asked(&s, &[y1]));
-        assert!(state.nodes[&F].shown);
+    /// A:1 creates f and pins its version. It also creates the folder d.
+    fn pinned_file_and_folder() -> (Story, StepNo) {
+        let mut s = Story::default();
+        let mut ops = file(F, 1);
+        ops.push(pin(F, VersionId::SameEntry { op: 1 }));
+        ops.push(create(D, ROOT, "d"));
+        let a1 = s.write(A, None, &[], ops);
+        (s, a1)
     }
 
-    /// The user keeps f. But a `Settle` does not stop the deletion: it acts as soon as another
-    /// removal covers it.
-    #[test]
-    fn kept_deletion_acts_inside_another_removal() {
-        let (mut s, a1) = start();
-        let x1 = s.write(X, None, &[a1], vec![delete(F, &[version(a1, 1)])]);
-        let b1 = s.write(B, None, &[x1], vec![]);
-        s.write(B, Some(b1), &[], vec![settle(x1, 1)]);
-        s.cut_device(X.0, &[]);
-        let state = state_of(&s);
-        assert_eq!(state.notices, BTreeSet::new());
-        assert!(state.nodes[&F].shown);
+    /// What X does in X:1, and how C keeps what is there. All names are from A:1.
+    struct Question {
+        change: fn(StepNo) -> Op,
+        keep: fn(StepNo) -> Vec<Op>,
+        notice: fn(OpId) -> Notice,
+    }
 
-        s.cut_device(X.0, &[x1]);
-        let state = state_of(&s);
-        assert_eq!(state.notices, BTreeSet::new());
-        assert!(!state.nodes[&F].shown);
+    const QUESTIONS: [Question; 3] = [
+        Question {
+            change: |a1| delete(F, &[version(a1, 1)]),
+            keep: |a1| vec![put(F, &[version(a1, 1)], 1)],
+            notice: Notice::UnconfirmedDelete,
+        },
+        Question {
+            change: |a1| delete(D, &[version(a1, 3)]),
+            keep: |a1| vec![create(D, ROOT, "d"), delete(D, &[version(a1, 3)])],
+            notice: Notice::UnconfirmedDelete,
+        },
+        Question {
+            change: |a1| unpin(F, &[version(a1, 2)]),
+            keep: |a1| vec![pin(F, version(a1, 1)), unpin(F, &[version(a1, 2)])],
+            notice: Notice::UnconfirmedUnpin,
+        },
+    ];
+
+    /// The version of f, the version of d and the pin of f.
+    fn what_is_there(state: &Snapshot) -> [Vec<OpId>; 3] {
+        let pins = state.pins.get(&F).into_iter().flatten();
+        let pins = pins.map(|(pin, _)| *pin).collect();
+        [versions(state, F), versions(state, D), pins]
+    }
+
+    /// B settles X:1 while it is lost. Then C vouches for it, so it acts after all, and the user has
+    /// to be asked. Another `Settle` does not change this.
+    #[test]
+    fn settle_does_not_hide_a_question() {
+        for Question { change, notice, .. } in QUESTIONS {
+            let (mut s, a1) = pinned_file_and_folder();
+            let x1 = s.write(X, None, &[a1], vec![change(a1)]);
+            s.cut_device(X.0, &[]);
+            let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+            assert_eq!(state_of(&s).notices, BTreeSet::new());
+
+            s.write(C, None, &[a1, x1], vec![]);
+            let question = BTreeSet::from([notice(id(&s, x1, 0))]);
+            assert_eq!(state_of(&s).notices, question);
+            s.write(B, Some(b1), &[x1], vec![settle(x1, 1)]);
+            let state = state_of(&s);
+            assert_eq!(state.notices, question);
+            let kept = [1, 3, 2].map(|op| vec![id(&s, a1, op)]);
+            assert_eq!(what_is_there(&state), kept);
+        }
+    }
+
+    /// C:1 keeps what X:1 would take away. Later removals of X and of C can cover X:1 and C:1 or not.
+    /// Whatever arrives, and in any order, the answer stays, and nobody asks again.
+    #[test]
+    fn answer_outlives_all_removals() {
+        for (i, Question { change, keep, .. }) in QUESTIONS.into_iter().enumerate() {
+            let (mut s, a1) = pinned_file_and_folder();
+            let x1 = s.write(X, None, &[a1], vec![change(a1)]);
+            let b1 = s.write(B, None, &[a1, x1], vec![]);
+            let c1 = s.write(C, None, &[a1, b1], keep(a1));
+            let entries = s.build();
+            let mut kept = [1, 3, 2].map(|op| vec![id(&s, a1, op)]);
+            kept[i] = vec![id(&s, c1, 0)];
+
+            let first = s.cut_device(X.0, &[]);
+            let later = [
+                s.cut_device(X.0, &[x1]),
+                s.cut_device(X.0, &[]),
+                s.cut_device(C.0, &[c1]),
+            ];
+            for some in 0..8_usize {
+                let chosen = (0..3).filter(|k| some & (1 << k) != 0).map(|k| later[k]);
+                let cuts: Vec<Input> = std::iter::once(first)
+                    .chain(chosen)
+                    .map(|step| s.numbered()[&step].clone())
+                    .collect();
+                for order in permutations(&cuts) {
+                    for inputs in [
+                        [entries.clone(), order.clone()].concat(),
+                        [order, entries.clone()].concat(),
+                    ] {
+                        let state = run(&inputs);
+                        assert_eq!(what_is_there(&state), kept, "{i}, {some}");
+                        assert_eq!(state.notices, BTreeSet::new(), "{i}, {some}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// C was removed, and C:1 does not count. So its answer is lost, and the user sees this. If B
+    /// vouches for C:1, everything is kept. But a `Delete` or an `Unpin` of C needs the user too.
+    #[test]
+    fn answer_past_a_removal_is_not_lost_silently() {
+        for (i, question) in QUESTIONS.into_iter().enumerate() {
+            let (mut s, a1) = pinned_file_and_folder();
+            let x1 = s.write(X, None, &[a1], vec![(question.change)(a1)]);
+            let b1 = s.write(B, None, &[a1, x1], vec![]);
+            let c1 = s.write(C, None, &[a1, b1], (question.keep)(a1));
+            s.cut_device(X.0, &[]);
+            s.cut_device(C.0, &[]);
+            let lost = Notice::Recoverable(head(&s, c1));
+            let asked = (question.notice)(id(&s, x1, 0));
+            assert_eq!(state_of(&s).notices, BTreeSet::from([asked, lost]));
+
+            // Now the change of X:1 has an effect, but there is still a message.
+            let mut covered = s.clone();
+            covered.cut_device(X.0, &[x1]);
+            let state = state_of(&covered);
+            assert_eq!(state.notices, BTreeSet::from([lost]));
+            assert_eq!(what_is_there(&state)[i], []);
+
+            s.write(B, Some(b1), &[c1], vec![]);
+            let state = state_of(&s);
+            assert!(what_is_there(&state)[i].contains(&id(&s, c1, 0)));
+            let questions = if i == 0 {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([asked, (question.notice)(id(&s, c1, 1))])
+            };
+            assert_eq!(state.notices, questions);
+        }
     }
 
     /// X:2 and X:3 change no files. Nobody has to restore them.

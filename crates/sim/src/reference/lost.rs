@@ -1,4 +1,4 @@
-//! Which changes are lost, and which entries are settled.
+//! Which changes are lost.
 
 use std::collections::BTreeSet;
 
@@ -10,8 +10,9 @@ use super::entries::{is_readable, ops};
 use super::logs::Logs;
 
 /// The entries that a `Settle` names: its `last` entry and those before it, `count` in total. Only
-/// a `Settle` in an acting entry of a device that was not removed counts.
-pub(crate) fn settled(logs: &Logs) -> BTreeSet<Hash32> {
+/// a `Settle` in an acting entry of a device that was not removed counts. It only ends the message
+/// about the loss of these entries.
+fn settled(logs: &Logs) -> BTreeSet<Hash32> {
     let mut settled = BTreeSet::new();
     for hash in &logs.acting {
         let entry = logs.entries.known[hash];
@@ -42,7 +43,8 @@ pub(crate) fn settled(logs: &Logs) -> BTreeSet<Hash32> {
 /// First, the settled entries are left out, and those that change no files. What is left on one
 /// branch is a chain. A branch ends at a missing entry, so this splits chains, and nothing else
 /// does. The last entries of all branches are enough: any other chain is a part of one of theirs.
-pub(crate) fn recoverable(logs: &Logs, settled: &BTreeSet<Hash32>) -> BTreeSet<LogHead> {
+pub(crate) fn recoverable(logs: &Logs) -> BTreeSet<LogHead> {
+    let settled = settled(logs);
     let left: BTreeSet<Hash32> = logs
         .entries
         .known

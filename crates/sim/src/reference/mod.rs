@@ -9,7 +9,7 @@
 //! 4. [`time`]: the logical time of the acting entries.
 //! 5. [`changes`]: the operations in their order, and what they do to versions and pins.
 //! 6. [`tree`]: where the nodes are.
-//! 7. [`lost`]: which changes are lost, and which entries are settled.
+//! 7. [`lost`]: which changes are lost.
 //! 8. [`view`]: all of this as a [`Snapshot`].
 //!
 //! [`cover`] is only for [`covered`]: nothing in the state depends on it.

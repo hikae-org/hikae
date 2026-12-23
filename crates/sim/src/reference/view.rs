@@ -199,22 +199,19 @@ fn notices(
         }
     }
     notices.extend(forked(logs).into_iter().map(Notice::Forked));
-    // The user is asked about a deletion as long as there is something left to delete, and nobody has
-    // settled its entry.
-    let settled = lost::settled(logs);
+    // The user is asked about a deletion as long as there is something left to delete. A `Settle` is
+    // not an answer to this.
     for (id, versions) in &changes.unconfirmed_deletes {
-        let is_open = versions.iter().any(|v| !changes.closed.contains_key(v));
-        if is_open && !settled.contains(&id.entry) {
+        if versions.iter().any(|v| !changes.closed.contains_key(v)) {
             notices.insert(Notice::UnconfirmedDelete(*id));
         }
     }
     for (id, pins) in &changes.unconfirmed_unpins {
-        let is_open = pins.iter().any(|pin| changes.pins.contains_key(pin));
-        if is_open && !settled.contains(&id.entry) {
+        if pins.iter().any(|pin| changes.pins.contains_key(pin)) {
             notices.insert(Notice::UnconfirmedUnpin(*id));
         }
     }
-    let chains = lost::recoverable(logs, &settled).into_iter();
+    let chains = lost::recoverable(logs).into_iter();
     notices.extend(chains.map(Notice::Recoverable));
     notices
 }
