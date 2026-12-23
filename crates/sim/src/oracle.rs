@@ -78,7 +78,7 @@ pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
 }
 
 /// Whether the operation changes something for the user.
-fn is_change(op: &Op) -> bool {
+pub(crate) fn is_change(op: &Op) -> bool {
     match op {
         Op::Create { .. }
         | Op::Put { .. }
@@ -104,7 +104,7 @@ fn is_pinned(end: &Snapshot, node: NodeId, pin: OpId) -> bool {
 }
 
 /// The entries and cuts that somebody has.
-struct Known<'a> {
+pub(crate) struct Known<'a> {
     entries: BTreeMap<Hash32, &'a Entry>,
     accepted: BTreeSet<Hash32>,
     /// In a wrong place. For the rules, these do not exist.
@@ -114,7 +114,7 @@ struct Known<'a> {
 }
 
 impl<'a> Known<'a> {
-    fn new(inputs: &'a [Input]) -> Self {
+    pub(crate) fn new(inputs: &'a [Input]) -> Self {
         let removals = inputs.iter().filter_map(|input| match input {
             Input::Cut(Cut::Device { device, logs }) => Some((*device, logs)),
             _ => None,
@@ -164,7 +164,7 @@ impl<'a> Known<'a> {
     }
 
     /// The entry and those before it on its branch, up to one that is missing or refused.
-    fn branch(&self, hash: Hash32) -> impl Iterator<Item = &'a Entry> {
+    pub(crate) fn branch(&self, hash: Hash32) -> impl Iterator<Item = &'a Entry> {
         let first = self.entries.get(&hash).copied();
         std::iter::successors(first, |entry| {
             let prev = *self.entries.get(&entry.prev_hash)?;
@@ -174,8 +174,16 @@ impl<'a> Known<'a> {
     }
 
     fn acting(&self, end: &Snapshot) -> BTreeSet<Hash32> {
-        let tips = end.logs.values().flat_map(|log| log.tips.keys());
-        tips.flat_map(|tip| self.branch(tip.hash))
+        self.before(end.logs.values().flat_map(|log| log.tips.keys()))
+    }
+
+    /// These entries and all before them on their branches.
+    pub(crate) fn before<'b>(
+        &self,
+        ends: impl IntoIterator<Item = &'b LogHead>,
+    ) -> BTreeSet<Hash32> {
+        ends.into_iter()
+            .flat_map(|end| self.branch(end.hash))
             .map(|entry| entry.hash)
             .collect()
     }
@@ -246,9 +254,9 @@ impl<'a> Known<'a> {
 
     /// What the acting entries of devices settle that are still members. The entries that a
     /// `Settle` names are counted back from the last one, whether they can be read or not.
-    fn settled(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<Hash32> {
+    pub(crate) fn settled(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<Hash32> {
         let mut settled = BTreeSet::new();
-        for entry in acting.iter().map(|hash| self.entries[hash]) {
+        for entry in acting.iter().filter_map(|hash| self.entries.get(hash)) {
             if self.is_removed(entry.at.device) {
                 continue;
             }
@@ -272,17 +280,113 @@ impl<'a> Known<'a> {
         self.removals.iter().any(|(removed, _)| *removed == device)
     }
 
-    /// The entries that a device which has just this has applied.
-    fn applied(&self) -> BTreeSet<Hash32> {
+    /// The entries that a device vouches for which was not removed.
+    fn vouched(&self) -> BTreeSet<Hash32> {
         let members = self.entries.values().copied();
         let members = members.filter(|entry| !self.is_removed(entry.at.device));
-        let vouched: BTreeSet<Hash32> = members
+        members
             .flat_map(|entry| self.vouched_by(entry))
             .map(|entry| entry.hash)
-            .collect();
+            .collect()
+    }
+
+    /// Whether an entry before this one is damaged or missing. This one has to be in its place, as far
+    /// as this is known.
+    pub(crate) fn is_broken_before(&self, hash: Hash32) -> bool {
+        if self.refused.contains(&hash) {
+            return false;
+        }
+        let mut first = hash;
+        for before in self.branch(hash).skip(1) {
+            if before.content == Content::Damaged {
+                return true;
+            }
+            first = before.hash;
+        }
+        self.entries
+            .get(&first)
+            .is_none_or(|first| first.at.seq > 1)
+    }
+
+    /// The entries with changes that do not act and will not do so by themselves any more, except the
+    /// settled ones.
+    fn lost(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<Hash32> {
+        let settled = self.settled(acting);
+        let vouched = self.vouched();
+        let is_lost = |entry: &&&Entry| {
+            let is_counted = self.accepted.contains(&entry.hash)
+                && (vouched.contains(&entry.hash) || self.is_kept(entry));
+            !acting.contains(&entry.hash)
+                && !settled.contains(&entry.hash)
+                && !self.refused.contains(&entry.hash)
+                && ops(entry).any(|(_, op)| is_change(op))
+                && (self.is_removed(entry.at.device) && !is_counted
+                    || self.has_an_end(&entry.at) && self.is_broken_before(entry.hash))
+        };
+        let lost = self.entries.values().filter(is_lost);
+        lost.map(|entry| entry.hash).collect()
+    }
+
+    /// The lost entries of the chain that ends with this one, which is the first of the result.
+    pub(crate) fn chain(&self, last: Hash32, acting: &BTreeSet<Hash32>) -> Vec<&'a Entry> {
+        let lost = self.lost(acting);
+        let branch = self.branch(last);
+        branch.filter(|entry| lost.contains(&entry.hash)).collect()
+    }
+
+    /// Whether the user can have this entry back without new operations. `messages` has the last
+    /// entries of the chains that the user is told about.
+    pub(crate) fn may_vouch(
+        &self,
+        name: &LogHead,
+        acting: &BTreeSet<Hash32>,
+        messages: &BTreeSet<LogHead>,
+    ) -> bool {
+        let mut chains = messages.iter().map(|last| self.chain(last.hash, acting));
+        chains.any(|chain| chain.iter().any(|entry| entry.head() == *name))
+            && !self.is_broken_before(name.hash)
+            && self.branch(name.hash).all(is_read)
+    }
+
+    /// Whether a device may settle these entries. All of them have to be there, readable and not
+    /// acting. The user has to be asked about all that have changes, in one message, or else the
+    /// device remembers them as its own ones, behind a damaged or missing entry.
+    pub(crate) fn may_settle(
+        &self,
+        last: &LogHead,
+        count: u32,
+        acting: &BTreeSet<Hash32>,
+        messages: &BTreeSet<LogHead>,
+        wrote: &BTreeSet<Hash32>,
+    ) -> bool {
+        let named: Vec<&Entry> = self.branch(last.hash).take(count as usize).collect();
+        let changed = named.iter().filter(|e| ops(e).any(|(_, op)| is_change(op)));
+        let is_own = |e: &&&Entry| wrote.contains(&e.hash) && self.is_broken_before(e.hash);
+        let mut chains = messages.iter().map(|last| self.chain(last.hash, acting));
+        named.len() == count as usize
+            && named
+                .iter()
+                .all(|entry| is_read(entry) && !acting.contains(&entry.hash))
+            && (changed.clone().all(|entry| is_own(&entry))
+                || chains.any(|chain| changed.clone().all(|entry| chain.contains(entry))))
+    }
+
+    /// The last entries of the chains that are lost behind a damaged or missing entry.
+    pub(crate) fn broken_chains(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<LogHead> {
+        let mut lost = self.lost(acting);
+        lost.retain(|hash| self.is_broken_before(*hash));
+        let before = lost.iter().flat_map(|hash| self.branch(*hash).skip(1));
+        let before: BTreeSet<Hash32> = before.map(|entry| entry.hash).collect();
+        let last = lost.difference(&before);
+        last.map(|hash| self.entries[hash].head()).collect()
+    }
+
+    /// The entries that a device which has just this has applied.
+    fn applied(&self) -> BTreeSet<Hash32> {
+        let vouched = self.vouched();
         let counting = self.accepted.iter().map(|hash| self.entries[hash]);
         let counting: Vec<&Entry> = counting
-            .filter(|entry| matches!(entry.content, Content::Opened(_)))
+            .filter(|entry| is_read(entry))
             .filter(|entry| vouched.contains(&entry.hash) || self.is_kept(entry))
             .collect();
         let mut applied: BTreeSet<Hash32> = BTreeSet::new();
@@ -331,8 +435,7 @@ impl<'a> Known<'a> {
 
     /// Whether the entry and all before it can be read.
     fn can_be_read(&self, entry: &Entry) -> bool {
-        self.branch(entry.hash)
-            .all(|entry| matches!(entry.content, Content::Opened(_)))
+        self.branch(entry.hash).all(is_read)
     }
 
     /// The entries that this one vouches for if its author was not removed, and those before them.
@@ -343,6 +446,10 @@ impl<'a> Known<'a> {
             .filter_map(|dep| self.named(dep))
             .flat_map(|named| self.branch(named.hash))
     }
+}
+
+fn is_read(entry: &Entry) -> bool {
+    matches!(entry.content, Content::Opened(_))
 }
 
 /// Whether all entries that a removal names in a log are accepted here.
@@ -393,7 +500,8 @@ fn named_by(id: OpId, op: &Op) -> impl Iterator<Item = (NodeId, OpId)> {
 ///   stolen one was removed too. Until then, it has all rights of a member.
 ///
 /// Honest devices only name what acts for them. So if one of them vouches for an entry, this has
-/// to be true for it or for another honest device before it, and vouching itself is not a reason.
+/// to be true for it or for another honest device before it, and vouching itself is not a reason,
+/// except if the user wanted the entry back.
 ///
 /// It is not enough that the device had the entry: if this one still waited, it was not applied.
 pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
@@ -410,6 +518,17 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
         .map(|hash| known.entries[hash])
         .filter(|entry| !known.is_kept(entry))
         .collect();
+    // What the user of a device wanted back.
+    for (step, wanted) in &run.wanted {
+        let hash = |step| match &inputs[step] {
+            Input::Entry(entry) => entry.hash,
+            Input::Cut(_) => unreachable!("only entries can be wanted"),
+        };
+        if known.entries.contains_key(&hash(step)) {
+            let wanted: BTreeSet<Hash32> = known.branch(hash(wanted)).map(|e| e.hash).collect();
+            suspects.retain(|entry| !wanted.contains(&entry.hash));
+        }
+    }
     for device in run.devices().difference(&run.stolen) {
         let events = run.events_of(*device);
         for count in 1..=events.len() {

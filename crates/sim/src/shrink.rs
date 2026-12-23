@@ -3,12 +3,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use model::input::{Input, LogId};
+use model::input::{Content, Entry, Input, LogId};
 use wire::{ChunkRef, DeviceId, Hash32, Manifest, Mtime, NodeId, Op, VersionId};
 
-use crate::deliver::{held, readable, received};
+use crate::deliver::{held, readable, received, wrote};
 use crate::generate::{Event, Look, Run};
-use crate::story::{Action, Body, Step, StepNo, Story, Write, node_id, step_of};
+use crate::oracle::Known;
+use crate::story::{Action, Body, RIGHT, Step, StepNo, Story, Write, node_id, step_of};
 
 /// Takes parts out of a history as long as it still has the same failure. Panics if there is none
 /// at first.
@@ -17,9 +18,9 @@ use crate::story::{Action, Body, Step, StepNo, Story, Write, node_id, step_of};
 /// steps and devices change on the way.
 ///
 /// `look` has to be the one that made the history. Devices promise a lot in a random history: they
-/// name only what they see, they vouch, and all that are left end with the same. A shorter history
-/// keeps these promises. Otherwise it could fail because of what a device does in it that none
-/// would do, although the rules are right.
+/// name and settle only what they may, they vouch, and all that are left end with the same. A
+/// shorter history keeps these promises. Otherwise it could fail because of what a device does in
+/// it that none would do, although the rules are right.
 pub fn shrink<F: PartialEq>(run: Run, look: Look<'_>, failure: impl Fn(&Run) -> Option<F>) -> Run {
     let first = failure(&run);
     assert!(first.is_some(), "there is no failure to keep");
@@ -40,6 +41,7 @@ pub fn shrink<F: PartialEq>(run: Run, look: Look<'_>, failure: impl Fn(&Run) -> 
     let new = |step: StepNo| StepNo(place(&numbers, step));
     let known = known.into_iter().filter_map(|broken| match broken {
         Broken::Writes(step) => numbers.contains(&step).then(|| Broken::Writes(new(step))),
+        Broken::Settles(step) => numbers.contains(&step).then(|| Broken::Settles(new(step))),
         Broken::Names(step, named) => (numbers.contains(&step) && numbers.contains(&named))
             .then(|| Broken::Names(new(step), new(named))),
         Broken::HasToVouch(_) | Broken::IsIncomplete(_) => Some(broken),
@@ -57,6 +59,8 @@ enum Broken {
     Writes(StepNo),
     /// The author did not see the second entry, but named it in the first one.
     Names(StepNo, StepNo),
+    /// The author settled something that it did not have to decide about.
+    Settles(StepNo),
     /// The device was not removed, and there is something left that it has to vouch for.
     HasToVouch(DeviceId),
     /// The device was not removed, and it does not have everything that has arrived.
@@ -90,18 +94,52 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
         let Body::Readable { deps, ops, .. } = &entry.body else {
             continue;
         };
-        if !deps.is_empty() {
-            let seen = look(&received(&inputs, before), author);
+        let settles = ops.iter().any(|op| matches!(op, Op::Settle { .. }));
+        if settles || !deps.is_empty() {
+            let received = received(&inputs, before);
+            let seen = look(&received, author);
+            // This takes long, and only a few entries need it.
+            let needs_more = settles || run.wanted.contains_key(&step);
+            let known = needs_more.then(|| Known::new(&received));
+            let acting: BTreeSet<Hash32> =
+                known.iter().flat_map(|k| k.before(&seen.tips)).collect();
             for (dep, _) in deps {
-                let is_seen = match &inputs[dep] {
-                    Input::Entry(dep) => {
-                        seen.tips.contains(&dep.head()) || seen.vouch.contains(&dep.head())
-                    }
-                    Input::Cut(_) => false,
+                let head = match &inputs[dep] {
+                    Input::Entry(dep) => dep.head(),
+                    Input::Cut(_) => unreachable!("only entries are named"),
                 };
+                let is_wanted = run.wanted.get(&step) == Some(dep);
+                let is_seen = seen.tips.contains(&head)
+                    || seen.vouch.contains(&head)
+                    || known.as_ref().is_some_and(|known| {
+                        is_wanted && known.may_vouch(&head, &acting, &seen.lost)
+                    });
                 if !is_seen {
                     broken.insert(Broken::Names(step, *dep));
                 }
+            }
+            let is_own =
+                |step| matches!(&inputs[&step], Input::Entry(entry) if entry.at.device == author);
+            let wrote = wrote(before, is_own).into_iter();
+            let wrote = wrote.filter_map(|step| match &inputs[&step] {
+                Input::Entry(entry) => Some(entry.hash),
+                Input::Cut(_) => None,
+            });
+            let wrote: BTreeSet<Hash32> = wrote.collect();
+            let Input::Entry(built) = &inputs[&step] else {
+                unreachable!("{step:?} is an entry");
+            };
+            let is_right = known.is_none_or(|known| {
+                let mut ops = built_ops(built).iter();
+                ops.all(|op| match op {
+                    Op::Settle { last, count } => {
+                        known.may_settle(last, *count, &acting, &seen.lost, &wrote)
+                    }
+                    _ => true,
+                })
+            });
+            if !is_right {
+                broken.insert(Broken::Settles(step));
             }
         }
         for named in ops.iter().flat_map(named_in) {
@@ -110,8 +148,7 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
             }
         }
     }
-    let arrived = run.story.numbers().into_iter();
-    let arrived: BTreeSet<StepNo> = arrived.filter(|step| !run.story.step(*step).lost).collect();
+    let arrived = arrived(&run.story);
     for device in run.devices().difference(&removed) {
         let events = run.events_of(*device);
         if readable(&events) != arrived {
@@ -142,6 +179,13 @@ fn named_in(op: &Op) -> Vec<StepNo> {
     steps.collect()
 }
 
+fn built_ops(entry: &Entry) -> &[Op] {
+    match &entry.content {
+        Content::Opened(body) => &body.ops,
+        _ => &[],
+    }
+}
+
 fn keep_if(run: &mut Run, fails: &impl Fn(&Run) -> bool, change: impl FnOnce(&mut Run)) {
     let mut changed = run.clone();
     change(&mut changed);
@@ -160,20 +204,51 @@ fn shrink_steps(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
             let steps = run.story.numbers()[start..end].to_vec();
             keep_if(run, fails, |run| {
                 for step in steps {
-                    run.story = run.story.without(step);
-                    remove_events(run, |event| {
-                        [Event::Got(step), Event::Locked(step)].contains(&event)
-                    });
+                    remove_step(run, step);
                 }
             });
             end = start;
         }
         size /= 2;
     }
+    // Without its removal, a device has to have everything in the end.
+    for step in run.story.numbers() {
+        if matches!(run.story.step(step).action, Action::CutDevice { .. }) {
+            keep_if(run, fails, |run| {
+                remove_step(run, step);
+                complete(run);
+            });
+        }
+    }
 }
 
-/// A device, a restored backup, an arrival without the key or a second one. Other arrivals stay,
-/// or the devices would not have the same steps.
+fn remove_step(run: &mut Run, step: StepNo) {
+    run.story = run.story.without(step);
+    run.wanted
+        .retain(|voucher, wanted| ![*voucher, *wanted].contains(&step));
+    remove_events(run, |event| {
+        event.arrival().is_some_and(|arrival| arrival.step == step)
+    });
+}
+
+/// All devices that are left get what has arrived somewhere and they do not have.
+fn complete(run: &mut Run) {
+    let arrived = arrived(&run.story);
+    for device in run.devices().difference(&run.story.removed()) {
+        let had = readable(&run.events_of(*device));
+        let missing = arrived.difference(&had);
+        run.events
+            .extend(missing.map(|step| (*device, Event::Got(*step))));
+    }
+}
+
+fn arrived(story: &Story) -> BTreeSet<StepNo> {
+    let steps = story.numbers().into_iter();
+    steps.filter(|step| !story.step(*step).lost).collect()
+}
+
+/// A device, a restored backup, an arrival that could not be read or a second one. Other arrivals
+/// stay, or the devices would not have the same steps.
 fn shrink_events(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
     for device in run.devices() {
         keep_if(run, fails, |run| {
@@ -191,8 +266,8 @@ fn shrink_events(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
             .filter(|(id, _)| *id == device)
             .count();
         let is_spare = match event {
-            Event::Restored(_) | Event::Locked(_) => true,
             Event::Got(step) => readable(&run.events_of(device)[..count]).contains(&step),
+            _ => true,
         };
         if is_spare {
             keep_if(run, fails, |run| remove_event(run, at));
@@ -294,10 +369,13 @@ fn place(numbers: &[StepNo], step: StepNo) -> usize {
 /// The same history without gaps between the numbers of the steps.
 fn renumbered(run: &Run) -> Run {
     let numbers = run.story.numbers();
+    let new = |step: &StepNo| StepNo(place(&numbers, *step));
     let events = run.events.iter().map(|(device, event)| {
         let event = match event {
-            Event::Got(step) => Event::Got(StepNo(place(&numbers, *step))),
-            Event::Locked(step) => Event::Locked(StepNo(place(&numbers, *step))),
+            Event::Got(step) => Event::Got(new(step)),
+            Event::Locked(step) => Event::Locked(new(step)),
+            Event::Damaged(step) => Event::Damaged(new(step)),
+            Event::NewerFormat(step) => Event::NewerFormat(new(step)),
             Event::Restored(_) => *event,
         };
         (*device, event)
@@ -306,6 +384,9 @@ fn renumbered(run: &Run) -> Run {
         events: events.collect(),
         story: run.story.renumbered(),
         stolen: run.stolen.clone(),
+        wanted: (run.wanted.iter())
+            .map(|(step, wanted)| (new(step), new(wanted)))
+            .collect(),
     }
 }
 
@@ -318,16 +399,25 @@ pub fn as_code(run: &Run) -> String {
             Some(step) => print_step(&mut lines, no, step),
         }
     }
-    let events = run.events.iter().map(|(device, event)| match event {
-        Event::Got(step) => format!("({}, Got(s{}))", print_device(*device), step.0),
-        Event::Locked(step) => format!("({}, Locked(s{}))", print_device(*device), step.0),
-        Event::Restored(count) => format!("({}, Restored({count}))", print_device(*device)),
+    let events = run.events.iter().map(|(device, event)| {
+        let event = match event {
+            Event::Got(step) => format!("Got(s{})", step.0),
+            Event::Locked(step) => format!("Locked(s{})", step.0),
+            Event::Damaged(step) => format!("Damaged(s{})", step.0),
+            Event::NewerFormat(step) => format!("NewerFormat(s{})", step.0),
+            Event::Restored(count) => format!("Restored({count})"),
+        };
+        format!("({}, {event})", print_device(*device))
     });
     let stolen = run.stolen.iter().map(|device| print_device(*device));
+    let wanted = run.wanted.iter();
+    let wanted = wanted.map(|(step, wanted)| format!("(s{}, s{})", step.0, wanted.0));
     lines.push(format!(
-        "Run {{ story, events: vec![{}], stolen: BTreeSet::from([{}]) }}",
+        "Run {{ story, events: vec![{}], stolen: BTreeSet::from([{}]), \
+         wanted: BTreeMap::from([{}]) }}",
         join(events),
-        join(stolen)
+        join(stolen),
+        join(wanted)
     ));
     // A step that nothing names needs no name.
     for no in 0..run.story.steps.len() {
@@ -343,16 +433,20 @@ pub fn as_code(run: &Run) -> String {
             }
         }
     }
+    const EVENTS: &str = "hikae_sim::generate::Event";
     // In the order that the formatter wants.
     let imports: [(&str, &[&str]); 6] = [
-        ("hikae_sim::generate::Event", &["Got", "Locked", "Restored"]),
+        (
+            EVENTS,
+            &["Damaged", "Got", "Locked", "NewerFormat", "Restored"],
+        ),
         ("hikae_sim::generate", &["Run"]),
         (
             "hikae_sim::story",
             &["Story", "node_id", "settle", "version"],
         ),
         ("model::input", &["Content"]),
-        ("std::collections", &["BTreeSet"]),
+        ("std::collections", &["BTreeMap", "BTreeSet"]),
         (
             "wire",
             &[
@@ -373,7 +467,9 @@ pub fn as_code(run: &Run) -> String {
     ];
     let mut code = "fn history() -> hikae_sim::generate::Run {\n".to_owned();
     for (path, names) in imports {
-        let is_used = |name: &&&str| lines.iter().any(|line| has_word(line, name));
+        // The contents of an entry have the same names as events, which are only in the last line.
+        let first = if path == EVENTS { lines.len() - 1 } else { 0 };
+        let is_used = |name: &&&str| lines[first..].iter().any(|line| has_word(line, name));
         let used: Vec<&str> = names.iter().filter(is_used).copied().collect();
         let _ = match used[..] {
             [] => Ok(()),
@@ -436,6 +532,13 @@ fn print_step(lines: &mut Vec<String>, no: usize, step: &Step) {
                         lines.push(format!("story.set_wall_time(s{no}, {wall_time_ms});"));
                     }
                     print_wrong_numbers(lines, no, deps);
+                    let settled = ops.iter().filter_map(|op| match op {
+                        Op::Settle { last, .. } => Some((step_of(last.hash)?, last.entry.seq)),
+                        _ => None,
+                    });
+                    let wrong = settled.filter(|(_, seq)| *seq != RIGHT);
+                    let wrong: Vec<_> = wrong.map(|(last, seq)| (last, Some(seq))).collect();
+                    print_wrong_numbers(lines, no, &wrong);
                 }
             }
             if let Some(epoch) = entry.epoch {

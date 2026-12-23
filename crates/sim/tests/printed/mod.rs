@@ -1,11 +1,11 @@
 //! The code that `shrunk_history_is_printed_as_a_test` expects, laid out by the formatter.
 
 pub fn history() -> hikae_sim::generate::Run {
-    use hikae_sim::generate::Event::{Got, Locked, Restored};
+    use hikae_sim::generate::Event::{Damaged, Got, Locked, NewerFormat, Restored};
     use hikae_sim::generate::Run;
     use hikae_sim::story::{Story, node_id, settle, version};
     use model::input::Content;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use wire::{
         ChunkRef, DeviceId, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind,
         Op, VersionId,
@@ -149,6 +149,8 @@ pub fn history() -> hikae_sim::generate::Run {
     story.cut_log((DeviceId([1; 32]), 2), None);
     let s6 = story.cut_device(DeviceId([2; 32]), &[s2, s3]);
     story.misnumber(s6, s2, 22);
+    let s7 = story.write((DeviceId([1; 32]), 3), None, &[], vec![settle(s2, 29)]);
+    story.misnumber(s7, s2, 28);
     Run {
         story,
         events: vec![
@@ -156,9 +158,12 @@ pub fn history() -> hikae_sim::generate::Run {
             (DeviceId([2; 32]), Got(s2)),
             (DeviceId([2; 32]), Restored(0)),
             (DeviceId([2; 32]), Locked(s0)),
+            (DeviceId([2; 32]), Damaged(s0)),
+            (DeviceId([2; 32]), NewerFormat(s0)),
             (DeviceId([1; 32]), Got(s4)),
             (DeviceId([1; 32]), Got(s6)),
         ],
         stolen: BTreeSet::from([DeviceId([2; 32])]),
+        wanted: BTreeMap::from([(s2, s0)]),
     }
 }
