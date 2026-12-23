@@ -521,8 +521,8 @@ mod corners_without_a_scenario {
     /// X:2 is lost behind a damaged entry, and some other entry settles it.
     #[test]
     fn only_an_acting_entry_of_a_device_in_the_group_settles() {
-        /// Writes the entry that settles X:2. The other steps are A:1 and a missing entry.
-        type Write = fn(&mut Story, [StepNo; 2], Op);
+        /// Writes the entry that settles X:2. The step is an entry that is missing.
+        type Write = fn(&mut Story, StepNo, Op);
         let cases: [(&str, bool, Write); 9] = [
             ("acts", true, |s, _, op| {
                 s.write(C, None, &[], vec![op]);
@@ -534,7 +534,7 @@ mod corners_without_a_scenario {
                 s.write(C, None, &[], vec![op]);
                 s.cut_log(C, None);
             }),
-            ("waits", false, |s, [_, missing], op| {
+            ("waits", false, |s, missing, op| {
                 s.write(C, None, &[missing], vec![op]);
             }),
             ("after a missing entry", false, |s, _, op| {
@@ -563,19 +563,19 @@ mod corners_without_a_scenario {
             }),
         ];
         for (name, settles, write) in cases {
-            let (mut s, a1) = start();
+            let (mut s, _) = start();
             let missing = s.write(Y, None, &[], vec![]);
             s.lose(missing);
             let x1 = s.unreadable(X, None, Content::Damaged);
             let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "x")]);
             s.cut_log(X, None);
-            write(&mut s, [a1, missing], settle(x2, 1));
+            write(&mut s, missing, settle(x2, 1));
             let left = if settles { vec![] } else { vec![x2] };
             assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{name}");
         }
     }
 
-    /// B:1 has arrived, but at first its secret has not. Later, X:2 is missing.
+    /// B:1 settles X:2 as soon as both can be used: once the secret of B:1 is here, and once X:2 is.
     #[test]
     fn settle_works_in_any_order() {
         let (mut s, a1, x) = lost_renames(2);
@@ -591,12 +591,20 @@ mod corners_without_a_scenario {
         assert_eq!(state(&inputs), state(&arrived));
         assert_eq!(recoverable(&state(&arrived)), heads(&s, &[x[0]]));
 
-        // B:1 does not wait for the entry that it settles.
         s.lose(x[1]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+    }
+
+    /// The log of X is open, and X:1 is missing. B:1 names it only to settle it, so B:1 acts.
+    #[test]
+    fn nothing_waits_for_a_settled_entry() {
+        let (mut s, a1) = start();
+        let x1 = s.write(X, None, &[], vec![rename(F, ROOT, "x")]);
+        let b1 = s.write(B, None, &[], vec![settle(x1, 1)]);
+        s.lose(x1);
         let state = state_of(&s);
-        assert_eq!(stops(&state), BTreeMap::new());
         assert_eq!(tips(&state), heads(&s, &[a1, b1]));
-        assert_eq!(recoverable(&state), heads(&s, &[x[0]]));
+        assert_eq!(stops(&state), BTreeMap::new());
     }
 
     #[test]
