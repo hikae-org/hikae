@@ -99,7 +99,7 @@
 // There are as many zero bytes, possibly none, as it takes to make the whole encoded
 // Entry exactly 4096, 16384, 65536 or 262144 bytes long, with the signatures. The
 // author takes the smallest of these sizes that fits. A reader accepts a larger one,
-// but no other size. To find the body, drop the zero bytes at the end and then one
+// but no other size. To find the body, cut off the zero bytes at the end and then one
 // byte 0x80. A plaintext that has something else there is an error.
 //
 // Content ID of a file. No message has it: every device computes it from the manifest.
@@ -130,63 +130,130 @@
 //  3. Check both signatures.
 //  4. Check that the entry counts:
 //     - Only administrators and members write entries. Drop an entry of any other device.
-//     - A log can have an end: the number and the hash of one of its entries. CloseLog
-//       gives an end to one log, and RemoveMember to all logs of a device. In a log with
-//       an end, only the named entry and those before it, found through prev_hash, count.
-//       Drop all others, even accepted ones.
-//     - If the named entry is missing, the log waits for it. Until then, drop only entries
-//       with a higher number and those with the same number and another hash.
-//     A blind node does not know the ends of logs. It keeps all branches of a fork.
-//  5. Check the place of the entry in its log:
-//     - The number is one more than that of the last entry accepted in this log. The
-//       first entry has the number 1.
-//     - prev_hash is the hash of that last entry, or 32 zero bytes in the first entry.
-//     - The epoch is not lower than the one of that last entry. Epochs are compared by
+//     - A log can have an end. An entry beyond the end counts only if another entry
+//       vouches for it, see "Ends of logs" below. If it does not count, keep it, but do not
+//       apply it: this can change when more entries arrive.
+//     A blind node does not know the ends of logs. It keeps the entries beyond them too.
+//  5. Check the place of the entry in its log. It comes after the entry whose hash is its
+//     prev_hash, and only that one matters here:
+//     - The entry before it is in the same log, and the number is one more than its number.
+//       The first entry of a log has the number 1 and 32 zero bytes as its prev_hash.
+//     - The epoch is not lower than the one of the entry before it. Epochs are compared by
 //       number and then by hash, byte by byte from the first.
-//     An entry with the number and the hash of an accepted one is a repeat and changes
-//     nothing, even if its signatures are different. Another hash under the same number
-//     is a fork, which is an error. If entries in between are missing, keep the entry and
-//     wait for them.
-//     An entry that passes is accepted. It keeps its number, whatever the next steps say.
-//     Only the end of its log can take the number away, see step 4.
+//     If the entry before it is missing, keep the entry and wait.
+//     An entry with the hash of an accepted one is a repeat and changes nothing, even if its
+//     signatures are different.
+//     An entry that passes is accepted. It stays in the log, whatever the next steps say.
 //  6. Find the epoch secret whose number and epoch hash are the ones in the header. If
 //     it is not known yet, keep the entry and wait.
 //  7. Decrypt, remove the padding, read EntryBody, and check that `deps` does not name
 //     the log of the entry itself.
-//  8. Check that each number in `deps` is higher than the last one that an earlier entry
-//     of this log named for the same log. If it is not, the entry is an error, whatever
-//     the hash is.
 //
-// Then the entry is applied, once the entry before it in its log and all entries in its
-// `deps` are applied. An entry in `deps` that was dropped in step 4 counts as applied. An
-// entry that waits for them or for an epoch secret waits without a time limit, and other
-// logs go on.
+// Then the entry is applied, once the entry before it and all entries in its `deps` are
+// applied. An entry that waits for them or for an epoch secret waits without a time limit,
+// and other logs go on. "Ends of logs" below tells more about entries in `deps` that are
+// beyond the end of their log.
+//
+// It is not defined yet what happens if an item of `deps` has the hash of an entry with
+// another number or of another log.
 //
 // A blind node stores entries without keys, so it stops after step 5.
 //
 // The order matters. An error in steps 1 to 3 says nothing about the device in the
 // header, because anyone can write any bytes. Such an entry is dropped. After step 4, an
 // error is the fault of the author. The entry is not skipped, because that would make
-// devices disagree. Its log stops, but the folder does not:
+// devices disagree. Its branch of the log stops, but the folder does not:
 //
-// - The entry, the later ones in its log and all entries that depend on them are not
-//   applied. After a fork, the entry that was accepted first stays in force.
-// - Entries of other logs are applied, and the device publishes its own changes. If the
-//   log is its own, it goes on in a new incarnation.
+// - The entry, the later ones in its branch and all entries that depend on them are not
+//   applied.
+// - Entries of other branches and other logs are applied, and the device publishes its own
+//   changes. If the log is its own, it goes on in a new incarnation.
 // - No checkpoint is made and nothing is cleaned up until the log is closed or the program
 //   is updated. The user sees the error all this time.
 //
-// An entry that fails in step 5 is not accepted and takes no number. One that fails in
-// step 7 or 8 has its number already. A blind node cannot notice this and goes on.
+// An entry that fails in step 5 is not accepted. One that fails in step 7 is in the log
+// already. A blind node cannot notice this and goes on.
 //
-// A CloseLog record closes the log at the entry before the bad one. After a fork, this is
-// the last entry that both branches share. To find it, go back through prev_hash to two
-// different entries with the same prev_hash. So every device keeps both branches of a fork
-// and sends them to others.
 //
-// Step 4 comes before all these errors, so nothing that a removed device writes after its
-// removal can stop a log for good, not even an unknown operation. While the named end of
-// the log is missing, such an entry can stop this log, but only until the end arrives.
+// FORKS
+//
+// Two different entries of one log with the same prev_hash are a fork. A device that was
+// restored from a backup can make one by mistake. A fork is not an error: the log splits
+// into branches, and each of them goes on like a log of its own. All branches count, unless
+// the log has an end. Changes on different branches are treated as made at the same time.
+// Keep all branches and send them to others.
+//
+// An author that finds a fork in its own log goes on in a new incarnation. There it can
+// name the last entries of all branches in `deps`.
+//
+// A fork stops no entries, but no checkpoint is made and nothing is cleaned up until the
+// log is closed. The user is told.
+//
+//
+// ENDS OF LOGS
+//
+// The records that end a log are only a draft, and no code here applies them yet.
+//
+// The end of a log is the number and the hash of one of its entries. CloseLog gives an
+// end to one log, and RemoveMember to all logs of a device. A log of a removed device
+// that the record does not name has an end with the number 0, before its first entry.
+//
+// - The named entry and those before it, found through prev_hash, count. All others in
+//   this log are beyond the end, even if their number is lower and even if they are
+//   applied already.
+// - An entry beyond the end counts if another entry vouches for it. Every entry that counts
+//   vouches for the entries in its `deps` and for all entries before them, found through
+//   prev_hash. An entry that counts for this reason vouches for others too, so repeat the
+//   search until it finds nothing new.
+// - The other entries beyond the end do not count. If they are applied, they are not in
+//   force any more. Keep them and send them to others, because an entry that vouches for
+//   them can still arrive.
+// - If a log has several ends, use the lowest of those whose named entry is here. If none
+//   of the named entries is here, use the lowest end of all. Ends are compared by number
+//   and then by hash, byte by byte from the first. An end with the number 0 names no
+//   entry, so it is always here.
+//
+// While the named entry is missing, the entries with a lower number count, and an entry
+// that has something beyond the end in its `deps` waits for the named entry. Once it is
+// here, an entry in `deps` that is beyond the end counts as applied in two cases:
+//
+// - It is missing. If it arrives later, it counts from then on.
+// - It is damaged, or it comes after a damaged entry in its branch.
+//
+// It is not defined yet what holds for an entry in `deps` that is beyond the end and is
+// here, but is waiting itself or cannot be read because of an unknown field or operation.
+//
+// When a log gets an end, some entries that a device has applied may not count any more.
+// If so, the device writes one entry, possibly without operations, and names the last of
+// them on each branch in `deps`. Then it computes the folder again, and only then it
+// changes files. If there is no epoch that it can write in, it waits and changes no files.
+// So the applied changes stay in force on all devices. A removed device does none of this.
+//
+// In a log that has an end only from CloseLog, the device vouches for everything that can be
+// applied, even if it arrived after the end. The device looks for such entries again when
+// entries arrive, when the program starts and after it is restored from a backup, because
+// its own entry may have been lost.
+//
+// Nobody can vouch for a damaged or lost entry, or for those after it. The author writes
+// their changes once more in a new incarnation. If the author is gone, the user is told
+// and can restore them.
+//
+// CloseLog is for a branch that has stopped, for an entry that is lost for good, and for
+// a fork. A stopped branch is closed at the entry before the bad one. After a fork, the
+// end can be on any branch: what was applied from the others stays in force, because
+// devices vouch for it.
+//
+// RemoveMember does more to the entries beyond the end:
+//
+// - What no member has applied stays without effect. The user is told and can restore it.
+// - A Delete has no effect if its entry is beyond the ends from all RemoveMember records
+//   of the author, even if another entry vouches for it. The user is told. If the user
+//   confirms the deletion, the device writes its own Delete.
+//
+// Step 4 comes before all errors of the author, so nothing that a removed device writes
+// after its removal can stop a log for good, not even an unknown operation. While the
+// named entry is missing, an entry with a lower number can stop its branch, but only
+// until the named entry arrives.
 syntax = "proto3";
 
 package hikae.entry.v1;
@@ -232,9 +299,11 @@ message Epoch {
 message EntryBody {
   // An earlier draft had a logical time here. Every device now computes it.
   reserved 1;
-  // Entries of other logs that the author had seen: the last one of each log that has
-  // moved on since the previous entry of the author. Each log at most once, whatever
-  // the number and the hash. The log of this entry is not allowed.
+  // Entries of other logs that the author had seen: the last one of each branch that has
+  // moved on since the previous entry of the author. So after a fork, one log can be here
+  // several times, once for each branch. Each hash at most once, whatever the log and the
+  // number. The log of this entry is not allowed. The author can also vouch for entries
+  // beyond the end of their log here.
   repeated LogHead deps = 2;
   int64 wall_time_ms = 3; // milliseconds since the Unix epoch, for display only
   repeated Op ops = 4; // at most 1000, applied in this order

@@ -56,29 +56,30 @@ message SetRole {
 
 message RemoveMember {
   bytes device = 1; // 32 bytes
-  // The ends of its logs. In each of them, only the named entry and those before it, found
-  // through prev_hash, count. All its other entries are dropped, even accepted ones, and so
-  // are its logs that are not named here. See step 4 in entry.proto.
+  // The ends of its logs. A log that is not named here ends before its first entry. Entries
+  // beyond the end are kept, but they count only if another entry vouches for them, and even
+  // then their Delete operations have no effect. See "Ends of logs" in entry.proto.
   repeated LastEntry last_entries = 2;
 }
 
-// Ends one log at the named entry. Only this entry and those before it, found through
-// prev_hash, count. All others in this log are dropped, even accepted ones. After a fork,
-// the named entry is the last one that both branches share. Unlike RemoveMember, this does
-// not touch the other logs of the device.
+// Ends one log at the named entry. This entry and those before it, found through prev_hash,
+// count. All others in this log are kept, but they count only if another entry vouches for
+// them. After a fork, the named entry can be on any branch. Unlike RemoveMember, this does
+// not touch the other logs of the device, and Delete operations beyond the end can have an
+// effect. See "Ends of logs" in entry.proto.
 message CloseLog {
   bytes folder = 1; // 16 bytes
   bytes device = 2; // 32 bytes
   fixed64 incarnation = 3;
-  uint64 seq = 4; // 0 if no entry of this log counts
+  uint64 seq = 4; // 0 if the log ends before its first entry
   bytes hash = 5; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
-// Every folder has its own log for each device and incarnation.
+// The end of one log. Every folder has its own log for each device and incarnation.
 message LastEntry {
   bytes folder = 1; // 16 bytes
   fixed64 incarnation = 2;
-  uint64 seq = 3; // 0 if no entry of this log counts
+  uint64 seq = 3; // 0 if the log ends before its first entry
   bytes hash = 4; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
