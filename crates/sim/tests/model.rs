@@ -33,7 +33,7 @@ const G: NodeId = node_id(0xf2, FILE);
 const L: NodeId = node_id(0xf3, LINK);
 const D: NodeId = node_id(0xd1, DIR);
 const E: NodeId = node_id(0xd2, DIR);
-/// Used as a parent, but usually nothing creates it.
+/// Used as a parent and moved, but usually nothing creates it.
 const P: NodeId = node_id(0xd3, DIR);
 
 /// The last byte of an ID is the kind.
@@ -43,11 +43,29 @@ const fn node_id(id: u8, kind: u8) -> NodeId {
     NodeId(bytes)
 }
 
+/// Any number of folders. Number 0 is the root.
+fn folder(no: u32) -> NodeId {
+    if no == 0 {
+        return ROOT;
+    }
+    let mut id = D;
+    id.0[..4].copy_from_slice(&no.to_be_bytes());
+    id
+}
+
 fn create(node: NodeId, parent: NodeId) -> Op {
     Op::Create {
         node,
         parent,
         name: "name".to_owned(),
+    }
+}
+
+fn rename(node: NodeId, parent: NodeId, name: &str) -> Op {
+    Op::Move {
+        node,
+        parent,
+        name: name.to_owned(),
     }
 }
 
@@ -144,9 +162,32 @@ fn notices(state: &FolderState) -> Vec<Notice> {
     state.snapshot().notices.into_iter().collect()
 }
 
+/// Where a node lies and what it is called.
+fn place(state: &FolderState, id: NodeId) -> Option<(NodeId, String)> {
+    node(state, id).place
+}
+
+fn at(parent: NodeId, name: &str) -> Option<(NodeId, String)> {
+    Some((parent, name.to_owned()))
+}
+
+/// Delivers scenarios that have no cuts.
+fn check_scenarios(names: &[&str]) {
+    scenarios::check(names, |inputs| {
+        let mut state = new_state();
+        for input in inputs {
+            match input {
+                Input::Entry(entry) => state.insert([entry.clone()]),
+                Input::Cut(cut) => panic!("unexpected cut: {cut:?}"),
+            };
+        }
+        (state.snapshot(), BTreeSet::new())
+    });
+}
+
 #[test]
 fn scenarios_without_moves_and_cuts() {
-    let names = [
+    check_scenarios(&[
         "seen_version_is_replaced",
         "concurrent_edits_conflict",
         "edit_of_an_old_copy_conflicts",
@@ -172,17 +213,23 @@ fn scenarios_without_moves_and_cuts() {
         "branch_stays_in_its_log",
         "every_create_of_a_folder_is_a_version",
         "smallest_create_in_a_circle_gives_no_place",
-    ];
-    scenarios::check(&names, |inputs| {
-        let mut state = new_state();
-        for input in inputs {
-            match input {
-                Input::Entry(entry) => state.insert([entry.clone()]),
-                Input::Cut(cut) => panic!("unexpected cut: {cut:?}"),
-            };
-        }
-        (state.snapshot(), BTreeSet::new())
-    });
+    ]);
+}
+
+#[test]
+fn scenarios_with_moves() {
+    check_scenarios(&[
+        "later_move_wins",
+        "cycle_is_skipped",
+        "earlier_move_makes_room",
+        "rename_and_edit_both_apply",
+        "rename_of_a_deleted_file_is_reported",
+        "own_rename_before_a_deletion_is_not_reported",
+        "node_without_create_is_reported",
+        "node_without_a_create_keeps_its_folder",
+        "folder_without_a_create_is_not_a_parent",
+        "circle_through_a_folder_without_create_is_skipped",
+    ]);
 }
 
 // Random histories
@@ -204,7 +251,7 @@ struct Choice {
 fn choices(len: usize) -> impl Strategy<Value = Vec<Choice>> {
     let any = 0..usize::MAX;
     let op = (
-        0..20u8,
+        0..23u8,
         any.clone(),
         any.clone(),
         prop::collection::vec(any.clone(), 0..4),
@@ -214,7 +261,7 @@ fn choices(len: usize) -> impl Strategy<Value = Vec<Choice>> {
         0..24u8,
         any.clone(),
         prop::collection::vec(any, 0..4),
-        prop::collection::vec(op, 0..5),
+        prop::collection::vec(op, 0..6),
         0..160u8,
     );
     let choice = choice.prop_map(|(log, prev, any, deps, ops, mistake)| Choice {
@@ -234,7 +281,7 @@ fn pick<T: Copy>(from: &[T], number: usize) -> Option<T> {
 
 /// Few logs and nodes, so that most steps meet each other.
 fn random_story(choices: &[Choice]) -> Story {
-    const NODES: [NodeId; 5] = [F, G, L, D, E];
+    const NODES: [NodeId; 6] = [F, G, L, D, E, P];
     let mut story = Story::default();
     let mut steps: Vec<(StepNo, LogId)> = Vec::new();
     // For every node, the operations that could be a version or a pin.
@@ -282,9 +329,19 @@ fn random_story(choices: &[Choice]) -> Story {
         let mut ops: Vec<Op> = Vec::new();
         for (kind, number, other, base) in &choice.ops {
             let place = ops.len() as u16;
-            let node = NODES[number % NODES.len()];
-            let parent = pick(&[ROOT, D, E, P], *other).filter(|parent| *parent != node);
-            let parent = parent.unwrap_or(ROOT);
+            let is_move = matches!(kind, 14..18);
+            // P is only moved.
+            let node = NODES[number % (NODES.len() - usize::from(!is_move))];
+            let parents = [ROOT, D, E, P, D, E];
+            let parents = parents.into_iter().filter(|parent| *parent != node);
+            let parent = pick(&parents.collect::<Vec<_>>(), *other).expect("there are others");
+            // No other operation has this name.
+            let name = format!("{}.{place}", step.0);
+            let create = Op::Create {
+                node,
+                parent,
+                name: name.clone(),
+            };
             // Now and then, a name of another node.
             let from = if number / 8 % 16 == 0 { F } else { node };
             let known = named.entry(from).or_default();
@@ -303,10 +360,10 @@ fn random_story(choices: &[Choice]) -> Story {
                 })
                 .collect();
             let op = match kind {
-                0..4 => create(node, parent),
+                0..5 => create,
                 // A folder has no contents.
-                4..11 if node.kind() == Some(NodeKind::Dir) => create(node, parent),
-                4..11 => Op::Put {
+                5..11 if node.kind() == Some(NodeKind::Dir) => create,
+                5..11 => Op::Put {
                     node,
                     base,
                     manifest: Manifest::Inline(vec![chunk((other % 2) as u8, 1)]),
@@ -314,12 +371,8 @@ fn random_story(choices: &[Choice]) -> Story {
                     exec: other / 2 % 4 == 0,
                 },
                 11..14 => delete(node, &base),
-                14 => Op::Move {
-                    node,
-                    parent,
-                    name: "moved".to_owned(),
-                },
-                15..18 => match base.first() {
+                14..18 => rename(node, parent, &name),
+                18..21 => match base.first() {
                     Some(version) => Op::Pin {
                         node,
                         version: *version,
@@ -454,7 +507,7 @@ proptest! {
 
             // Whatever looks different is named.
             let after = state.snapshot();
-            let (nodes, logs) = different(&before, &after);
+            let (nodes, logs) = different(&before, &after, &entries);
             prop_assert!(changed.nodes.is_superset(&nodes), "{:?}, {:?}", nodes, changed);
             prop_assert!(changed.logs.is_superset(&logs), "{:?}, {:?}", logs, changed);
             before = after;
@@ -485,18 +538,19 @@ proptest! {
             prop_assert_eq!(&changed.rejected, &expected.rejected);
             prop_assert!(changed.nodes.is_subset(&expected.nodes));
             prop_assert!(changed.logs.is_subset(&expected.logs));
-            let (nodes, logs) = different(&before, &after);
+            let (nodes, logs) = different(&before, &after, &entries);
             prop_assert!(changed.nodes.is_superset(&nodes));
             prop_assert!(changed.logs.is_superset(&logs));
         }
     }
 
-    /// Names that lead in a circle, to later operations or to the same log. The format or the
-    /// hashes rule out most of this, but nothing here may depend on that.
+    /// Names that lead in a circle, to later operations or to the same log, and folders that lie in
+    /// themselves. The format or the hashes rule out most of this, but nothing here may depend on
+    /// that.
     #[test]
     fn strange_entries_do_no_harm(
         choices in choices(20),
-        changes in prop::collection::vec((0..5u8, 0..usize::MAX, 0..usize::MAX), 12),
+        changes in prop::collection::vec((0..6u8, 0..usize::MAX, 0..usize::MAX), 14),
         seed: u64,
     ) {
         let mut entries = entries(&random_story(&choices));
@@ -512,6 +566,12 @@ proptest! {
                 body.deps.push(name);
             }
             for op in &mut body.ops {
+                if let Op::Create { node, parent, .. } | Op::Move { node, parent, .. } = op
+                    && node.kind() == Some(NodeKind::Dir)
+                    && what == 5
+                {
+                    *parent = *node;
+                }
                 if let Op::Put { base, .. } | Op::Delete { base, .. } = op && what > 2 {
                     let op = (other % 5) as u16;
                     base.push(VersionId::SameEntry { op });
@@ -600,71 +660,167 @@ proptest! {
     #[test]
     fn places_and_times_follow_from_their_definitions(choices in choices(30)) {
         let entries = entries(&random_story(&choices));
+        check_places_and_times(&deliver(entries.clone()), &entries);
+    }
+
+    /// The same for renames that nobody had seen who deleted the node.
+    #[test]
+    fn unseen_renames_follow_from_their_definition(choices in choices(30)) {
+        let entries = entries(&random_story(&choices));
         let state = deliver(entries.clone());
         let snapshot = state.snapshot();
-        let acting = acting(&state, &entries);
-
-        let mut times: BTreeMap<Hash32, u64> = BTreeMap::new();
-        // Each round finds at least one more, unless one follows an entry that does not act.
-        for _ in 0..acting.len() {
-            for entry in entries.iter().filter(|entry| acting.contains(&entry.head())) {
+        let ops: BTreeMap<OpId, Op> = acting_ops(&state, &entries).into_iter().collect();
+        let by_hash: BTreeMap<Hash32, &Entry> = entries.iter().map(|e| (e.hash, e)).collect();
+        // Whether this entry or one before it is in the log and not below the number, or names
+        // such an entry.
+        let has_seen = |by: Hash32, rename: EntryRef| {
+            let mut branch =
+                std::iter::successors(by_hash.get(&by), |e| by_hash.get(&e.prev_hash));
+            branch.any(|entry| {
                 let Content::Opened(body) = &entry.content else { panic!("it acts") };
-                let is_first = entry.at.seq == 1;
-                let follows = body.deps.iter().map(|dep| dep.hash)
-                    .chain((!is_first).then_some(entry.prev_hash));
-                let known = follows.map(|hash| times.get(&hash).copied());
-                let known: Option<Vec<u64>> = known.collect();
-                if let Some(known) = known {
-                    times.insert(entry.hash, 1 + known.into_iter().max().unwrap_or(0));
+                let mut seen = body.deps.iter().map(|dep| dep.entry).chain([entry.at]);
+                seen.any(|at| at.log() == rename.log() && at.seq >= rename.seq)
+            })
+        };
+        for (id, node) in &snapshot.nodes {
+            let mut deleted_by: BTreeSet<Hash32> = BTreeSet::new();
+            for (by, op) in &ops {
+                let Op::Delete { node, base } = op else { continue };
+                let closes_one = base.iter().any(|version| {
+                    let version = match *version {
+                        VersionId::SameEntry { op } => OpId { op, ..*by },
+                        VersionId::OtherEntry { hash, op } => OpId { entry: hash, op },
+                    };
+                    match ops.get(&version) {
+                        Some(Op::Put { node, .. }) => node == id,
+                        Some(Op::Create { node, .. }) => {
+                            node == id && id.kind() == Some(NodeKind::Dir)
+                        }
+                        _ => false,
+                    }
+                });
+                if node == id && closes_one {
+                    deleted_by.insert(by.entry);
                 }
             }
-        }
-        prop_assert_eq!(times.len(), acting.len());
-        for (tip, time) in snapshot.logs.values().flat_map(|log| &log.tips) {
-            prop_assert_eq!(*time, times[&tip.hash]);
-        }
-
-        // The operations that create nodes, in the order of the operations.
-        let by_hash: BTreeMap<Hash32, &Entry> = entries.iter().map(|e| (e.hash, e)).collect();
-        let mut creates: Vec<(Order, NodeId, NodeId)> = Vec::new();
-        for (id, op) in acting_ops(&state, &entries) {
-            if let Op::Create { node, parent, .. } = op {
-                let at = by_hash[&id.entry].at;
-                let order = Order { time: times[&id.entry], at, entry: id.entry, op: id.op };
-                creates.push((order, node, parent));
-            }
-        }
-        creates.sort_by_key(|(order, ..)| *order);
-        let mut created: BTreeMap<NodeId, Order> = BTreeMap::new();
-        let mut places: BTreeMap<NodeId, NodeId> = BTreeMap::new();
-        for (order, node, parent) in creates {
-            if created.contains_key(&node) {
-                continue;
-            }
-            created.insert(node, order);
-            let mut above = std::iter::successors(Some(parent), |id| places.get(id).copied());
-            if !above.any(|id| id == node) {
-                places.insert(node, parent);
-            }
-        }
-        for (id, node) in &snapshot.nodes {
-            prop_assert_eq!(node.created, created.get(id).copied());
-            prop_assert_eq!(node.kind, created.get(id).and_then(|_| id.kind()));
-            let place = places.get(id).copied();
-            prop_assert_eq!(node.place.as_ref().map(|(parent, _)| *parent), place);
-            prop_assert_eq!(node.shown, is_shown(&snapshot, *id));
-
-            let no_create = node.shown && node.created.is_none();
-            let is_there = |parent: NodeId| parent == ROOT || created.contains_key(&parent);
-            let no_parent = node.shown && node.created.is_some() && !place.is_some_and(is_there);
-            prop_assert_eq!(snapshot.notices.contains(&Notice::NoCreate(*id)), no_create);
-            prop_assert_eq!(snapshot.notices.contains(&Notice::NoParent(*id)), no_parent);
+            let mut renames = ops.iter().filter(|(rename, op)| {
+                matches!(op, Op::Move { node, .. } if node == id)
+                    && !snapshot.notices.contains(&Notice::MoveSkipped(**rename))
+            });
+            let is_unseen = renames.any(|(rename, _)| {
+                let rename = by_hash[&rename.entry].at;
+                !deleted_by.iter().any(|by| has_seen(*by, rename))
+            });
+            let expected = node.versions.is_empty() && !deleted_by.is_empty() && is_unseen;
+            let notice = Notice::RenamedAndDeleted(*id);
+            prop_assert_eq!(snapshot.notices.contains(&notice), expected, "{:?}", id);
         }
     }
 }
 
+/// Computes the logical times, the places and what is shown once more, in the slow way that the
+/// rules describe.
+fn check_places_and_times(state: &FolderState, entries: &[Entry]) {
+    let snapshot = state.snapshot();
+    let acting = acting(state, entries);
+
+    let mut times: BTreeMap<Hash32, u64> = BTreeMap::new();
+    // Each round finds at least one more, unless one follows an entry that does not act.
+    for _ in 0..acting.len() {
+        for entry in entries
+            .iter()
+            .filter(|entry| acting.contains(&entry.head()))
+        {
+            let Content::Opened(body) = &entry.content else {
+                panic!("it acts")
+            };
+            let is_first = entry.at.seq == 1;
+            let follows = body
+                .deps
+                .iter()
+                .map(|dep| dep.hash)
+                .chain((!is_first).then_some(entry.prev_hash));
+            let known = follows.map(|hash| times.get(&hash).copied());
+            let known: Option<Vec<u64>> = known.collect();
+            if let Some(known) = known {
+                times.insert(entry.hash, 1 + known.into_iter().max().unwrap_or(0));
+            }
+        }
+    }
+    assert_eq!(times.len(), acting.len());
+    for (tip, time) in snapshot.logs.values().flat_map(|log| &log.tips) {
+        assert_eq!(*time, times[&tip.hash]);
+    }
+
+    // All operations, in their order.
+    let by_hash: BTreeMap<Hash32, &Entry> = entries.iter().map(|e| (e.hash, e)).collect();
+    let ops = acting_ops(state, entries).into_iter().map(|(id, op)| {
+        let at = by_hash[&id.entry].at;
+        (
+            Order {
+                time: times[&id.entry],
+                at,
+                entry: id.entry,
+                op: id.op,
+            },
+            op,
+        )
+    });
+    let ops: BTreeMap<Order, Op> = ops.collect();
+    let mut created: BTreeMap<NodeId, Order> = BTreeMap::new();
+    let mut places: BTreeMap<NodeId, (NodeId, String)> = BTreeMap::new();
+    let mut skipped: BTreeSet<OpId> = BTreeSet::new();
+    for (order, op) in ops {
+        let (Op::Create { node, parent, name } | Op::Move { node, parent, name }) = &op else {
+            continue;
+        };
+        let up = |id: &NodeId| places.get(id).map(|(parent, _)| *parent);
+        let is_circle = std::iter::successors(Some(*parent), up).any(|id| id == *node);
+        let place = (*parent, name.clone());
+        if matches!(op, Op::Move { .. }) {
+            if is_circle {
+                skipped.insert(OpId {
+                    entry: order.entry,
+                    op: order.op,
+                });
+            } else {
+                places.insert(*node, place);
+            }
+        } else if !created.contains_key(node) {
+            created.insert(*node, order);
+            if !is_circle {
+                places.entry(*node).or_insert(place);
+            }
+        }
+    }
+    let found = snapshot.notices.iter().filter_map(|notice| match notice {
+        Notice::MoveSkipped(id) => Some(*id),
+        _ => None,
+    });
+    assert_eq!(found.collect::<BTreeSet<_>>(), skipped);
+    for (id, node) in &snapshot.nodes {
+        assert_eq!(node.created, created.get(id).copied());
+        assert_eq!(node.kind, created.get(id).and_then(|_| id.kind()));
+        assert_eq!(node.place.as_ref(), places.get(id));
+        assert_eq!(node.shown, is_shown(&snapshot, *id));
+
+        let no_create = node.shown && node.created.is_none();
+        let has_parent = match places.get(id) {
+            Some((parent, _)) => *parent == ROOT || created.contains_key(parent),
+            None => node.created.is_none(),
+        };
+        let no_parent = node.shown && !has_parent;
+        assert_eq!(snapshot.notices.contains(&Notice::NoCreate(*id)), no_create);
+        assert_eq!(snapshot.notices.contains(&Notice::NoParent(*id)), no_parent);
+    }
+}
+
 /// The nodes and logs that look different in the second snapshot.
-fn different(before: &Snapshot, after: &Snapshot) -> (BTreeSet<NodeId>, BTreeSet<LogId>) {
+fn different(
+    before: &Snapshot,
+    after: &Snapshot,
+    entries: &[Entry],
+) -> (BTreeSet<NodeId>, BTreeSet<LogId>) {
     let nodes = before.nodes.keys().chain(after.nodes.keys());
     let nodes = nodes.filter(|id| {
         before.nodes.get(id) != after.nodes.get(id) || before.pins.get(id) != after.pins.get(id)
@@ -675,8 +831,14 @@ fn different(before: &Snapshot, after: &Snapshot) -> (BTreeSet<NodeId>, BTreeSet
     let mut logs: BTreeSet<LogId> = logs.copied().collect();
     for notice in before.notices.symmetric_difference(&after.notices) {
         match notice {
-            Notice::NoCreate(id) | Notice::NoParent(id) | Notice::ExecDiffers(id) => {
+            Notice::NoCreate(id)
+            | Notice::NoParent(id)
+            | Notice::RenamedAndDeleted(id)
+            | Notice::ExecDiffers(id) => {
                 nodes.insert(*id);
+            }
+            Notice::MoveSkipped(id) => {
+                nodes.insert(moved_node(entries, *id));
             }
             Notice::Forked(id) => {
                 logs.insert(*id);
@@ -685,6 +847,18 @@ fn different(before: &Snapshot, after: &Snapshot) -> (BTreeSet<NodeId>, BTreeSet
         }
     }
     (nodes, logs)
+}
+
+/// The node that this `Move` moves.
+fn moved_node(entries: &[Entry], id: OpId) -> NodeId {
+    let entry = entries.iter().find(|entry| entry.hash == id.entry);
+    match entry.map(|entry| &entry.content) {
+        Some(Content::Opened(body)) => match &body.ops[usize::from(id.op)] {
+            Op::Move { node, .. } => *node,
+            other => panic!("not a move: {other:?}"),
+        },
+        _ => panic!("the entry cannot be read"),
+    }
 }
 
 fn is_shown(snapshot: &Snapshot, id: NodeId) -> bool {
@@ -745,6 +919,24 @@ fn random_histories_reach_the_rules() {
                 nodes.values().any(empty),
             ),
             ("circle", nodes.values().any(circle)),
+            (
+                "a move is skipped",
+                notices.iter().any(|n| matches!(n, Notice::MoveSkipped(_))),
+            ),
+            (
+                "a rename that nobody had seen",
+                notices
+                    .iter()
+                    .any(|n| matches!(n, Notice::RenamedAndDeleted(_))),
+            ),
+            (
+                "a renamed node is deleted without a message",
+                ops.iter().any(|(_, op)| {
+                    matches!(op, Op::Move { node, .. } if nodes[node].versions.is_empty()
+                        && nodes[node].created.is_some()
+                        && !notices.contains(&Notice::RenamedAndDeleted(*node)))
+                }),
+            ),
             ("pin", !pins.is_empty()),
             (
                 "a version is closed without `deps`",
@@ -2001,14 +2193,6 @@ fn smaller_create_takes_the_file_to_another_folder() {
 
 /// `depth` deleted folders, each in the one before it, and the last one of them.
 fn deleted_folders(story: &mut Story, log: LogId, depth: u32) -> (StepNo, NodeId) {
-    let folder = |no: u32| match no {
-        0 => ROOT,
-        _ => {
-            let mut id = D;
-            id.0[..4].copy_from_slice(&no.to_be_bytes());
-            id
-        }
-    };
     let mut last = None;
     for start in (0..depth).step_by(500) {
         let numbers = start + 1..=depth.min(start + 500);
@@ -2089,6 +2273,613 @@ fn replacing_a_file_deep_inside_is_fast() {
         [F, G, dir].map(|id| node(&state, id).shown),
         [true, false, true]
     );
+}
+
+// Moves
+
+/// The nodes from this one upwards. Panics if the way does not end.
+fn way_up(state: &FolderState, id: NodeId) -> Vec<NodeId> {
+    let up = |id: &NodeId| Some(state.node(*id)?.place?.0);
+    let way: Vec<NodeId> = std::iter::successors(Some(id), up).take(100).collect();
+    assert!(way.len() < 100, "{id:?} lies in a circle: {way:?}");
+    way
+}
+
+/// Another device for every number. They are ordered as the numbers are, and all come before A.
+fn device(no: usize) -> LogId {
+    let mut id = [0x01; 32];
+    id[1..3].copy_from_slice(&(no as u16).to_be_bytes());
+    (DeviceId(id), 1)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// Some folders are never created, and two of the writers are the branches of one log.
+    #[test]
+    fn tree_never_has_cycles(
+        created in prop::collection::vec(any::<bool>(), 8),
+        moves in prop::collection::vec(
+            (0..5usize, 1..9u32, 0..9u32, any::<bool>(), 0..usize::MAX), 60),
+        seed: u64,
+    ) {
+        let mut story = Story::default();
+        let creates = (1..).zip(created).filter(|(_, is_created)| *is_created);
+        let creates = creates.map(|(no, _)| create(folder(no), ROOT)).collect();
+        let first = story.write(A, None, &[], creates);
+        let fork = story.write(X, None, &[first], vec![]);
+        let writers = [A, B, C, X, X];
+        let mut last = [Some(first), None, None, Some(fork), Some(fork)];
+        for (no, (writer, node, parent, with_dep, dep)) in moves.into_iter().enumerate() {
+            if node == parent {
+                continue;
+            }
+            let others = (0..5).filter(|other| writers[*other] != writers[writer]);
+            let others: Vec<StepNo> = others.filter_map(|other| last[other]).collect();
+            let dep = pick(&others, dep).filter(|_| with_dep);
+            let deps: Vec<StepNo> = dep.into_iter().collect();
+            let ops = vec![rename(folder(node), folder(parent), &format!("{no}"))];
+            last[writer] = Some(story.write(writers[writer], last[writer], &deps, ops));
+        }
+        let entries = entries(&story);
+        let mut state = new_state();
+        for entry in shuffled(entries.clone(), seed) {
+            state.insert([entry]);
+            for no in 1..9 {
+                way_up(&state, folder(no));
+            }
+        }
+        check_places_and_times(&state, &entries);
+        let mut at_once = new_state();
+        at_once.insert(entries);
+        prop_assert_eq!(state.snapshot(), at_once.snapshot());
+    }
+
+    /// Every move comes from another device, so it does not hold up the others.
+    #[test]
+    fn late_move_gives_the_same_tree(
+        moves in prop::collection::vec((1..7u32, 0..7u32), 20),
+    ) {
+        let mut story = Story::default();
+        // Nothing creates the last folder.
+        let creates = (1..6).map(|no| create(folder(no), folder(no / 2)));
+        let first = story.write(A, None, &[], creates.collect());
+        for (writer, (node, parent)) in moves.into_iter().enumerate() {
+            if node != parent {
+                let ops = vec![rename(folder(node), folder(parent), &format!("{writer}"))];
+                story.write(device(writer), None, &[first], ops);
+            }
+        }
+        let entries = entries(&story);
+        // Here, no move has to be undone.
+        let expected = deliver(entries.clone()).snapshot();
+        for late in 1..entries.len() {
+            let mut rest = entries.clone();
+            let late = rest.remove(late);
+            let mut state = deliver(rest);
+            let before = state.snapshot();
+            let changed = state.insert([late]);
+            prop_assert_eq!(&state.snapshot(), &expected);
+            let (nodes, _) = different(&before, &expected, &entries);
+            prop_assert!(changed.nodes.is_superset(&nodes), "{:?}, {:?}", nodes, changed.nodes);
+        }
+    }
+}
+
+/// E lies in D, so C cannot move D into E. Then an earlier move of B arrives that takes E out.
+#[test]
+fn skipped_move_works_when_room_appears() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT), create(E, D)]);
+    let b1 = story.write(B, None, &[a1], vec![rename(E, ROOT, "e")]);
+    let c1 = story.write(C, None, &[a1], vec![rename(D, E, "d")]);
+    let mut state = deliver([entry(&story, a1), entry(&story, c1)]);
+    let skipped = Notice::MoveSkipped(op_id(&story, c1, 0));
+    assert_eq!(notices(&state), [skipped]);
+    assert_eq!(place(&state, D), at(ROOT, "name"));
+
+    // B says nothing about D, but D has another place now.
+    let changed = state.insert([entry(&story, b1)]);
+    assert_eq!(notices(&state), []);
+    assert_eq!(
+        [D, E].map(|id| place(&state, id)),
+        [at(E, "d"), at(ROOT, "e")]
+    );
+    assert_eq!(changed.nodes, BTreeSet::from([D, E]));
+}
+
+/// The same, but C has moved D once more. So D stays where it is, and only the message ends.
+#[test]
+fn node_is_named_when_its_move_is_not_skipped_any_more() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT), create(E, D)]);
+    let b1 = story.write(B, None, &[a1], vec![rename(E, ROOT, "e")]);
+    let moves = vec![rename(D, E, "skipped"), rename(D, ROOT, "d")];
+    let c1 = story.write(C, None, &[a1], moves);
+    let mut state = deliver([entry(&story, a1), entry(&story, c1)]);
+    let before = node(&state, D);
+    assert_eq!(notices(&state), [Notice::MoveSkipped(op_id(&story, c1, 0))]);
+    let changed = state.insert([entry(&story, b1)]);
+    assert_eq!(notices(&state), []);
+    assert_eq!(node(&state, D), before);
+    assert_eq!(changed.nodes, BTreeSet::from([D, E]));
+}
+
+/// The other way round: the earlier move closes the circle, so the later one is skipped now.
+#[test]
+fn earlier_move_takes_the_place_away() {
+    let mut story = Story::default();
+    let ops = vec![create(D, ROOT), create(E, ROOT), create(G, E)];
+    let a1 = story.write(A, None, &[], ops);
+    let b1 = story.write(B, None, &[a1], vec![rename(D, E, "d")]);
+    let c1 = story.write(C, None, &[a1], vec![rename(E, D, "e")]);
+    let mut state = deliver([entry(&story, a1), entry(&story, c1)]);
+    assert_eq!(place(&state, E), at(D, "e"));
+    let changed = state.insert([entry(&story, b1)]);
+    assert_eq!(
+        [D, E].map(|id| place(&state, id)),
+        [at(E, "d"), at(ROOT, "name")]
+    );
+    assert_eq!(notices(&state), [Notice::MoveSkipped(op_id(&story, c1, 0))]);
+    // The file in E stays where it is.
+    assert_eq!(changed.nodes, BTreeSet::from([D, E]));
+}
+
+/// Only the folder that is far above closes the circle.
+#[test]
+fn circle_is_found_at_any_depth() {
+    let mut story = Story::default();
+    let folders = (1..10).map(|no| create(folder(no), folder(no - 1)));
+    let a1 = story.write(A, None, &[], folders.collect());
+    let into = |no| vec![rename(folder(1), folder(no), "moved")];
+    let mut last = a1;
+    let mut skipped = Vec::new();
+    for no in 2..10 {
+        last = story.write(A, Some(last), &[], into(no));
+        skipped.push(Notice::MoveSkipped(op_id(&story, last, 0)));
+    }
+    let state = state_of(&story);
+    assert_eq!(state.snapshot().notices, BTreeSet::from_iter(skipped));
+    assert_eq!(place(&state, folder(1)), at(ROOT, "name"));
+}
+
+/// The larger hash wins, whichever branch arrives first.
+#[test]
+fn moves_of_two_branches_are_ordered_by_hash() {
+    for node in [F, D] {
+        let mut story = Story::default();
+        let x1 = story.write(X, None, &[], vec![create(node, ROOT)]);
+        let names = ["a", "b"];
+        let moves = names.map(|name| {
+            let step = story.write(X, Some(x1), &[], vec![rename(node, ROOT, name)]);
+            (entry(&story, step).hash, name)
+        });
+        let (_, last) = moves.into_iter().max().unwrap();
+        for entries in orders(&entries(&story)) {
+            assert_eq!(place(&deliver(entries), node), at(ROOT, last));
+        }
+    }
+}
+
+#[test]
+fn create_after_move_keeps_the_name() {
+    for node in [F, D] {
+        let mut story = Story::default();
+        let b1 = story.write(B, None, &[], vec![rename(node, P, "moved")]);
+        let c1 = story.write(C, None, &[b1], vec![create(node, ROOT)]);
+        let created = entry(&story, c1).at;
+        for entries in orders(&entries(&story)) {
+            let state = deliver(entries);
+            assert_eq!(place(&state, node), at(P, "moved"));
+            assert_eq!(created_at(&state, node), (2, created));
+        }
+        // The same in one entry.
+        let mut story = Story::default();
+        let ops = vec![rename(node, P, "moved"), create(node, ROOT)];
+        story.write(B, None, &[], ops);
+        assert_eq!(place(&state_of(&story), node), at(P, "moved"));
+    }
+}
+
+/// The logical time and the entry of the smallest `Create`.
+fn created_at(state: &FolderState, id: NodeId) -> (u64, EntryRef) {
+    let created = node(state, id).created.expect("the node is created");
+    (created.time, created.at)
+}
+
+/// D lies in E, so the `Create` of E gives no place in D, and no later one gives a place either.
+/// Only a move does.
+#[test]
+fn create_cannot_close_a_cycle() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT)]);
+    let a2 = story.write(A, Some(a1), &[], vec![rename(D, E, "d")]);
+    let a3 = story.write(A, Some(a2), &[], vec![create(E, D)]);
+    let check = |story: &Story, expected: Option<(NodeId, String)>, messages: &[Notice]| {
+        for entries in orders(&entries(story)) {
+            let state = deliver(entries);
+            assert_eq!(place(&state, D), at(E, "d"));
+            assert_eq!(place(&state, E), expected);
+            assert_eq!(notices(&state), messages);
+            assert_eq!(
+                node(&state, E).versions.len(),
+                entries_that_create(story, E)
+            );
+        }
+    };
+    check(&story, None, &[Notice::NoParent(E)]);
+    let b1 = story.write(B, None, &[a3], vec![create(E, ROOT)]);
+    check(&story, None, &[Notice::NoParent(E)]);
+    story.write(C, None, &[b1], vec![rename(E, ROOT, "e")]);
+    check(&story, at(ROOT, "e"), &[]);
+}
+
+fn entries_that_create(story: &Story, id: NodeId) -> usize {
+    let is_create = |op: &Op| matches!(op, Op::Create { node, .. } if *node == id);
+    let creates = |entry: &Entry| match &entry.content {
+        Content::Opened(body) => body.ops.iter().any(is_create),
+        _ => false,
+    };
+    entries(story).iter().filter(|entry| creates(entry)).count()
+}
+
+/// D was named only as the parent of E. Its own `Create` comes later and has the smaller order,
+/// so E loses its place.
+#[test]
+fn parent_that_was_only_named_can_close_a_circle() {
+    let mut story = Story::default();
+    story.write(A, None, &[], vec![create(D, E)]);
+    story.write(B, None, &[], vec![create(E, D)]);
+    let [first, second] = [0, 1].map(|no| entries(&story)[no].clone());
+    let mut state = deliver([second]);
+    assert_eq!(place(&state, E), at(D, "name"));
+    let changed = state.insert([first]);
+    assert_eq!(place(&state, D), at(E, "name"));
+    assert_eq!(place(&state, E), None);
+    assert_eq!(notices(&state), [Notice::NoParent(E)]);
+    assert_eq!(changed.nodes, BTreeSet::from([D, E]));
+
+    // The same for a move, and with a folder in between.
+    let mut story = Story::default();
+    story.write(A, None, &[], vec![rename(D, P, "d")]);
+    let ops = vec![rename(P, E, "p"), rename(E, D, "e")];
+    let b1 = story.write(B, None, &[], ops);
+    let [first, second] = [0, 1].map(|no| entries(&story)[no].clone());
+    let mut state = deliver([second]);
+    assert_eq!(place(&state, E), at(D, "e"));
+    state.insert([first]);
+    let places = [D, P, E].map(|id| place(&state, id));
+    assert_eq!(places, [at(P, "d"), at(E, "p"), None]);
+    assert_eq!(notices(&state), [Notice::MoveSkipped(op_id(&story, b1, 1))]);
+}
+
+/// A new folder arrives before older moves. Its place has to survive when they are done again.
+#[test]
+fn new_folder_stays_when_older_moves_are_repeated() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT)]);
+    let c1 = story.write(C, None, &[a1], vec![rename(D, ROOT, "last")]);
+    // Neither has been named before, and both come before C:1 in the order.
+    let new = vec![create(E, D), create(P, E), create(G, P)];
+    let a2 = story.write(A, Some(a1), &[], new);
+    let b1 = story.write(B, None, &[a1], vec![rename(D, P, "first")]);
+    let mut state = deliver([a1, c1, a2].map(|step| entry(&story, step)));
+    let expected = [at(ROOT, "last"), at(D, "name"), at(E, "name")];
+    assert_eq!([D, E, P].map(|id| place(&state, id)), expected);
+    let changed = state.insert([entry(&story, b1)]);
+    assert_eq!([D, E, P].map(|id| place(&state, id)), expected);
+    assert_eq!(notices(&state), [Notice::MoveSkipped(op_id(&story, b1, 0))]);
+    // Everything else only moved in between.
+    assert_eq!(changed.nodes, BTreeSet::from([D]));
+}
+
+/// A deleted folder is shown as long as it holds a shown file, wherever the file was before.
+#[test]
+fn move_shows_and_hides_folders() {
+    let mut story = Story::default();
+    let same = |op| VersionId::SameEntry { op };
+    let ops = [
+        vec![create(D, ROOT), delete(D, &[same(0)])],
+        vec![create(E, ROOT), delete(E, &[same(2)])],
+        vec![create(P, D), delete(P, &[same(4)])],
+        vec![create(F, P), put(F, &[], 1)],
+    ];
+    let a1 = story.write(A, None, &[], ops.concat());
+    let a2 = story.write(A, Some(a1), &[], vec![rename(P, E, "p")]);
+    let a3 = story.write(A, Some(a2), &[], vec![rename(F, ROOT, "f")]);
+    let mut state = new_state();
+    let mut insert = |step| {
+        let changed = state.insert([entry(&story, step)]);
+        let shown = [D, E, P, F].map(|id| node(&state, id).shown);
+        let inside = [D, E, P].map(|id| state.children(id));
+        (changed.nodes, shown, inside)
+    };
+    let (_, shown, inside) = insert(a1);
+    assert_eq!(shown, [true, false, true, true]);
+    assert_eq!(inside, [vec![P], vec![], vec![F]]);
+    let (changed, shown, inside) = insert(a2);
+    assert_eq!(changed, BTreeSet::from([D, E, P]));
+    assert_eq!(shown, [false, true, true, true]);
+    assert_eq!(inside, [vec![], vec![P], vec![F]]);
+    let (changed, shown, inside) = insert(a3);
+    assert_eq!(changed, BTreeSet::from([E, P, F]));
+    assert_eq!(shown, [false, false, false, true]);
+    assert_eq!(inside, [vec![], vec![P], vec![]]);
+}
+
+/// Delivers the entries in every order, and says whether the message is there.
+fn is_reported(story: &Story, id: NodeId) -> bool {
+    let answers = orders(&entries(story)).into_iter().map(|entries| {
+        let state = deliver(entries);
+        assert_eq!(node(&state, id).versions, []);
+        notices(&state).contains(&Notice::RenamedAndDeleted(id))
+    });
+    let answers: BTreeSet<bool> = answers.collect();
+    assert_eq!(answers.len(), 1, "the order of arrival matters");
+    answers.contains(&true)
+}
+
+/// A creates the node. The last operation of this entry is its version.
+fn new_node(story: &mut Story, id: NodeId) -> (StepNo, VersionId) {
+    let ops = if id == F {
+        file(F)
+    } else {
+        vec![create(id, ROOT)]
+    };
+    let last = ops.len() as u16 - 1;
+    let step = story.write(A, None, &[], ops);
+    (step, version(step, last))
+}
+
+#[test]
+fn every_unseen_rename_is_reported() {
+    for id in [F, D] {
+        let mut story = Story::default();
+        let (a1, only) = new_node(&mut story, id);
+        let b1 = story.write(B, None, &[a1], vec![rename(id, ROOT, "1")]);
+        let b2 = story.write(B, Some(b1), &[], vec![rename(id, ROOT, "2")]);
+        for (seen, expected) in [(a1, true), (b1, true), (b2, false)] {
+            let mut story = story.clone();
+            story.write(C, None, &[seen], vec![delete(id, &[only])]);
+            assert_eq!(is_reported(&story, id), expected, "{id:?}, {seen:?}");
+        }
+
+        // Each of them had seen one of the renames.
+        let mut story = Story::default();
+        let (a1, only) = new_node(&mut story, id);
+        let b1 = story.write(B, None, &[a1], vec![rename(id, ROOT, "1")]);
+        let c1 = story.write(C, None, &[a1], vec![rename(id, ROOT, "2")]);
+        story.write(X, None, &[b1], vec![delete(id, &[only])]);
+        assert!(is_reported(&story, id));
+        story.write(X_NEW, None, &[c1], vec![delete(id, &[only])]);
+        assert!(!is_reported(&story, id));
+    }
+}
+
+/// The branches of the log with the rename are not told apart, those of the other log are.
+#[test]
+fn only_the_branch_of_the_deletion_counts() {
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    let x1 = story.write(X, None, &[a1], vec![]);
+    story.write(X, Some(x1), &[], vec![rename(F, ROOT, "x")]);
+    let other = story.write(X, Some(x1), &[], vec![]);
+
+    // The entry with the same number is on the other branch.
+    let mut same_number = story.clone();
+    same_number.write(C, None, &[other], vec![delete(F, &[only])]);
+    assert!(!is_reported(&same_number, F));
+    let mut own_number = story.clone();
+    own_number.write(X, Some(other), &[], vec![delete(F, &[only])]);
+    assert!(!is_reported(&own_number, F));
+    let mut smaller_number = story.clone();
+    smaller_number.write(C, None, &[x1], vec![delete(F, &[only])]);
+    assert!(is_reported(&smaller_number, F));
+
+    // C names the rename only on the branch without the deletion.
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    let b1 = story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+    let c1 = story.write(C, None, &[a1], vec![]);
+    let seen = story.write(C, Some(c1), &[b1], vec![]);
+    let not_seen = story.write(C, Some(c1), &[], vec![]);
+    for (last, expected) in [(seen, false), (not_seen, true)] {
+        let mut story = story.clone();
+        story.write(C, Some(last), &[], vec![delete(F, &[only])]);
+        assert_eq!(is_reported(&story, F), expected);
+    }
+}
+
+#[test]
+fn only_what_counts_is_reported() {
+    // A skipped move does not count, and one that works after all does.
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT), create(E, D)]);
+    story.write(C, None, &[a1], vec![rename(D, E, "d")]);
+    story.write(X, None, &[a1], vec![delete(D, &[version(a1, 0)])]);
+    assert!(!is_reported(&story, D));
+    story.write(B, None, &[a1], vec![rename(E, ROOT, "e")]);
+    assert!(is_reported(&story, D));
+
+    // C had seen the rename, but its deletion closes nothing.
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    let b1 = story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+    story.write(C, None, &[b1], vec![delete(F, &[])]);
+    story.write(X, None, &[a1], vec![delete(F, &[only])]);
+    assert!(is_reported(&story, F));
+
+    // As long as there is a version, the file is not deleted.
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+    let x1 = story.write(X, None, &[a1], vec![delete(F, &[only])]);
+    let c1 = story.write(C, None, &[a1], vec![put(F, &[only], 2)]);
+    for entries in orders(&entries(&story)) {
+        assert_eq!(notices(&deliver(entries)), []);
+    }
+    // The author of this deletion had not seen the rename either.
+    story.write(X, Some(x1), &[c1], vec![delete(F, &[version(c1, 0)])]);
+    assert!(is_reported(&story, F));
+}
+
+/// C had seen the rename. But the version that it deletes waits for a missing entry, so for now it
+/// has closed nothing.
+#[test]
+fn deletion_counts_once_the_version_acts() {
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    let missing = story.write(A, Some(a1), &[], vec![]);
+    let b1 = story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+    let waits = story.write(X_NEW, None, &[missing], vec![put(F, &[], 2)]);
+    story.write(C, None, &[b1], vec![delete(F, &[version(waits, 0)])]);
+    story.write(X, None, &[a1], vec![delete(F, &[only])]);
+    let late = entry(&story, missing);
+    let rest: Vec<Entry> = entries(&story)
+        .into_iter()
+        .filter(|entry| *entry != late)
+        .collect();
+    for seed in 0..12 {
+        let mut state = deliver(shuffled(rest.clone(), seed));
+        assert_eq!(notices(&state), [Notice::RenamedAndDeleted(F)]);
+        let changed = state.insert([late.clone()]);
+        assert_eq!(node(&state, F).versions, []);
+        assert_eq!(notices(&state), []);
+        assert_eq!(changed.nodes, BTreeSet::from([F]));
+    }
+}
+
+/// C had seen the rename and closed a version, but by an edit. X deletes the edited file and had
+/// not seen the rename.
+#[test]
+fn edit_is_no_deletion() {
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    let b1 = story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+    let c1 = story.write(C, None, &[b1], vec![put(F, &[only], 2)]);
+    story.write(X, None, &[c1], vec![delete(F, &[version(c1, 0)])]);
+    assert!(is_reported(&story, F));
+}
+
+/// The rename was seen, but the answer names the node anyway: the message is gone.
+#[test]
+fn ended_message_is_named_in_the_answer() {
+    let mut story = Story::default();
+    let (a1, only) = new_node(&mut story, F);
+    let b1 = story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+    story.write(C, None, &[a1], vec![delete(F, &[only])]);
+    story.write(X, None, &[b1], vec![delete(F, &[only])]);
+    let mut all = entries(&story);
+    let last = all.pop().unwrap();
+    let mut state = deliver(all);
+    assert_eq!(notices(&state), [Notice::RenamedAndDeleted(F)]);
+    let changed = state.insert([last]);
+    assert_eq!(notices(&state), []);
+    assert_eq!(changed.nodes, BTreeSet::from([F]));
+}
+
+/// `depth` folders, each in the one before it, and the last entry.
+fn nested_folders(story: &mut Story, log: LogId, depth: u32) -> StepNo {
+    let mut last = None;
+    for start in (0..depth).step_by(1000) {
+        let numbers = start + 1..=depth.min(start + 1000);
+        let creates = numbers.map(|no| create(folder(no), folder(no - 1)));
+        last = Some(story.write(log, last, &[], creates.collect()));
+    }
+    last.expect("there are folders")
+}
+
+#[test]
+fn deep_tree_does_not_overflow_the_stack() {
+    const DEPTH: u32 = 100_000;
+    let mut story = Story::default();
+    let last = nested_folders(&mut story, A, DEPTH);
+    let into_itself = rename(folder(1), folder(DEPTH), "moved");
+    let last = story.write(A, Some(last), &[], vec![into_itself]);
+    let mut state = new_state();
+    state.insert(entries(&story));
+    let snapshot = state.snapshot();
+    assert_eq!(snapshot.nodes.len(), DEPTH as usize);
+    assert!(snapshot.nodes.values().all(|node| node.shown));
+    let skipped = Notice::MoveSkipped(op_id(&story, last, 0));
+    assert_eq!(snapshot.notices, BTreeSet::from([skipped]));
+    assert_eq!(state.clone().state_hash(), state.state_hash());
+}
+
+/// The entries of a story, and those that come after the first `len`.
+fn split(story: &Story, len: usize) -> (Vec<Entry>, Vec<Entry>) {
+    let mut all = entries(story);
+    let late = all.split_off(len);
+    (all, late)
+}
+
+const DEPTH: u32 = 64_000;
+
+/// One entry with a smaller `Create` for each of the folders at the bottom.
+fn smaller_creates() -> (Vec<Entry>, Vec<Entry>) {
+    let mut story = Story::default();
+    nested_folders(&mut story, C, DEPTH);
+    let before = entries(&story).len();
+    let creates = (DEPTH - 998..=DEPTH).map(|no| create(folder(no), folder(no - 1)));
+    story.write(A, None, &[], creates.collect());
+    split(&story, before)
+}
+
+/// One entry that moves a folder with another one in it to the bottom and back.
+fn moves_to_the_bottom() -> (Vec<Entry>, Vec<Entry>) {
+    let mut story = Story::default();
+    let last = nested_folders(&mut story, C, DEPTH);
+    let last = story.write(C, Some(last), &[], vec![create(E, ROOT), create(P, E)]);
+    let before = entries(&story).len();
+    let moves = (0..1000).map(|no| rename(E, folder(DEPTH - no % 2), "moved"));
+    story.write(C, Some(last), &[], moves.collect());
+    split(&story, before)
+}
+
+/// A single move that comes before `len` others.
+fn move_before_others(len: u32) -> (Vec<Entry>, Vec<Entry>) {
+    let mut story = Story::default();
+    let last = nested_folders(&mut story, C, DEPTH);
+    let others = DEPTH + 1..DEPTH + 501;
+    let creates = others.flat_map(|no| {
+        let inside = create(folder(no + 500), folder(no));
+        [create(folder(no), ROOT), inside]
+    });
+    let last = story.write(C, Some(last), &[], creates.collect());
+    let mut end = last;
+    for start in (0..len).step_by(1000) {
+        let moves = (start..start + 1000).map(|no| {
+            let node = folder(DEPTH + 1 + no % 500);
+            rename(node, folder(DEPTH - no * 7919 % DEPTH), "moved")
+        });
+        end = story.write(C, Some(end), &[], moves.collect());
+    }
+    let before = entries(&story).len();
+    // It has the same logical time as the first of the others, and the smaller device.
+    let late = rename(folder(DEPTH + 1), folder(DEPTH + 2), "late");
+    story.write(A, None, &[last], vec![late]);
+    split(&story, before)
+}
+
+/// If every operation went up to the root, each of these would take far longer.
+#[test]
+fn deep_circles_are_found_fast() {
+    for (what, (before, late)) in [
+        ("smaller creates", smaller_creates()),
+        ("moves to the bottom", moves_to_the_bottom()),
+        ("late move", move_before_others(100_000)),
+    ] {
+        let mut state = new_state();
+        let start = Instant::now();
+        state.insert(before);
+        println!("{what}, before: {:?}", start.elapsed());
+        let start = Instant::now();
+        let changed = state.insert(late);
+        println!("{what}: {:?}", start.elapsed());
+        assert_fast(start);
+        assert_eq!(changed.applied.len(), 1);
+        assert_eq!(notices(&state), []);
+    }
 }
 
 // The hash of the state

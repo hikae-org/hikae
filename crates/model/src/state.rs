@@ -44,7 +44,8 @@ pub struct Changed {
     pub dropped: Vec<LogHead>,
     /// Entries that turned out to be in a wrong place.
     pub rejected: Vec<LogHead>,
-    /// All nodes with another [`NodeView`], other pins or other messages.
+    /// All nodes with another [`NodeView`], other pins or other messages. A message about a skipped
+    /// `Move` belongs to the node that it would have moved.
     pub nodes: BTreeSet<NodeId>,
     /// All logs with another [`LogView`] or other messages.
     pub logs: BTreeSet<LogId>,
@@ -71,7 +72,8 @@ impl FolderState {
     /// If there are many, pass all of them in one call, and read the answers once after it.
     /// [`log`](Self::log) and [`missing`](Self::missing) go through all names that entries still
     /// wait for. So with a call after every entry, the time would grow with the number of these
-    /// names.
+    /// names. And if a call brings old operations on folders, all later ones are carried out
+    /// again, once for the whole call.
     ///
     /// An entry that is here already changes nothing, unless more is known about its
     /// [`content`](Entry::content) now. An entry in a wrong place may be noticed only when the
@@ -95,7 +97,7 @@ impl FolderState {
         for entry in &arrival.applied {
             self.apply(*entry, &mut nodes);
         }
-        self.nodes.settle(&mut nodes);
+        self.nodes.settle(&self.logs, &mut nodes);
         for id in &nodes {
             if self.is_homeless(*id) {
                 self.homeless.insert(*id);
@@ -117,12 +119,8 @@ impl FolderState {
     /// either the entry can be read now, or it was refused.
     fn take_names_of(&mut self, hash: Hash32) -> Vec<(OpId, OpNo)> {
         let id = |op| OpId { entry: hash, op };
-        let first = OpNo { entry: 0, op: 0 };
-        let last = OpNo {
-            entry: EntryNo::MAX,
-            op: u16::MAX,
-        };
-        let names = self.unknown.range((id(0), first)..=(id(u16::MAX), last));
+        let names = (id(0), OpNo::FIRST)..=(id(u16::MAX), OpNo::LAST);
+        let names = self.unknown.range(names);
         let names: Vec<_> = names.copied().collect();
         for name in &names {
             self.unknown.remove(name);
@@ -221,6 +219,12 @@ impl FolderState {
                 snapshot.notices.insert(Notice::Forked(id));
             }
         }
+        let skipped = self.nodes.skipped_moves().map(|no| self.logs.id(no));
+        snapshot.notices.extend(skipped.map(Notice::MoveSkipped));
+        let unseen = self.nodes.unseen_renames();
+        snapshot
+            .notices
+            .extend(unseen.map(Notice::RenamedAndDeleted));
         for (id, node) in self.nodes.iter() {
             let pins = node
                 .pins()
@@ -264,13 +268,19 @@ impl FolderState {
 
     /// Where the node lies.
     fn place(&self, node: &Node) -> Option<(NodeId, &str)> {
-        self.first_place(node).filter(|_| node.has_place())
+        self.place_in(node.placed_by()?)
     }
 
     /// The parent and the name in the smallest `Create`, even if it would close a circle.
     fn first_place(&self, node: &Node) -> Option<(NodeId, &str)> {
-        match self.logs.op(node.created()?) {
-            Some(Op::Create { parent, name, .. }) => Some((*parent, name)),
+        self.place_in(node.created()?)
+    }
+
+    fn place_in(&self, no: OpNo) -> Option<(NodeId, &str)> {
+        match self.logs.op(no)? {
+            Op::Create { parent, name, .. } | Op::Move { parent, name, .. } => {
+                Some((*parent, name))
+            }
             _ => None,
         }
     }
@@ -289,8 +299,8 @@ impl FolderState {
     }
 
     /// The nodes that are shown in the root because they have no parent. If the `Create` of a node
-    /// would close a circle, its name and parent are in `place` here, but not in
-    /// [`node`](Self::node).
+    /// would close a circle and no `Move` places the node, the name and the parent in this `Create`
+    /// are in `place` here, but not in [`node`](Self::node).
     pub(crate) fn homeless(&self) -> impl Iterator<Item = NodeView> {
         self.homeless.iter().filter_map(|id| {
             let node = self.nodes.get(*id)?;
@@ -310,7 +320,7 @@ impl FolderState {
             }
             let has_parent = match &view.place {
                 Some((parent, _)) => self.is_created(*parent),
-                // Without a `Create`, no parent was ever named.
+                // Without a `Create` and a `Move`, no parent was ever named.
                 None => view.created.is_none(),
             };
             if !has_parent {
