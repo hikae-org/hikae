@@ -236,8 +236,8 @@
 // entry may have been lost. A removed device does none of this.
 //
 // Vouching does not help a damaged or lost entry, or those after it, because they cannot
-// be applied. The author writes their changes once more in a new incarnation. Until this
-// is done, the user is told and can restore them.
+// be applied. The author writes their changes once more in a new incarnation. If this
+// is not done when the log is closed, the user is told and can restore them.
 //
 // How to close a log:
 //
@@ -247,8 +247,8 @@
 // - After a fork, at an entry of any branch.
 //
 // A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
-// then on, the user does not see its errors any more, and it does not stop checkpoints and
-// cleaning up.
+// then on, it does not stop checkpoints and cleaning up, and the user does not see its bad
+// or lost entries as errors any more.
 //
 // What else is different after a removal:
 //
@@ -256,9 +256,9 @@
 //   user is told and can restore its changes.
 // - A Delete of the removed device has an effect only if at least one RemoveMember record
 //   covers its entry. While none of these records is here, it is enough that the number
-//   of the entry is lower than a number that a record names in this log. Otherwise the
-//   Delete has no effect, even if another entry vouches for its entry. The user is told.
-//   If the user confirms the deletion, a device writes its own Delete.
+//   of the entry is lower than the number of a named entry of this log that is missing.
+//   Otherwise the Delete has no effect, even if another entry vouches for its entry. The
+//   user is told. If the user confirms the deletion, a device writes its own Delete.
 //
 // Once a RemoveMember record is here, nothing in the log of the removed device can make
 // other logs wait, not even an unknown operation.
