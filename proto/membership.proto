@@ -61,8 +61,8 @@ message RemoveMember {
   // entry. The named entries and those before them, found through prev_hash, count if all
   // other RemoveMember records of this device cover them too. All other entries, after the
   // named ones or on other branches, are kept, but they count only if an entry of a device
-  // that is not removed vouches for them. Even then, their Delete operations may have no
-  // effect. See "Ends of logs" in entry.proto.
+  // that is not removed vouches for them. Even then, their Delete and Unpin operations may
+  // have no effect. See "Ends of logs" in entry.proto.
   repeated LastEntry last_entries = 2;
 }
 

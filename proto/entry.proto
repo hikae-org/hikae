@@ -277,6 +277,8 @@
 //   record names and that is missing. CloseLog does not matter for any of this. Otherwise
 //   the Delete has no effect, even if another entry vouches for its entry. The user is told.
 //   If the user confirms the deletion, a device writes its own Delete.
+// - The same holds for an Unpin of the removed device. Until the user confirms it, the
+//   version stays pinned.
 //
 // Once a RemoveMember record is here, nothing in the log of the removed device can make
 // other logs wait, not even an unknown operation.
