@@ -1,16 +1,17 @@
 //! Devices that only write and read log entries, built from the real crates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use crypto::rand_core::{TryCryptoRng, TryRng};
 use crypto::{
     ChainError, ChainVerifier, CryptoError, DevicePublic, DeviceSecret, EpochSecret, FolderKey,
-    SUITE_V1, Zeroizing, entry_hash, epoch_id, folder_key, open_entry, seal_entry, verify_entry,
+    SUITE_V1, VerifiedEntry, Zeroizing, entry_hash, epoch_id, folder_key, open_entry, seal_entry,
+    verify_entry,
 };
 use wire::{
     DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, NodeId, Op,
-    RawEntry, decode_raw, encode_raw,
+    RawEntry, decode_raw, encode_header, encode_raw,
 };
 
 pub const FOLDER: FolderId = FolderId([0xf0; 16]);
@@ -128,11 +129,13 @@ impl Author {
         }
     }
 
+    /// The entry of this log with the given number.
+    pub fn entry(&self, seq: u64) -> EntryRef {
+        EntryRef { seq, ..self.last }
+    }
+
     pub fn next(&self) -> EntryRef {
-        EntryRef {
-            seq: self.last.seq + 1,
-            ..self.last
-        }
+        self.entry(self.last.seq + 1)
     }
 
     pub fn header(&self, epoch: &Epoch) -> EntryHeader {
@@ -165,61 +168,118 @@ impl Author {
         if self.signer != self.device {
             raw = signed_by(self.signer, raw);
         }
+        self.sent(&raw)
+    }
+
+    /// The next entry says that it is from the epoch `claimed`, but its author knows only
+    /// the secret of `known`.
+    pub fn write_claiming(&mut self, claimed: &Epoch, known: &Epoch, body: &EntryBody) -> Vec<u8> {
+        let mut raw = self
+            .seal(&known.key(&self.folder), known, body)
+            .expect("the author follows the format");
+        raw.header_bytes = encode_header(&self.header(claimed));
+        self.sent(&signed_by(self.signer, raw))
+    }
+
+    fn sent(&mut self, raw: &RawEntry) -> Vec<u8> {
         self.last = self.next();
-        self.last_hash = entry_hash(&raw);
-        encode_raw(&raw)
+        self.last_hash = entry_hash(raw);
+        encode_raw(raw)
     }
 }
 
 /// Real devices take a random nonce. No test here depends on it.
 pub const NONCE: [u8; 24] = [7; 24];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
+    // The entry is not in its log.
     UnknownAuthor,
     NotVerified(CryptoError),
+    NotNext(ChainError),
+    // The entry is in its log, but it is not applied.
     UnknownEpoch,
     NotOpened(CryptoError),
-    NotNext(ChainError),
+    /// An entry before it in the same log is not applied.
+    Behind,
 }
 
-/// The reading end: checks the author, opens an entry with the key its header asks for
-/// and only then adds it to its log.
-#[derive(Default)]
-pub struct Reader {
+/// Stores entries and has no keys to open them.
+pub struct BlindNode {
     members: BTreeMap<DeviceId, DevicePublic>,
-    epochs: Vec<Epoch>,
     chain: ChainVerifier,
-    pub entries: BTreeMap<(FolderId, EntryRef), (Hash32, EntryBody)>,
+    /// Every entry that has taken its number.
+    pub logs: BTreeMap<(FolderId, EntryRef), Hash32>,
 }
 
-impl Reader {
-    pub fn new(epochs: &[Epoch]) -> Self {
+impl BlindNode {
+    pub fn new() -> Self {
         let members = [LAPTOP, PHONE, DESKTOP].map(|device| keys(device).public());
         Self {
             members: members.into_iter().map(|keys| (keys.id(), keys)).collect(),
-            epochs: epochs.to_vec(),
-            ..Self::default()
+            chain: ChainVerifier::default(),
+            logs: BTreeMap::new(),
         }
     }
 
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<EntryBody, Refusal> {
+    /// Checks the author and then the place in the log.
+    pub fn accept(&mut self, bytes: &[u8]) -> Result<VerifiedEntry, Refusal> {
         let (raw, header) = decode_raw(bytes).expect("every sender here follows the encoding");
         let author = self
             .members
             .get(&header.entry.device)
             .ok_or(Refusal::UnknownAuthor)?;
         let entry = verify_entry(author, raw).map_err(Refusal::NotVerified)?;
+        let hash = self.chain.accept(&entry).map_err(Refusal::NotNext)?;
+        self.logs.insert((header.folder, header.entry), hash);
+        Ok(entry)
+    }
+}
+
+/// A full device. It does the same as a blind node, and then opens the entry with the key
+/// its header asks for.
+pub struct Reader {
+    pub node: BlindNode,
+    epochs: Vec<Epoch>,
+    /// Logs with an entry that is not applied.
+    stopped: BTreeSet<(FolderId, DeviceId, u64)>,
+    /// The entries that are applied.
+    pub entries: BTreeMap<(FolderId, EntryRef), (Hash32, EntryBody)>,
+}
+
+impl Reader {
+    pub fn new(epochs: &[Epoch]) -> Self {
+        Self {
+            node: BlindNode::new(),
+            epochs: epochs.to_vec(),
+            stopped: BTreeSet::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<EntryBody, Refusal> {
+        let entry = self.node.accept(bytes)?;
+        let (device, incarnation) = entry.header().entry.log();
+        let log = (entry.header().folder, device, incarnation);
+        if self.stopped.contains(&log) {
+            return Err(Refusal::Behind);
+        }
+        let body = self.open(&entry).inspect_err(|_| {
+            self.stopped.insert(log);
+        })?;
+        let place = (entry.header().folder, entry.header().entry);
+        self.entries.insert(place, (entry.hash(), body.clone()));
+        Ok(body)
+    }
+
+    fn open(&self, entry: &VerifiedEntry) -> Result<EntryBody, Refusal> {
+        let header = entry.header();
         let epoch = self
             .epochs
             .iter()
             .find(|epoch| epoch.id == header.epoch)
             .ok_or(Refusal::UnknownEpoch)?;
-        let body = open_entry(&epoch.key(&header.folder), &entry).map_err(Refusal::NotOpened)?;
-        let hash = self.chain.accept(&entry).map_err(Refusal::NotNext)?;
-        self.entries
-            .insert((header.folder, header.entry), (hash, body.clone()));
-        Ok(body)
+        open_entry(&epoch.key(&header.folder), entry).map_err(Refusal::NotOpened)
     }
 
     /// Whether exactly this entry is here, not just one with its number.

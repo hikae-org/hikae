@@ -4,12 +4,12 @@ use chunker::{INLINE_MANIFEST_ROWS, content_id};
 use crypto::{ChainError, ChunkIdKey, CryptoError, Zeroizing, chunk_id};
 use wire::{
     ChunkRef, EntryBody, FolderId, Hash32, Manifest, Mtime, NodeId, Op, VersionId, WireError,
-    decode_body, encode_body, encode_header, encode_raw,
+    decode_body, encode_body,
 };
 
 use crate::support::{
-    Author, DESKTOP, Epoch, FOLDER, LAPTOP, PHONE, REMOVED, Reader, Refusal, body, rename,
-    signed_by,
+    Author, BlindNode, DESKTOP, Epoch, FOLDER, LAPTOP, PHONE, REMOVED, Reader, Refusal, body,
+    rename,
 };
 
 const NODE: NodeId = NodeId([1; 16]);
@@ -81,7 +81,8 @@ fn any_order_of_delivery_gives_the_same_logs() {
 }
 
 /// A removed device has the secret of epoch 1 and a copy of every log. Here it even has
-/// the keys of the phone, because it is the phone itself.
+/// the keys of the phone, because it is the phone itself. For the new epoch, see
+/// [`entry_without_the_secret_of_its_epoch_stops_only_its_log`].
 #[test]
 fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
     let [old, new] = [1, 2].map(Epoch::new);
@@ -100,16 +101,66 @@ fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
     let refusal = Refusal::NotNext(ChainError::OlderEpoch);
     assert_eq!(member.receive(&forged), Err(refusal));
 
-    // The new epoch in the header does not help without its secret.
-    let mut forged = phone
-        .seal(&old.key(&FOLDER), &old, &rename("forged"))
-        .unwrap();
-    forged.header_bytes = encode_header(&phone.header(&new));
-    let refusal = Refusal::NotOpened(CryptoError::Open);
-    let forged = encode_raw(&signed_by(PHONE, forged));
-    assert_eq!(member.receive(&forged), Err(refusal));
-
     assert!(member.receive(&phone.write(&new, &rename("next"))).is_ok());
+}
+
+/// The phone was removed and did not get the secret of the new epoch. Here the record
+/// about its removal is still on the way, so its entries count. It names the new epoch
+/// anyway, which everyone can see in the headers of others, and signs that itself.
+///
+/// The entry takes its number: a blind node cannot notice anything, and full devices must
+/// have the same log as the blind node. They cannot open it, and nothing in this log may
+/// be applied after it. Entries of other logs are accepted and opened as before. Stopping
+/// the folder and telling the user is not the task of this reader.
+#[test]
+fn entry_without_the_secret_of_its_epoch_stops_only_its_log() {
+    let [old, new] = [1, 2].map(Epoch::new);
+    let mut phone = Author::new(PHONE, 1);
+    let mut laptop = Author::new(LAPTOP, 1);
+    let mut member = Reader::new(&[old, new]);
+    let mut blind = BlindNode::new();
+
+    let not_opened = Refusal::NotOpened(CryptoError::Open);
+    for (what, bytes, expected) in [
+        ("good", phone.write(&old, &rename("before")), None),
+        ("other log", laptop.write(&old, &rename("one")), None),
+        (
+            "bad",
+            phone.write_claiming(&new, &old, &rename("forged")),
+            Some(not_opened),
+        ),
+        // Even with the right secret, a later entry cannot make up for the bad one.
+        (
+            "after the bad one",
+            phone.write(&new, &rename("after")),
+            Some(Refusal::Behind),
+        ),
+        (
+            "bad again",
+            phone.write_claiming(&new, &old, &rename("forged")),
+            Some(Refusal::Behind),
+        ),
+        ("other log", laptop.write(&new, &rename("two")), None),
+        ("other log", laptop.write(&new, &rename("three")), None),
+    ] {
+        assert!(blind.accept(&bytes).is_ok(), "{what}");
+        assert_eq!(member.receive(&bytes).err(), expected, "{what}");
+        assert_eq!(member.node.logs, blind.logs, "{what}");
+    }
+    let applied: Vec<_> = member.entries.keys().map(|(_, entry)| *entry).collect();
+    let mut expected = vec![phone.entry(1)];
+    expected.extend([1, 2, 3].map(|seq| laptop.entry(seq)));
+    expected.sort();
+    assert_eq!(applied, expected);
+
+    // The log cannot go around the bad entry: its number is taken for both.
+    let mut other = Author::new(PHONE, 1);
+    other.write(&old, &rename("before"));
+    let instead = other.write(&new, &rename("instead"));
+    let refusal = Refusal::NotNext(ChainError::Old);
+    assert_eq!(blind.accept(&instead).err(), Some(refusal));
+    let refusal = Refusal::NotNext(ChainError::Old);
+    assert_eq!(member.receive(&instead), Err(refusal));
 }
 
 /// The phone is restored from a backup and writes entry 1 again. Now two readers
