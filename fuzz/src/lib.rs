@@ -24,7 +24,7 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use wire::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS};
 use wire::{
     ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, MAX_BODY_BYTES,
-    MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, NodeId, Op, RawEntry, VersionId,
+    MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, NodeId, Op, RawEntry, VersionId, WireError,
     decode_body, decode_header, decode_raw, encode_body, encode_header, encode_raw,
     encode_unsigned,
 };
@@ -63,20 +63,33 @@ pub fn within_limit<T>(code: impl FnOnce() -> T) -> T {
 /// Reads the input as an entry and, on its own, as a header. A blind node reads
 /// headers without the rest.
 ///
-/// An accepted entry must encode to the same bytes. Returns whether the input is
-/// an accepted entry.
+/// An entry of a wrong length is refused before anything else is looked at, and the
+/// fuzzer would seldom keep the length. So such an input is also read once more after
+/// [`fitted`].
+///
+/// An accepted entry must encode to the same bytes. Returns whether the input is an
+/// accepted entry, after `fitted` if it was needed.
 pub fn check_decode_raw(data: &[u8]) -> bool {
     if let Ok(header) = within_limit(|| decode_header(data)) {
         assert_eq!(decode_header(&encode_header(&header)), Ok(header));
         check_numbers(data, &header);
     }
+    if !SIZES.contains(&data.len()) {
+        let result = within_limit(|| decode_raw(data));
+        assert_eq!(result, Err(WireError::EntrySize));
+        return check_entry(&fitted(data));
+    }
+    check_entry(data)
+}
+
+/// The lengths of an entry, written here once more.
+const SIZES: [usize; 4] = [4 << 10, 16 << 10, 64 << 10, 256 << 10];
+
+fn check_entry(data: &[u8]) -> bool {
     let Ok((raw, header)) = within_limit(|| decode_raw(data)) else {
         return false;
     };
-    assert!(
-        data.len() <= MAX_ENTRY_BYTES,
-        "an entry over the limit passed"
-    );
+    assert!(SIZES.contains(&data.len()), "a wrong length passed");
     assert!(
         within_limit(|| encode_raw(&raw)) == data,
         "an accepted entry has one encoding"
@@ -90,6 +103,34 @@ pub fn check_decode_raw(data: &[u8]) -> bool {
     assert!(signatures.starts_with(&[0x22, 64]) && signatures[2..].starts_with(&raw.ed25519));
     assert!(signatures[66..].starts_with(&[0x2a, 0xed, 0x19]) && signatures[69..] == raw.mldsa65);
     true
+}
+
+/// Makes the input as long as the smallest entry that can hold it, by putting zeros into
+/// the first field 3, the ciphertext. All other bytes stay. If there is no such field, it
+/// is added at the end.
+pub fn fitted(data: &[u8]) -> Vec<u8> {
+    let (start, end) = mutator::field_with_bytes(data, 3).unwrap_or((data.len(), data.len()));
+    let rest = [&data[..start], &data[end..]];
+    let len = rest.concat().len();
+    SIZES
+        .iter()
+        .find_map(|size| {
+            let zeros = content_len(size.checked_sub(len)?)?;
+            let mut field = vec![3 << 3 | 2];
+            mutator::write_number(zeros as u64, &mut None, &mut field);
+            field.resize(field.len() + zeros, 0);
+            Some([rest[0], &field, rest[1]].concat())
+        })
+        .unwrap_or_else(|| data.to_vec())
+}
+
+/// How many bytes a field holds if the whole field takes `size` bytes: one for its number,
+/// one to three for the length, and the rest.
+fn content_len(size: usize) -> Option<usize> {
+    (1..=3).find_map(|field| {
+        let len = size.checked_sub(1 + field)?;
+        (length_of_length(len) == field).then_some(len)
+    })
 }
 
 /// Compares the numbers of a header with the ones in its bytes. The parser is
@@ -337,7 +378,7 @@ pub fn check_chain(data: &[u8]) -> Vec<Result<Hash32, Refusal>> {
         };
         let (expected, added) = match model.author(&raw) {
             Ok(header) => {
-                let (expected, added) = model.accept(&raw, &header);
+                let (expected, added) = model.accept(entry_hash(&raw), &header);
                 (expected.map_err(Refusal::Chain), added)
             }
             Err(error) => (Err(Refusal::Author(error)), false),
@@ -532,12 +573,9 @@ fn entry(header_bytes: Vec<u8>, size: u8, fill: u8) -> RawEntry {
     let header = 1 + length_of_length(header_bytes.len()) + header_bytes.len();
     let nonce = 1 + 1 + 24;
     let signatures = 1 + 1 + 64 + 1 + 2 + 3309;
-    let len = (1..=3)
-        .filter_map(|field| {
-            let len = size.checked_sub(header + nonce + signatures + 1 + field)?;
-            (length_of_length(len) == field).then_some(len)
-        })
-        .next()
+    let len = size
+        .checked_sub(header + nonce + signatures)
+        .and_then(content_len)
         // No entry of this size holds such a header.
         .unwrap_or(16);
     RawEntry {
@@ -586,6 +624,9 @@ impl Model {
 
     /// The header, if the device in it wrote the entry.
     fn author(&self, raw: &RawEntry) -> Result<EntryHeader, CryptoError> {
+        if !SIZES.contains(&encode_raw(raw).len()) {
+            return Err(CryptoError::EntrySize);
+        }
         let header = decode_header(&raw.header_bytes).map_err(CryptoError::Header)?;
         if header.suite != SUITE_V1 {
             return Err(CryptoError::UnknownSuite(header.suite));
@@ -601,21 +642,10 @@ impl Model {
     }
 
     /// The expected answer, and whether the entry is added.
-    fn accept(
-        &mut self,
-        raw: &RawEntry,
-        header: &EntryHeader,
-    ) -> (Result<Hash32, ChainError>, bool) {
+    fn accept(&mut self, hash: Hash32, header: &EntryHeader) -> (Result<Hash32, ChainError>, bool) {
         let refuse = |error| (Err(error), false);
-        if ![4, 16, 64, 256]
-            .map(|kib| kib * 1024)
-            .contains(&encode_raw(raw).len())
-        {
-            return refuse(ChainError::EntrySize);
-        }
         let log = log_in(header);
         let (last, last_hash) = self.last(log);
-        let hash = entry_hash(raw);
         let seq = header.entry.seq;
         if seq < last {
             return refuse(ChainError::Old);

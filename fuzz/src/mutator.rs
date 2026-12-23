@@ -86,6 +86,32 @@ fn read_number(bytes: &mut &[u8]) -> Option<u64> {
     None
 }
 
+/// Where the first field with this number and a length begins and ends, if everything
+/// before it can be read.
+pub fn field_with_bytes(data: &[u8], wanted: u64) -> Option<(usize, usize)> {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let start = data.len() - rest.len();
+        let key = read_number(&mut rest)?;
+        match key & 7 {
+            0 => {
+                read_number(&mut rest)?;
+            }
+            1 => rest = rest.get(8..)?,
+            2 => {
+                let len = usize::try_from(read_number(&mut rest)?).ok()?;
+                rest = rest.get(len..)?;
+                if key >> 3 == wanted {
+                    return Some((start, data.len() - rest.len()));
+                }
+            }
+            5 => rest = rest.get(4..)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Reads bytes as a message, if they can be one. Bytes that hold an identifier
 /// seldom can. When they are read as one, only numbers that are longer than
 /// needed change when written back.
@@ -122,7 +148,7 @@ fn parse(mut bytes: &[u8], depth: usize) -> Option<Vec<Field>> {
 
 /// Writes a number in the shortest form, or with one byte more when `long` has
 /// counted down to it.
-fn write_number(mut number: u64, long: &mut Option<usize>, out: &mut Vec<u8>) {
+pub fn write_number(mut number: u64, long: &mut Option<usize>, out: &mut Vec<u8>) {
     while number >= 0x80 {
         out.push(number as u8 | 0x80);
         number >>= 7;

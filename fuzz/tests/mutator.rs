@@ -4,7 +4,7 @@
 //! Like the fuzzer, each test keeps a mutated input when it is still read, and
 //! mutates it further.
 
-use hikae_fuzz::mutate;
+use hikae_fuzz::{fitted, mutate};
 use wire::{
     ChunkRef, DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead,
     Manifest, Mtime, NodeId, Op, RawEntry, VersionId, WireError, decode_body, decode_raw,
@@ -63,6 +63,11 @@ fn body(deps: Vec<LogHead>, op: Op) -> Vec<u8> {
     })
 }
 
+/// Whether an entry is read once its ciphertext makes up for the changes of its length.
+fn is_read(bytes: &[u8]) -> bool {
+    decode_raw(&fitted(bytes)).is_ok()
+}
+
 fn entry() -> Vec<u8> {
     let header = EntryHeader {
         suite: 1,
@@ -107,23 +112,18 @@ fn a_list_inside_two_messages_grows() {
 
 #[test]
 fn a_number_grows_inside_the_header() {
-    assert!(reaches(
-        &entry(),
-        |bytes| decode_raw(bytes).is_ok(),
-        |bytes| decode_raw(bytes).is_ok_and(|(_, header)| header.suite >= 16384),
-    ));
+    assert!(reaches(&entry(), is_read, |bytes| decode_raw(&fitted(
+        bytes
+    ))
+    .is_ok_and(|(_, header)| header.suite >= 16384),));
 }
 
 /// The incarnation is the only number of the format that always takes eight bytes.
 #[test]
 fn a_number_of_fixed_length_changes() {
-    assert!(reaches(
-        &entry(),
-        |bytes| decode_raw(bytes).is_ok(),
-        |bytes| {
-            decode_raw(bytes).is_ok_and(|(_, header)| header.entry.incarnation > u64::MAX / 2)
-        },
-    ));
+    assert!(reaches(&entry(), is_read, |bytes| {
+        decode_raw(&fitted(bytes)).is_ok_and(|(_, header)| header.entry.incarnation > u64::MAX / 2)
+    },));
     let head = LogHead {
         entry: FIRST,
         hash: Hash32([4; 32]),
@@ -179,9 +179,9 @@ fn a_segment_changes_its_length() {
 
 #[test]
 fn an_entry_gets_a_second_spelling() {
-    assert!(reaches(
-        &entry(),
-        |bytes| decode_raw(bytes).is_ok(),
-        |bytes| decode_raw(bytes) == Err(WireError::NotCanonical),
-    ));
+    assert!(reaches(&entry(), is_read, |bytes| decode_raw(&fitted(
+        bytes
+    )) == Err(
+        WireError::NotCanonical
+    ),));
 }

@@ -41,9 +41,17 @@ fn file() -> Value {
     serde_json::from_str(file).unwrap()
 }
 
+fn list<'a>(file: &'a Value, name: &str) -> &'a [Value] {
+    file[name].as_array().unwrap()
+}
+
 /// A body is given as pieces, each repeated a number of times.
 fn body_of(vector: &Value) -> Vec<u8> {
-    let parts = vector["body"].as_array().unwrap();
+    joined(&vector["body"])
+}
+
+fn joined(parts: &Value) -> Vec<u8> {
+    let parts = parts.as_array().unwrap();
     parts
         .iter()
         .flat_map(|part| unhex(&part["hex"]).repeat(part["times"].as_u64().unwrap() as usize))
@@ -66,9 +74,9 @@ fn vectors() -> Vec<Vector> {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|epoch| epoch["number"] == vector["epoch"])
+                .find(|epoch| epoch["name"] == vector["epoch"])
                 .unwrap();
-            let number = vector["epoch"].as_u64().unwrap().try_into().unwrap();
+            let number = epoch["number"].as_u64().unwrap().try_into().unwrap();
             let incarnation = vector["incarnation"].as_str().unwrap();
             let header = EntryHeader {
                 suite: 1,
@@ -127,8 +135,8 @@ fn decode_raw_seeds() {
             write("decode_raw", &format!("seed-entry-{}", vector.seq), &bytes);
             entries += 1;
         }
-        // The same entry with a ciphertext cut short. Reading does not check its
-        // length, and short inputs are cheap to mutate.
+        // The same entry with a ciphertext cut short. The target makes it longer again,
+        // and short inputs are cheap to mutate.
         let short = encode_raw(&RawEntry {
             ciphertext: vector.raw.ciphertext[..16].to_vec(),
             ..vector.raw.clone()
@@ -144,11 +152,21 @@ fn decode_raw_seeds() {
 
     // Every way to break a header, each of them one edit away from a good one.
     let file = file();
-    let rejected = file["rejected_headers"].as_array().unwrap();
-    for (i, vector) in rejected.iter().enumerate() {
+    for (i, vector) in list(&file, "rejected_headers").iter().enumerate() {
         let header = unhex(&vector["hex"]);
         assert!(!check_decode_raw(&header), "{}", vector["name"]);
         write("decode_raw", &format!("seed-bad-header-{i}"), &header);
+    }
+    // The same header in other encodings, inside an entry.
+    let raw = &vectors()[0].raw;
+    for (i, vector) in list(&file, "accepted_headers").iter().enumerate() {
+        let entry = encode_raw(&RawEntry {
+            header_bytes: unhex(&vector["hex"]),
+            ciphertext: vec![0; 16],
+            ..raw.clone()
+        });
+        assert!(check_decode_raw(&entry), "{}", vector["name"]);
+        write("decode_raw", &format!("seed-spelled-{i}"), &entry);
     }
 }
 
@@ -195,13 +213,18 @@ fn decode_body_seeds() {
     assert_eq!(need_more, 3);
 
     let file = file();
+    let mut accepted = 0;
+    for (i, vector) in list(&file, "accepted_bodies").iter().enumerate() {
+        let body = body_of(vector);
+        if body.len() <= LARGEST_SEED {
+            assert!(check_decode_body(&body), "{}", vector["name"]);
+            write("decode_body", &format!("seed-good-body-{i}"), &body);
+            accepted += 1;
+        }
+    }
+    assert!(accepted > 15, "{accepted}");
     let mut rejected = 0;
-    for (i, vector) in file["rejected_bodies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
+    for (i, vector) in list(&file, "rejected_bodies").iter().enumerate() {
         let body = body_of(vector);
         if body.len() <= LARGEST_SEED {
             assert!(!check_decode_body(&body), "{}", vector["name"]);
@@ -270,7 +293,9 @@ fn seeds_at_the_limits() {
     for (over, size) in [(false, MAX_ENTRY_BYTES), (true, MAX_ENTRY_BYTES + 1)] {
         let bytes = entry(size);
         assert_eq!(bytes.len(), size);
-        assert_eq!(check_decode_raw(&bytes), !over);
+        assert_eq!(wire::decode_raw(&bytes).is_err(), over);
+        // The target cuts the ciphertext of the longer one.
+        assert!(check_decode_raw(&bytes));
         write("decode_raw", &format!("seed-size-{size}"), &bytes);
     }
     for (over, size) in [(false, MAX_BODY_BYTES), (true, MAX_BODY_BYTES + 1)] {
@@ -351,6 +376,17 @@ fn chain_seed_from_vectors() {
 /// A number may take more bytes than it needs. The hash covers the header as it
 /// was received, not as this program would write it.
 #[test]
+fn chain_seeds_with_other_encodings() {
+    let file = file();
+    for (i, vector) in list(&file, "accepted_headers").iter().enumerate() {
+        let steps = given(LINK, &unhex(&vector["hex"]), 1);
+        let outcomes = check_chain(&steps);
+        assert!(matches!(outcomes[..], [Ok(_)]), "{outcomes:?}");
+        write("chain_accept", &format!("seed-spelled-{i}"), &steps);
+    }
+}
+
+#[test]
 fn chain_seed_with_longer_numbers() {
     let steps: Vec<u8> = vectors()[..3]
         .iter()
@@ -366,6 +402,17 @@ fn chain_seed_with_longer_numbers() {
     assert_eq!(outcomes.len(), 3);
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     write("chain_accept", "seed-longer-numbers", &steps);
+}
+
+/// A field without bytes is not written at all, so this entry is two bytes shorter than
+/// it looks.
+#[test]
+fn chain_seed_without_a_header() {
+    let steps = given(0, &[], 1);
+    let outcomes = check_chain(&steps);
+    let error = Refusal::Author(CryptoError::EntrySize);
+    assert_eq!(outcomes, [Err(error)]);
+    write("chain_accept", "seed-no-header", &steps);
 }
 
 /// Each kind of answer is reached, so the fuzzer does not have to find a valid
@@ -425,7 +472,7 @@ fn chain_seed_with_every_answer() {
             chain(ChainError::Gap),
             chain(ChainError::BadPrevHash),
             chain(ChainError::OlderEpoch),
-            chain(ChainError::EntrySize),
+            author(CryptoError::EntrySize),
             author(CryptoError::Header(WireError::MissingField("seq"))),
             author(CryptoError::UnknownSuite(2)),
             author(CryptoError::Signature),
