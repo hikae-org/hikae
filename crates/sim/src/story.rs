@@ -191,7 +191,8 @@ impl Story {
 
     /// Takes a step out, as if it had never been written.
     ///
-    /// Entries after it follow the one before it. Nothing names it any more: it is gone from
+    /// Entries after it follow the one before it, and stay in its epoch unless they have one of
+    /// their own. So their epoch can change. Nothing names it any more: it is gone from
     /// `deps`, `base`, `pins` and cuts. A `Pin` of its version goes too, and so does an `Unpin`
     /// that has nothing left to cancel. A cut that named only this entry of a log now ends the
     /// log before its first entry.

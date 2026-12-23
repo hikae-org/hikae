@@ -521,7 +521,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 47] = [
+const NAMES: [&str; 55] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -569,15 +569,28 @@ const NAMES: [&str; 47] = [
     "right_hash_with_a_wrong_number_is_another_entry",
     "unpin_past_a_removal_waits_for_the_owner",
     "new_folder_keeps_the_deleted_one",
+    "pinned_version_stays_after_an_edit",
+    "own_rename_before_a_deletion_is_not_reported",
+    "circle_of_replacements_is_left_out",
+    "only_a_missing_entry_splits_a_chain",
+    "one_republished_version_is_not_enough",
+    "entry_after_a_refused_one_waits",
+    "unconfirmed_deletion_counts_only_seen_versions",
+    "node_without_create_is_reported",
+];
+/// Each of these stands for two histories.
+const TWICE: [&str; 2] = [
+    "new_folder_keeps_the_deleted_one",
+    "only_a_missing_entry_splits_a_chain",
 ];
 
 #[test]
 fn scenarios_are_listed() {
     let mut names: Vec<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    // The last scenario goes on: first the new folder is there, then it is deleted.
-    assert_eq!(names.pop(), Some(NAMES[46]));
+    assert_eq!(names.len(), NAMES.len() + TWICE.len());
+    names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 47);
+    assert_eq!(BTreeSet::from(NAMES).len(), 55);
 }
 
 /// Does not check the rules, only slips of the pen that would make an expected state
@@ -600,9 +613,10 @@ fn expected_states_are_well_formed() {
             }
         }
         for (log, view) in &expected.logs {
+            let has_entry = heads.iter().any(|head| head.entry.log() == *log);
             assert!(
-                !(view.tips.is_empty() && view.stops.is_empty() && view.missing_ends.is_empty()),
-                "{name}: nothing to say about {log:?}"
+                has_entry || !view.missing_ends.is_empty(),
+                "{name}: nothing is known about {log:?}"
             );
             for head in view.tips.keys().chain(view.stops.keys()) {
                 assert_eq!(head.entry.log(), *log, "{name}");
@@ -697,6 +711,14 @@ fn wrong_answers_are_noticed() {
     let mut story = Story::default();
     let a1 = story.write(A, None, &[], vec![]);
     let head = entry(&story, a1).head();
+    let entry_of = |scenario: &Scenario, seq: u64| {
+        let heads = scenario.inputs.iter().filter_map(|input| match input {
+            Input::Entry(entry) => Some(entry.head()),
+            Input::Cut(_) => None,
+        });
+        let mut heads = heads.filter(|head| head.entry.device == X.0 && head.entry.seq == seq);
+        heads.next().unwrap()
+    };
 
     let strict = scenario("seen_version_is_replaced");
     let loose = scenario("unnamed_entry_past_a_removal_is_offered");
@@ -710,19 +732,63 @@ fn wrong_answers_are_noticed() {
         strict.name,
         (strict.expected, BTreeSet::from([head]))
     ));
-    assert!(!fails(
-        loose.name,
-        (loose.expected.clone(), BTreeSet::from([head]))
-    ));
+    // Only an entry that is offered to the user can be one to vouch for.
+    for (vouched, wrong) in [
+        (entry_of(&loose, 2), false),
+        (entry_of(&loose, 1), true),
+        (head, true),
+    ] {
+        let answer = (loose.expected.clone(), BTreeSet::from([vouched]));
+        assert_eq!(fails(loose.name, answer), wrong, "{vouched:?}");
+    }
     assert!(fails(loose.name, (Snapshot::default(), BTreeSet::new())));
     assert!(fails("no_such_scenario", (loose.expected, BTreeSet::new())));
 }
 
-/// Both histories of the last scenario are checked under its name.
 #[test]
-fn scenario_that_goes_on_is_checked_to_the_end() {
+#[should_panic(expected = "no scenarios")]
+fn empty_list_of_names_is_a_mistake() {
+    scenarios::check(&[], |_| (Snapshot::default(), BTreeSet::new()));
+}
+
+/// The chain of X:4 also has X:2, before the damaged X:3. So X:2 can be one to vouch for,
+/// although only X:4 is offered. X:1 acts, and X:3 is not readable.
+#[test]
+fn whole_chain_can_be_vouched_for() {
+    let scenario = scenarios::all()
+        .into_iter()
+        .find(|scenario| scenario.name == "only_a_missing_entry_splits_a_chain")
+        .unwrap();
+    let checked = |seq: u64| {
+        let vouched = scenario.inputs.iter().filter_map(|input| match input {
+            Input::Entry(entry) if entry.at.device == X.0 && entry.at.seq == seq => {
+                Some(entry.head())
+            }
+            _ => None,
+        });
+        let vouched: BTreeSet<LogHead> = vouched.collect();
+        assert_eq!(vouched.len(), 1);
+        // The second history of this name has another state, so it always fails.
+        let seen = RefCell::new(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            scenarios::check(&[scenario.name], |_| {
+                *seen.borrow_mut() += 1;
+                (scenario.expected.clone(), vouched.clone())
+            });
+        }));
+        seen.into_inner()
+    };
+    assert_eq!(
+        [1, 2, 3, 4].map(|seq| checked(seq) > 1),
+        [false, true, false, true]
+    );
+}
+
+/// Both histories of a scenario are checked under its name.
+#[test]
+fn both_histories_of_a_scenario_are_checked() {
     let lengths = RefCell::new(BTreeSet::new());
-    let name = NAMES[46];
+    let name = TWICE[0];
     let parts: Vec<Scenario> = scenarios::all()
         .into_iter()
         .filter(|scenario| scenario.name == name)

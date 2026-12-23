@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Input, LogId};
+use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{
     FileVersion, LogEnd, LogView, NodeView, Notice, OpId, Order, Snapshot, Stop, VersionView,
 };
@@ -22,12 +22,12 @@ pub struct Scenario {
     pub inputs: Vec<Input>,
     pub expected: Snapshot,
     /// What device B has to vouch for in the end. `None` if this depends on the order in which
-    /// the inputs arrive.
+    /// the inputs arrive. Then it can only be entries that the user is offered to restore.
     pub vouch: Option<BTreeSet<LogHead>>,
 }
 
-/// All scenarios. The last name stands for two of them, because the second one is the first one
-/// with one more entry.
+/// All scenarios. If two of them stand next to each other with the same name, they show two sides
+/// of one rule.
 pub fn all() -> Vec<Scenario> {
     vec![
         seen_version_is_replaced(),
@@ -78,6 +78,15 @@ pub fn all() -> Vec<Scenario> {
         unpin_past_a_removal_waits_for_the_owner(),
         new_folder_keeps_the_deleted_one(),
         new_folder_keeps_the_deleted_one_until_it_is_deleted(),
+        pinned_version_stays_after_an_edit(),
+        own_rename_before_a_deletion_is_not_reported(),
+        circle_of_replacements_is_left_out(),
+        damaged_entry_does_not_split_a_chain(),
+        missing_entry_splits_a_chain(),
+        one_republished_version_is_not_enough(),
+        entry_after_a_refused_one_waits(),
+        unconfirmed_deletion_counts_only_seen_versions(),
+        node_without_create_is_reported(),
     ]
 }
 
@@ -86,8 +95,9 @@ pub fn all() -> Vec<Scenario> {
 /// `run` gets the entries and cuts in the order in which they reach device B. It returns the
 /// state of the folder and what B has to vouch for. Up to 6 inputs are delivered in every
 /// possible order, more of them in 200 random orders, the same ones each time. Panics if an
-/// answer is wrong or a name is unknown.
+/// answer is wrong, a name is unknown or there are no names.
 pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHead>)) {
+    assert!(!names.is_empty(), "no scenarios to check");
     let all = all();
     for name in names {
         let found: Vec<&Scenario> = all.iter().filter(|s| s.name == *name).collect();
@@ -99,6 +109,7 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
             ..
         } in found
         {
+            let offered = offered(inputs, expected);
             for order in orders(inputs.len()) {
                 let delivered: Vec<Input> = order.iter().map(|i| inputs[*i].clone()).collect();
                 let (state, vouched) = run(&delivered);
@@ -107,15 +118,48 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
                     "{name}, inputs delivered in the order {order:?}\n\
                      expected: {expected:#?}\ngot: {state:#?}\ninputs: {inputs:#?}"
                 );
-                if let Some(vouch) = vouch {
-                    assert_eq!(
-                        vouched, *vouch,
-                        "{name}, inputs delivered in the order {order:?}: what to vouch for"
-                    );
-                }
+                let is_right = match vouch {
+                    Some(vouch) => vouched == *vouch,
+                    None => vouched.is_subset(&offered),
+                };
+                assert!(
+                    is_right,
+                    "{name}, inputs delivered in the order {order:?}\n\
+                     expected to vouch for: {vouch:?} or a part of {offered:?}\n\
+                     got: {vouched:?}"
+                );
             }
         }
     }
+}
+
+/// The readable entries up to those in [`Notice::Recoverable`], back to the last acting one.
+fn offered(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
+    let entries: BTreeMap<Hash32, &Entry> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Entry(entry) => Some((entry.hash, entry)),
+            Input::Cut(_) => None,
+        })
+        .collect();
+    // An entry and those before it.
+    let branch = |hash: Hash32| {
+        std::iter::successors(entries.get(&hash), |entry| entries.get(&entry.prev_hash))
+    };
+    let tips = state.logs.values().flat_map(|log| log.tips.keys());
+    let acting: BTreeSet<Hash32> = tips
+        .flat_map(|tip| branch(tip.hash))
+        .map(|entry| entry.hash)
+        .collect();
+    let ends = state.notices.iter().filter_map(|notice| match notice {
+        Notice::Recoverable(end) => Some(end.hash),
+        _ => None,
+    });
+    ends.flat_map(branch)
+        .filter(|entry| matches!(entry.content, Content::Opened(_)))
+        .filter(|entry| !acting.contains(&entry.hash))
+        .map(|entry| entry.head())
+        .collect()
 }
 
 fn orders(len: usize) -> Vec<Vec<usize>> {
@@ -154,11 +198,12 @@ fn random(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-// The order of the devices is A < B < C < X.
+// The order of the devices is A < B < C < X < Y.
 const A: LogId = (DeviceId([0x0a; 32]), 1);
 const B: LogId = (DeviceId([0x0b; 32]), 1);
 const C: LogId = (DeviceId([0x0c; 32]), 1);
 const X: LogId = (DeviceId([0x0f; 32]), 1);
+const Y: LogId = (DeviceId([0x10; 32]), 1);
 /// Another log of device X.
 const X_NEW: LogId = (DeviceId([0x0f; 32]), 2);
 
@@ -224,6 +269,10 @@ fn delete(node: NodeId, base: &[VersionId]) -> Op {
         node,
         base: base.to_vec(),
     }
+}
+
+fn pin(node: NodeId, version: VersionId) -> Op {
+    Op::Pin { node, version }
 }
 
 /// Most scenarios begin with A:1, which creates the file f with the version v1.
@@ -329,14 +378,7 @@ impl Expected {
         place: (NodeId, &str),
         versions: &[(StepNo, u16)],
     ) {
-        let versions = versions
-            .iter()
-            .map(|(step, op)| VersionView {
-                id: self.id(*step, *op),
-                order: self.order((*step, *op)),
-                file: self.file_version(*step, *op),
-            })
-            .collect();
+        let versions = self.versions(versions);
         let node = NodeView {
             id,
             kind: Some(kind),
@@ -346,6 +388,30 @@ impl Expected {
             shown: true,
         };
         assert!(self.state.nodes.insert(id, node).is_none());
+    }
+
+    /// A shown node that nothing creates.
+    fn uncreated(&mut self, id: NodeId, place: Option<(NodeId, &str)>, versions: &[(StepNo, u16)]) {
+        let node = NodeView {
+            id,
+            kind: None,
+            created: None,
+            place: place.map(|(parent, name)| (parent, name.to_owned())),
+            versions: self.versions(versions),
+            shown: true,
+        };
+        assert!(self.state.nodes.insert(id, node).is_none());
+    }
+
+    fn versions(&self, versions: &[(StepNo, u16)]) -> Vec<VersionView> {
+        versions
+            .iter()
+            .map(|(step, op)| VersionView {
+                id: self.id(*step, *op),
+                order: self.order((*step, *op)),
+                file: self.file_version(*step, *op),
+            })
+            .collect()
     }
 
     /// A shown file in the root.
@@ -358,8 +424,8 @@ impl Expected {
         self.node(id, NodeKind::Dir, created, place, &[created]);
     }
 
-    /// The node is deleted: it has no versions and is not shown.
-    fn deleted(&mut self, id: NodeId) {
+    /// The node has no versions and is not shown.
+    fn hidden(&mut self, id: NodeId) {
         let node = self.state.nodes.get_mut(&id).expect("the node is there");
         node.versions.clear();
         node.shown = false;
@@ -602,7 +668,7 @@ fn rename_of_a_deleted_file_is_reported() -> Scenario {
     e.log(B, &[b1]);
     e.log(C, &[c1]);
     e.file(F, (a1, 0), "b.txt", &[]);
-    e.deleted(F);
+    e.hidden(F);
     e.notice(Notice::RenamedAndDeleted(F));
     e.done("rename_of_a_deleted_file_is_reported")
 }
@@ -1056,7 +1122,7 @@ fn deletion_past_a_removal_waits_for_the_owner() -> Scenario {
     s.cut_device(X.0, &[x1]);
 
     let mut e = before_two_deletions(&s, steps);
-    e.deleted(F);
+    e.hidden(F);
     let waiting = e.id(x2, 0);
     e.notice(Notice::UnconfirmedDelete(waiting));
     e.done("deletion_past_a_removal_waits_for_the_owner")
@@ -1070,8 +1136,8 @@ fn deletion_inside_another_removal_counts() -> Scenario {
     s.cut_device(X.0, &[x2]);
 
     let mut e = before_two_deletions(&s, steps);
-    e.deleted(F);
-    e.deleted(G);
+    e.hidden(F);
+    e.hidden(G);
     e.done("deletion_inside_another_removal_counts")
 }
 
@@ -1082,8 +1148,8 @@ fn deletion_in_a_closed_log_counts() -> Scenario {
     s.cut_log(X, Some(x1));
 
     let mut e = before_two_deletions(&s, steps);
-    e.deleted(F);
-    e.deleted(G);
+    e.hidden(F);
+    e.hidden(G);
     e.done("deletion_in_a_closed_log_counts")
 }
 
@@ -1200,9 +1266,9 @@ fn one_removal_names_both_branches() -> Scenario {
     e.log(A, &[a1]);
     e.closed(X, &[x2a, x2b]);
     e.file(F, (a1, 0), "a.txt", &[]);
-    e.deleted(F);
+    e.hidden(F);
     e.file(G, (x1, 0), "g.txt", &[]);
-    e.deleted(G);
+    e.hidden(G);
     e.done("one_removal_names_both_branches")
 }
 
@@ -1225,11 +1291,7 @@ fn right_hash_with_a_wrong_number_is_another_entry() -> Scenario {
 /// X:2 acts because of B:1, but no removal covers it, so the version stays pinned.
 fn unpin_past_a_removal_waits_for_the_owner() -> Scenario {
     let (mut s, a1) = start();
-    let pin = Op::Pin {
-        node: F,
-        version: version(a1, 1),
-    };
-    let a2 = s.write(A, Some(a1), &[], vec![pin]);
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
     let x1 = s.write(X, None, &[a2], file(G, "g.txt", "w1"));
     let unpin = Op::Unpin {
         node: F,
@@ -1277,7 +1339,7 @@ fn new_folder_keeps_the_deleted_one() -> Scenario {
     e.node(D, NodeKind::Dir, (a1, 2), (ROOT, "d"), &[]);
     e.folder(E, (b1, 0), (D, "e"));
     e.folder(P, (a1, 3), (D, "p"));
-    e.deleted(P);
+    e.hidden(P);
     e.done("new_folder_keeps_the_deleted_one")
 }
 
@@ -1295,7 +1357,199 @@ fn new_folder_keeps_the_deleted_one_until_it_is_deleted() -> Scenario {
     e.folder(E, (b1, 0), (D, "e"));
     e.folder(P, (a1, 3), (D, "p"));
     for id in [D, E, P] {
-        e.deleted(id);
+        e.hidden(id);
     }
     e.done("new_folder_keeps_the_deleted_one")
+}
+
+// Corners of the rules
+
+/// Each `Pin` holds, whether its version was closed before it or after it.
+fn pinned_version_stays_after_an_edit() -> Scenario {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let b1 = s.write(B, None, &[a2], vec![put(F, &[version(a1, 1)], "v2")]);
+    let c1 = s.write(C, None, &[a2, b1], vec![pin(F, version(a1, 1))]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2), (b1, 3), (c1, 4)]);
+    e.log(A, &[a2]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.file(F, (a1, 0), "a.txt", &[(b1, 0)]);
+    let v1 = e.id(a1, 1);
+    let pins = [(e.id(a2, 0), v1), (e.id(c1, 0), v1)];
+    e.state.pins.insert(F, BTreeSet::from(pins));
+    e.done("pinned_version_stays_after_an_edit")
+}
+
+/// B had seen its own rename.
+fn own_rename_before_a_deletion_is_not_reported() -> Scenario {
+    let (mut s, a1) = start();
+    let b1 = s.write(B, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let b2 = s.write(B, Some(b1), &[], vec![delete(F, &[version(a1, 1)])]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (b2, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b2]);
+    e.file(F, (a1, 0), "b.txt", &[]);
+    e.hidden(F);
+    e.done("own_rename_before_a_deletion_is_not_reported")
+}
+
+/// Y:1b would take the place of Y:2a, and X:1 the place of X:2. Together they are a circle, so
+/// neither counts for the time. But Y had seen what X:1 wrote, and its edit closes v1.
+fn circle_of_replacements_is_left_out() -> Scenario {
+    let mut s = Story::default();
+    let y1a = s.write(Y, None, &[], vec![]);
+    let y2a = s.write(Y, Some(y1a), &[], vec![]);
+    let x1 = s.write(X, None, &[y2a], file(F, "a.txt", "v1"));
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let y1b = s.write(Y, None, &[x2], vec![put(F, &[version(x1, 1)], "v2")]);
+    s.cut_log(X, Some(x1));
+    s.cut_log(Y, Some(y1b));
+    s.lose(y1a);
+    s.lose(y2a);
+    s.lose(x2);
+
+    let mut e = Expected::new(&s, &[(x1, 1), (y1b, 1)]);
+    e.closed(X, &[x1]);
+    e.closed(Y, &[y1b]);
+    e.file(F, (x1, 0), "a.txt", &[(y1b, 0)]);
+    e.done("circle_of_replacements_is_left_out")
+}
+
+/// X was removed at X:1. X:2 and X:4 are readable, and `middle` adds X:3 between them.
+fn chain(middle: impl Fn(&mut Story, StepNo) -> StepNo) -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = s.write(X, Some(x1), &[], vec![put(F, &[version(x1, 0)], "v3")]);
+    let x3 = middle(&mut s, x2);
+    let x4 = s.write(X, Some(x3), &[], vec![put(F, &[version(x2, 0)], "v4")]);
+    s.cut_device(X.0, &[x1]);
+    (s, [a1, x1, x2, x4])
+}
+
+fn damaged_entry_does_not_split_a_chain() -> Scenario {
+    let (s, [a1, x1, _, x4]) = chain(|s, x2| s.unreadable(X, Some(x2), Content::Damaged));
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
+    let offered = e.head(x4);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("only_a_missing_entry_splits_a_chain")
+}
+
+/// Without X:3, nothing shows that X:4 comes after X:2.
+fn missing_entry_splits_a_chain() -> Scenario {
+    let (s, [a1, x1, x2, x4]) = chain(|s, x2| {
+        let x3 = s.write(X, Some(x2), &[], vec![]);
+        s.lose(x3);
+        x3
+    });
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
+    for end in [x2, x4] {
+        let offered = e.head(end);
+        e.notice(Notice::Recoverable(offered));
+    }
+    e.done_in_any_order("only_a_missing_entry_splits_a_chain")
+}
+
+/// X:2 and X:3 both replace v1, so the chain has a conflict of two versions. Only the later one
+/// is back.
+fn one_republished_version_is_not_enough() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.unreadable(X, None, Content::Damaged);
+    let x2 = s.write(X, Some(x1), &[], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(a1, 1)], "v3")]);
+    let again = vec![put(F, &[version(a1, 1)], "v3")];
+    let new1 = s.write(X_NEW, None, &[a1], again);
+    s.cut_log(X, None);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("one_republished_version_is_not_enough")
+}
+
+/// X:3 comes right after X:1, so its number is wrong. For X:2, which comes after it, it does not
+/// exist. X:2 names it as the entry number 1, because that is the number before its own.
+fn entry_after_a_refused_one_waits() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], file(G, "g.txt", "w1"));
+    let x3 = s.write(X, Some(x1), &[], vec![put(G, &[version(x1, 1)], "w3")]);
+    s.set_number(x3, 3);
+    let x2 = s.write(X, Some(x3), &[], vec![put(G, &[version(x1, 1)], "w2")]);
+    s.set_number(x2, 2);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2)]);
+    e.log(A, &[a1]);
+    e.log(X, &[x1]);
+    let mut named = e.head(x3);
+    named.entry.seq = 1;
+    e.stop(x2, Stop::Previous(named));
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.file(G, (x1, 0), "g.txt", &[(x1, 1)]);
+    e.done("entry_after_a_refused_one_waits")
+}
+
+/// X deletes both files. Its deletion of f also names vB, which it had not seen. Of the versions
+/// that it had seen, only the one of g is still there.
+fn unconfirmed_deletion_counts_only_seen_versions() -> Scenario {
+    let mut s = Story::default();
+    let mut two_files = file(F, "a.txt", "v1");
+    two_files.extend(file(G, "g.txt", "w1"));
+    let a1 = s.write(A, None, &[], two_files);
+    let b1 = s.write(B, None, &[a1], vec![put(F, &[version(a1, 1)], "vB")]);
+    let deletions = vec![
+        delete(F, &[version(a1, 1), version(b1, 0)]),
+        delete(G, &[version(a1, 3)]),
+    ];
+    let x1 = s.write(X, None, &[a1], deletions);
+    let c1 = s.write(C, None, &[a1, x1], vec![]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (x1, 2), (c1, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(b1, 0)]);
+    e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
+    let waiting = e.id(x1, 1);
+    e.notice(Notice::UnconfirmedDelete(waiting));
+    e.done("unconfirmed_deletion_counts_only_seen_versions")
+}
+
+/// g has a name from its `Move`, h has none. k is moved but never written, so it is not shown.
+fn node_without_create_is_reported() -> Scenario {
+    let (mut s, a1) = start();
+    let ops = vec![
+        put(G, &[], "w1"),
+        rename(G, ROOT, "g.txt"),
+        put(H, &[], "u1"),
+        rename(K, ROOT, "k.txt"),
+    ];
+    let b1 = s.write(B, None, &[], ops);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 1)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.uncreated(G, Some((ROOT, "g.txt")), &[(b1, 0)]);
+    e.uncreated(H, None, &[(b1, 2)]);
+    e.uncreated(K, Some((ROOT, "k.txt")), &[]);
+    e.hidden(K);
+    e.notice(Notice::NoCreate(G));
+    e.notice(Notice::NoCreate(H));
+    e.done("node_without_create_is_reported")
 }

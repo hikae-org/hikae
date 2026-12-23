@@ -23,6 +23,9 @@ pub struct Entry {
 }
 
 /// What is known about the encrypted part of an entry.
+///
+/// If one entry arrives several times, the largest of `Locked < NewerFormat < Damaged < Opened`
+/// stays, whatever the order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Opened(EntryBody),

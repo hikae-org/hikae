@@ -112,65 +112,98 @@ fn model_does_not_depend_on_the_simulator() {
 
 /// The reference is a second implementation of the synchronization rules. Comparing it with
 /// the first one shows something only if it takes nothing but data types from there.
+///
+/// This stops mistakes and shortcuts. It is not a proof against someone who tries to get
+/// around it.
 #[test]
 fn reference_uses_only_shared_types() {
+    let src = workspace_root().join("crates/sim/src");
+    let mut found = Vec::new();
     // The directory may be missing: the author of the first implementation works without it.
-    let dir = workspace_root().join("crates/sim/src/reference");
-    if dir.exists() {
-        assert_only_shared_types(&dir);
+    if src.join("reference").exists() {
+        not_shared_in(&src.join("reference"), &mut found);
     }
+    // The reference may use these two, so they must not hand on anything else either.
+    for file in ["story.rs", "scenarios.rs"] {
+        let source = fs::read_to_string(src.join(file)).expect("source file");
+        found.extend(not_shared(&source, false));
+    }
+    assert_eq!(found, [""; 0]);
 }
 
-fn assert_only_shared_types(dir: &Path) {
+/// Other files in the directory, like those of a file manager, are not compiled.
+fn not_shared_in(dir: &Path, found: &mut Vec<String>) {
     for entry in fs::read_dir(dir).expect("source directory") {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
-            assert_only_shared_types(&path);
-        } else {
+            not_shared_in(&path, found);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
             let source = fs::read_to_string(&path).expect("source file");
-            let found = not_shared(&source);
-            assert!(found.is_empty(), "{} has {found:?}", path.display());
+            let is_module_root = path.file_name().is_some_and(|name| name == "mod.rs");
+            found.extend(not_shared(&source, !is_module_root));
         }
     }
 }
 
-/// Every mention of the crate `model` that is not a path into one of its shared modules.
-/// Lines with nothing but a comment do not count.
-fn not_shared(source: &str) -> Vec<String> {
+/// Every place that takes something from `model` outside of its shared modules, or that could
+/// do so in a roundabout way: through another module of this crate, or from another file.
+///
+/// `super` leads out of the reference if it is written in `mod.rs` or used twice.
+fn not_shared(source: &str, may_use_super: bool) -> Vec<String> {
     let code: String = source
         .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| !is_only_a_comment(line))
         .flat_map(|line| [line, "\n"])
         .collect();
-    let in_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut found = Vec::new();
-    for (start, _) in code.match_indices("model") {
-        let after = &code[start + "model".len()..];
-        let before = code[..start].trim_end_matches("hikae_");
-        if before.ends_with(in_word) || after.starts_with(in_word) {
-            continue;
-        }
-        if !leads_to_shared_module(after) {
+    let mut end = 0;
+    while let Some(start) = code[end..].find(in_word).map(|i| end + i) {
+        let len = code[start..].find(|c| !in_word(c));
+        end = len.map_or(code.len(), |len| start + len);
+        let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
+        let is_fine = match &code[start..end] {
+            "model" | "hikae_model" => {
+                leads_to(after, |name| ["input", "snapshot"].contains(&name))
+            }
+            "crate" => {
+                leads_to(after, |name| {
+                    ["reference", "story", "scenarios"].contains(&name)
+                }) || (before.ends_with('(') && after.starts_with(')'))
+            }
+            "super" => may_use_super && leads_to(after, |name| name != "super"),
+            "include" => !after.starts_with('!') && !after.starts_with("as "),
+            "path" => !after.starts_with('='),
+            _ => true,
+        };
+        if !is_fine {
             found.push(code[start..].lines().next().unwrap_or_default().to_owned());
         }
     }
     found
 }
 
-/// `path` is what follows the name of the crate.
-fn leads_to_shared_module(path: &str) -> bool {
-    let Some(path) = path.trim_start().strip_prefix("::") else {
+/// A line that begins like a comment can still have code, if a block comment or a string ends
+/// in it.
+fn is_only_a_comment(line: &str) -> bool {
+    line.trim_start().starts_with("//") && !line.contains("*/") && !line.contains('"')
+}
+
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `path` is what follows the first name of a path. Checks the second name, or if there is a
+/// group, the first name of each item.
+fn leads_to(path: &str, is_allowed: impl Fn(&str) -> bool) -> bool {
+    let Some(path) = path.strip_prefix("::") else {
         return false;
     };
-    let is_shared = |item: &str| {
-        let name = item
-            .trim_start()
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .next();
-        matches!(name, Some("input" | "snapshot"))
+    let is_allowed = |item: &str| {
+        let item = item.trim_start();
+        !item.starts_with('{') && is_allowed(item.split(|c| !in_word(c)).next().unwrap_or(""))
     };
     let Some(group) = path.trim_start().strip_prefix('{') else {
-        return is_shared(path);
+        return is_allowed(path);
     };
     let mut depth = 0;
     let mut item = 0;
@@ -180,7 +213,7 @@ fn leads_to_shared_module(path: &str) -> bool {
             '}' if depth > 0 => depth -= 1,
             ',' | '}' if depth == 0 => {
                 // A comma after the last item leaves an empty one.
-                if !group[item..i].trim().is_empty() && !is_shared(&group[item..i]) {
+                if !group[item..i].trim().is_empty() && !is_allowed(&group[item..i]) {
                     return false;
                 }
                 if c == '}' {
@@ -205,8 +238,16 @@ fn use_of_the_first_implementation_is_noticed() {
         "use model::{\n    input::Entry,\n    snapshot::Order,\n};",
         "fn run(inputs: &[model::input::Input]) -> model::snapshot::Snapshot;",
         "let remodel = models + model_count;",
+        "use crate::reference::time;",
+        "use crate::{scenarios, story::Story};",
+        "pub(crate) fn time() {}",
+        "pub(in crate::reference) fn time() {}",
+        "use super::*;",
+        "use super::{time, tree};",
+        "fn time(a: super::Entry, b: super::Entry) {}",
+        "include(path);",
     ] {
-        assert_eq!(not_shared(allowed), [""; 0], "{allowed}");
+        assert_eq!(not_shared(allowed, true), [""; 0], "{allowed}");
     }
     for refused in [
         "use model::FolderState;",
@@ -214,16 +255,47 @@ fn use_of_the_first_implementation_is_noticed() {
         "use model::{input::Entry, FolderState};",
         "use model::{input::{Cut, Entry}, state::FolderState};",
         "use model::{\n    FolderState,\n    input::Entry,\n};",
+        "use model::{{FolderState}};",
         "use model as other;",
         "use model::{self, input::Entry};",
         "use model::input_queue::Entry;",
         "use ::model :: FolderState;",
+        "use r#model::FolderState;",
         "extern crate model;",
+        "extern crate self as sim;",
         "use hikae_model::FolderState;",
         "let state = model::FolderState::new(own);",
+        "use crate::compare::FolderState;",
+        "use crate::*;",
+        "use crate as sim;",
+        "use crate::{self as sim};",
+        "use crate::{reference::time, compare::FolderState};",
+        "use super::super::compare::FolderState;",
+        "use super::{super::compare::FolderState};",
+        "#[path = \"../../state.rs\"]\nmod state;",
+        "#[cfg_attr(all(), path = \"../../state.rs\")]\nmod state;",
+        "include!(\"../../state.rs\");",
+        "use std::include as paste;",
+        "/*\n*/ use model::FolderState;",
+        "/*\n// */ use model::FolderState;",
+        "let text = \"\n// \"; use model::FolderState;",
     ] {
-        assert_eq!(not_shared(refused).len(), 1, "{refused}");
+        assert_ne!(not_shared(refused, true), [""; 0], "{refused}");
     }
+    // In `mod.rs`, this is the whole crate.
+    assert_ne!(not_shared("use super::*;", false), [""; 0]);
+}
+
+#[test]
+fn only_source_files_of_the_reference_are_read() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reference");
+    fs::create_dir_all(dir.join("time")).unwrap();
+    fs::write(dir.join(".DS_Store"), [0, 0xff, 0xfe]).unwrap();
+    fs::write(dir.join("mod.rs"), "mod time;\n").unwrap();
+    fs::write(dir.join("time/circle.rs"), "use super::super::Entry;\n").unwrap();
+    let mut found = Vec::new();
+    not_shared_in(&dir, &mut found);
+    assert_eq!(found, ["super::super::Entry;"]);
 }
 
 #[test]
