@@ -29,14 +29,18 @@
 //!
 //! # Root
 //!
-//! The content ID is computed from the root: one byte for the form, 0 for inline
-//! and 1 for segmented, followed by the rows of the file or by the rows of its
-//! segments. Rows have a fixed size, so no two manifests have the same root. The
-//! root of an empty file is a single zero byte.
+//! The content ID is computed from the root:
 //!
-//! The size of the file is not in the root, because the segments fix it. Until they are
-//! loaded, a manifest from another device can claim a wrong size and still have the same
-//! content ID as the right one.
+//! - for an inline manifest, a zero byte and the rows of the file;
+//! - for a segmented one, a byte 1, the size of the file as a little-endian `u64` and
+//!   the rows of its segments.
+//!
+//! Rows have a fixed size, so no two manifests have the same root. The root of an empty
+//! file is a single zero byte.
+//!
+//! The segments already fix the size, but nobody can compare the two before they are
+//! loaded. Until then, a manifest with a wrong size has to have another content ID, or it
+//! would pass for the right one.
 
 use crypto::ChunkIdKey;
 use wire::Hash32;
@@ -87,11 +91,13 @@ fn first_segment_rows(rows: &[ChunkRef]) -> usize {
 /// not prove that [`build_manifest`] would give the same one: the segments have
 /// to be loaded to know that.
 pub fn content_id(m: &Manifest, key: &ChunkIdKey) -> Hash32 {
-    let (form, rows) = match m {
-        Manifest::Inline(chunks) => (INLINE, chunks),
-        Manifest::Segmented { segments, .. } => (SEGMENTED, segments),
+    let root = match m {
+        Manifest::Inline(chunks) => [&[INLINE], &encode(chunks)[..]].concat(),
+        Manifest::Segmented { segments, size } => {
+            [&[SEGMENTED], &size.to_le_bytes()[..], &encode(segments)].concat()
+        }
     };
-    crypto::content_id(key, &[&[form], &encode(rows)[..]].concat())
+    crypto::content_id(key, &root)
 }
 
 fn encode(rows: &[ChunkRef]) -> Vec<u8> {

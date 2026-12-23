@@ -186,8 +186,7 @@ fn edit_changes_few_segments() {
     assert!(ids(repeated).difference(&old).count() <= 2);
 }
 
-/// The hashed bytes are written out by hand. The size is not among them, because the
-/// segments already fix it.
+/// The hashed bytes are written out by hand.
 #[test]
 fn content_id_hashes_the_root() {
     let id = |manifest| content_id(&manifest, &key(1));
@@ -205,16 +204,20 @@ fn content_id_hashes_the_root() {
 
     assert_eq!(id(Manifest::Inline(vec![])), hash(&[0]));
     let segmented = |segments, size| Manifest::Segmented { segments, size };
-    assert_eq!(id(segmented(vec![], 1)), hash(&[1]));
+    let size = 0x0102_0304_0506_0708;
+    let size_bytes = [8, 7, 6, 5, 4, 3, 2, 1];
+    assert_eq!(
+        id(segmented(vec![], size)),
+        hash(&[&[1], &size_bytes[..]].concat())
+    );
     assert_eq!(
         id(Manifest::Inline(rows.clone())),
         hash(&[&[0], &encoded[..]].concat())
     );
     assert_eq!(
-        id(segmented(rows.clone(), 1)),
-        hash(&[&[1], &encoded[..]].concat())
+        id(segmented(rows, size)),
+        hash(&[&[1], &size_bytes[..], &encoded[..]].concat())
     );
-    assert_eq!(id(segmented(rows.clone(), 1)), id(segmented(rows, 2)));
 }
 
 #[test]
@@ -226,10 +229,13 @@ fn every_part_of_a_manifest_changes_the_content_id() {
         assert!(ids.insert(content_id(&manifest, &key(2)).0), "{manifest:?}");
     };
     add(Manifest::Inline(rows.clone()));
-    add(Manifest::Segmented {
-        segments: rows.clone(),
-        size: 1,
-    });
+    // Otherwise a wrong size would go unnoticed: contents with equal IDs are the same.
+    for bit in 0..64 {
+        add(Manifest::Segmented {
+            segments: rows.clone(),
+            size: 1 << bit,
+        });
+    }
     add(Manifest::Inline(rows[..2].to_vec()));
     add(Manifest::Inline(vec![rows[1], rows[0], rows[2]]));
     for index in 0..3 {

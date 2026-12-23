@@ -6,7 +6,8 @@
     "Random data is the output of SplitMix64 as 8-byte integers, cut to `len` bytes. The seed is the initial state: every step adds 0x9e3779b97f4a7c15 to the state s, then outputs z ^ (z >> 31), where y = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9 and z = (y ^ (y >> 27)) * 0x94d049bb133111eb, modulo 2^64.",
     "A file is its `data` parts in order: `len` random bytes from the seed `random`, or `byte` repeated `len` times.",
     "Manifest rows take 40 random bytes each: 32 bytes of ID, then a 64-bit integer n that gives the length 1 + n % 4194304. `first_byte`, if present, replaces the first byte of every ID. Rows given by `id` and `len` are one row repeated `count` times.",
-    "`segments` is null when the manifest is inline."
+    "`segments` is null when the manifest is inline. Otherwise `size` is the sum of the lengths in all rows.",
+    "The root of a manifest is a zero byte and all rows if it is inline, or a byte 1, the size as 8 bytes and the rows of the segments. A row is the 32 bytes of the ID and the length as 4 bytes. The content ID is BLAKE3 in its keyed mode over the root. Its key is BLAKE3 in its derive_key mode with the context \"hikae 2026-12-23 v1-draft content id\" over `chunk_id_key`."
   ],
   "chunk_id_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
   "parameters": {
@@ -343,7 +344,8 @@
         { "id": "69558f8405e7aa4a51ab2c6400223e2dd3e6648cd10a05ef13e2cfeb46b4df2c", "len": 6912 },
         { "id": "67d33f52041e630276d8a77886be47e1244026201586104630d3883044bd1860", "len": 4968 }
       ],
-      "content_id": "22f839a02753f07161880805b5a86322d552e4f4655999f48149492909589a3d"
+      "size": 2130508808,
+      "content_id": "56f80f3a490d42b725c0d363d435e1369d18d5b646cad9241e8ba88caaac53a2"
     },
     {
       "name": "many segments",
@@ -363,7 +365,8 @@
         { "id": "2ac9c01fe23eb3041fc5ff48a88ea13558d1f4ec5b5a14ec502969d72faef0f2", "len": 11196 },
         { "id": "4e353a310a047ac8b115400560b43509d978c3dfe668f376423194a6194d9269", "len": 3924 }
       ],
-      "content_id": "4e2ea7ec47b3bae8fd7cdb6a06741e401dd0899696ab3112bc699f0b2051d4df"
+      "size": 6227175965,
+      "content_id": "4c1b92e665598f3d673885a95de4d734eef73c5e95c69297b9003d8072481e56"
     },
     {
       "name": "segments cut by the row limit",
@@ -373,7 +376,8 @@
         { "id": "35ab3cdbf87a64cf3d568ba7d5ecf8ce79e230d50633c2b32f32c51774eafe69", "len": 36864 },
         { "id": "807dba2deb141b3fd3bb692fb2ad6c1dbc10550a3dd7a8599fb18f2743fe0d72", "len": 36 }
       ],
-      "content_id": "eaec256cdec7a5b59c3b47f2bc1dab1ec88d331a7f8c9a79985cf6c387adef67"
+      "size": 4323650427,
+      "content_id": "c172d14b0a2e919d3e9c568cc6ed6a9e5fa8f7d2a13bf5659f62333576156856"
     },
     {
       "name": "one repeated chunk",
@@ -398,7 +402,8 @@
         { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
         { "id": "0cc9c47eb04c4531c2311b5ec87b5ae058b6c278efb08417d56c0df3defcfa11", "len": 432 }
       ],
-      "content_id": "7b26adbc158bc9b7fbfaa8d583e7978591aebf26ab3e0932cb03838211c2b00e"
+      "size": 4613734400,
+      "content_id": "63331873dea1fcdc06039ebe39db2db4f1d17fa49b162cd374d289991c22cf90"
     }
   ]
 }
