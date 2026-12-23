@@ -1902,6 +1902,33 @@ fn cancelled_pin_is_named_in_the_answer() {
     assert_eq!(changed.nodes, BTreeSet::from([F]));
 }
 
+/// The pins of a version that does not act are not shown, so nothing changes when one comes or goes.
+#[test]
+fn pin_of_a_waiting_version_is_not_named() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    let b1 = story.write(B, None, &[a1], file(F));
+    let pin = Op::Pin {
+        node: F,
+        version: version(b1, 1),
+    };
+    let c1 = story.write(C, None, &[], vec![pin]);
+    let unpin = Op::Unpin {
+        node: F,
+        pins: vec![version(c1, 0)],
+    };
+    story.write(X, None, &[], vec![unpin]);
+    let mut all = entries(&story);
+    let first = all.remove(0);
+    let mut state = new_state();
+    for entry in &all {
+        assert_eq!(state.insert([entry.clone()]).nodes, BTreeSet::new());
+    }
+    let mut at_once = new_state();
+    assert_eq!(at_once.insert(all).nodes, BTreeSet::new());
+    assert_eq!(state.insert([first]).nodes, BTreeSet::from([F]));
+}
+
 /// One file disappears and another one appears in the same folder. The folder does not go away
 /// in between.
 #[test]

@@ -164,14 +164,18 @@ impl Nodes {
                 let node = self.node(id);
                 if !node.closed.contains(&by) {
                     node.pins.insert(by, target);
-                    changed.insert(id);
+                    // Otherwise the pin cannot be seen until the version is there.
+                    if logs.acts(target.entry) {
+                        changed.insert(id);
+                    }
                 }
             }
             Op::Unpin { node, .. } if matches!(named, Op::Pin { node: id, .. } if id == node) => {
                 let id = *node;
                 let node = self.node(id);
                 node.closed.insert(target);
-                if node.pins.remove(&target).is_some() {
+                let version = node.pins.remove(&target);
+                if version.is_some_and(|version| logs.acts(version.entry)) {
                     changed.insert(id);
                 }
             }
