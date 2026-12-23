@@ -183,6 +183,8 @@ pub fn open_entry(key: &FolderKey, entry: &VerifiedEntry) -> Result<EntryBody, C
 ///   folder key nobody sees that.
 /// - That the epoch in the header is real. Only [`open_entry`] compares it with a secret.
 /// - That the log is complete: newer entries may be withheld.
+/// - That the entry stays in the log. If the log gets an end, accepted entries can be
+///   dropped, and this type cannot take them back.
 /// - That entries of the device still count. After a removal, the device can continue its
 ///   own logs or start new ones, in an old epoch too. The epoch rule stops this only in
 ///   logs that already have an entry in a newer epoch. It does not replace a decision
@@ -217,6 +219,8 @@ pub enum ChainError {
     /// Accept the missing entries first, then this one again.
     #[error("entries before this one are missing")]
     Gap,
+    /// The accepted entry stays in force. Store the other branch too: it takes both of them
+    /// to find the last entry that they share, where the log is closed.
     #[error("a different entry with this number was accepted before")]
     Fork,
     /// For the first entry of a log, the hash must be all zeros.

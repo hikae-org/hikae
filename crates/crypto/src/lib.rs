@@ -11,11 +11,12 @@
 //!    an unknown folder or author is dropped, and asked for again when the list of folders
 //!    or devices changes.
 //! 3. The caller decides whether the entry counts, looking at [`VerifiedEntry::header`].
-//!    Only administrators and members write entries. An entry after the end of a closed
-//!    log does not count, and neither does one that a removed device wrote after its
-//!    removal.
+//!    Only administrators and members write entries. A log has an end if it was closed or
+//!    its device was removed. Then only the entry named as the end and those before it,
+//!    found through `prev_hash`, count. All others are dropped, even accepted ones.
 //! 4. [`ChainVerifier::accept`] checks the place of the entry in its log. An accepted
-//!    entry has its number for good, whatever happens next.
+//!    entry keeps its number, whatever the next steps say. Only the end of its log can take
+//!    the number away.
 //! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
 //!    the entry waits, and so do the later entries of this log.
 //! 6. The caller checks that each number in `deps` is higher than the last one that an
@@ -25,7 +26,8 @@
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after
 //! step 4. Because a full device does not open an entry before that step, both of them see
-//! the same logs.
+//! the same logs. Only the ends of logs are unknown to a blind node, so it keeps all
+//! branches of a fork.
 //!
 //! An error in the first two steps says nothing about the device in the header, because
 //! anyone can write any bytes. Such an entry is dropped. A later error is the fault of
