@@ -10,10 +10,15 @@
 //! - An entry *acts* if it counts, can be read, does not wait for anything, and the entry
 //!   before it acts. Only then do its operations change the folder.
 //! - A log *has gone past its cuts* if it has an acting entry that none of them covers.
-//! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, as the last of its entries or
-//!   as one of those before it, and this `Settle` is in an acting entry of a device that was not
-//!   removed. A settled entry can be missing, readable or not. A `Settle` changes only
-//!   [`Notice::Recoverable`]: it does not vouch for an entry and closes no version.
+//! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
+//!   acting entry of a device that was not removed. It names its `last` entry and those before it on
+//!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
+//!   early at the first entry of the log or before a missing one. If the log, the number and the hash of `last` do not belong together, or
+//!   the entry is missing, nothing is settled yet, and nothing waits for it. This only ends
+//!   [`Notice::Recoverable`], [`Notice::UnconfirmedDelete`] and [`Notice::UnconfirmedUnpin`] for the
+//!   settled entries. They act, or do not act, as before.
+//! - A readable entry is *lost* if it does not act and will not act by itself any more. See
+//!   [`Notice::Recoverable`].
 //!
 //! A name in `base`, `Pin` or `Unpin` has an effect if it names an operation of the right kind on
 //! the same node, in an entry that acts. It does not matter whether `deps` name that entry.
@@ -104,7 +109,8 @@ pub enum LogEnd {
 ///
 /// A closed log does not show `Previous` and `Damaged`: [`Notice::Recoverable`] tells what is lost
 /// after them. But a log that has gone past its cuts shows them again. The others are always
-/// shown, because such an entry waits and can still act.
+/// shown, because such an entry waits and can still act. They say nothing about the entries after
+/// it: some of these can be lost at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// The entry before this one is missing or in a wrong place, or it belongs to another log and
@@ -120,7 +126,7 @@ pub enum Stop {
     Dependencies(BTreeSet<LogHead>),
     Locked,
     Damaged,
-    /// Only an update of the program ends this. Until then, the entries after this one wait too.
+    /// Only an update of the program ends this, not the end of the log.
     NewerFormat,
 }
 
@@ -207,31 +213,33 @@ pub enum Notice {
     /// Two different entries of this log that count, readable or not, have the same number. Not
     /// shown once the log is closed.
     Forked(LogId),
-    /// This `Delete` of a removed device has no effect until the user confirms it. At least one
-    /// version that it would close is still there. As for any `Delete`, that is a version of
-    /// the same node from an acting entry.
+    /// This `Delete` of a removed device has no effect, and the user has to decide about it. Its
+    /// entry acts and is not settled, and at least one version that it would close is still there.
+    /// As for any `Delete`, that is a version of the same node from an acting entry.
+    ///
+    /// To delete, a device writes its own `Delete`. To keep the versions, it settles the entry. This
+    /// also ends the message about any other `Delete` or `Unpin` of the entry.
     UnconfirmedDelete(OpId),
-    /// This `Unpin` of a removed device has no effect until the user confirms it. At least one
-    /// pin that it would cancel is still in force. The conditions are the same as for a
-    /// `Delete`.
+    /// This `Unpin` of a removed device has no effect, and the user has to decide about it. Its
+    /// entry acts and is not settled, and at least one pin that it would cancel is still in force.
+    /// The conditions and the answers are the same as for a `Delete`.
     UnconfirmedUnpin(OpId),
     /// Two versions of the node have the same contents, but only one is executable.
     ExecDiffers(NodeId),
-    /// Changes are lost and can be restored. A readable entry is lost if it will not act by itself
-    /// any more. This is so in two cases:
+    /// Changes are lost and can be restored. A readable entry that does not act is lost in two
+    /// cases:
     ///
-    /// - Its device was removed, and it does not count or an entry before it is missing.
-    /// - Its log is closed, and an entry before it on its branch is damaged or missing.
+    /// - Its device was removed, and it does not count.
+    /// - Its log is closed, and an entry before it on its branch is damaged or missing. It does not
+    ///   matter whether another one before it waits. Until the log is closed, a stop is shown
+    ///   instead.
     ///
-    /// An entry after one that is shown with [`Stop::NewerFormat`] is not lost.
+    /// First, settled entries are left out, and entries without a `Create`, `Put`, `Move`, `Delete`,
+    /// `Pin` or `Unpin`. The other lost entries of one branch that have no missing entry between
+    /// them are a chain. There is one message for a chain, with its last entry. A chain that is a
+    /// part of another one has no message of its own.
     ///
-    /// The lost entries of a branch after its last acting entry, or after a missing one, are a
-    /// chain. An unreadable entry does not split a chain, a missing one does. If all of a chain is
-    /// in a longer one, only the longer one matters.
-    ///
-    /// There is one message for a chain, with its last entry that is not settled. It is there while
-    /// an entry of the chain that is not settled has a `Create`, `Put`, `Move`, `Delete`, `Pin` or
-    /// `Unpin`. Nothing else ends it. A later `Put` or `Delete` of the chain does not, because a
+    /// Nothing else ends the message. A later `Put` or `Delete` of the chain does not, because a
     /// thief can have written it, and neither do equal contents or a name in the `base` of another
     /// entry.
     Recoverable(LogHead),

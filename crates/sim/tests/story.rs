@@ -598,7 +598,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 77] = [
+const NAMES: [&str; 88] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -676,9 +676,20 @@ const NAMES: [&str; 77] = [
     "empty_chain_is_not_reported",
     "entry_in_a_newer_format_is_shown_in_a_closed_log",
     "settled_entry_may_act_later",
+    "newer_format_does_not_hide_a_loss",
+    "reader_counts_through_unreadable_entries",
+    "settled_entries_are_crossed_out_first",
+    "count_goes_back_along_the_branch",
+    "waiting_entry_settles_nothing",
+    "settle_needs_the_right_number",
+    "every_kind_of_lost_change_is_reported",
+    "message_names_the_last_change",
+    "kept_deletion_is_not_asked_again",
+    "kept_pin_is_not_asked_again",
+    "settle_does_not_stop_an_entry",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 10] = [
+const TWICE: [&str; 18] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -689,15 +700,34 @@ const TWICE: [&str; 10] = [
     "new_entry_after_a_settled_one_is_reported",
     "entry_in_a_newer_format_is_shown_in_a_closed_log",
     "settled_entry_may_act_later",
+    "newer_format_does_not_hide_a_loss",
+    "reader_counts_through_unreadable_entries",
+    "settled_entries_are_crossed_out_first",
+    "count_goes_back_along_the_branch",
+    "waiting_entry_settles_nothing",
+    "message_names_the_last_change",
+    "kept_deletion_is_not_asked_again",
+    "kept_pin_is_not_asked_again",
 ];
+/// This one stands for three.
+const THRICE: &str = "every_kind_of_lost_change_is_reported";
 
 #[test]
 fn scenarios_are_listed() {
-    let mut names: Vec<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), NAMES.len() + TWICE.len());
+    let all = scenarios::all();
+    let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 77);
+    assert_eq!(BTreeSet::from(NAMES).len(), 88);
+    for name in NAMES {
+        let histories = match name {
+            THRICE => 3,
+            _ if TWICE.contains(&name) => 2,
+            _ => 1,
+        };
+        let found = all.iter().filter(|scenario| scenario.name == name).count();
+        assert_eq!(found, histories, "{name}");
+    }
 }
 
 /// Does not check the rules, only slips of the pen that would make an expected state

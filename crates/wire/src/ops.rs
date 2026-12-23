@@ -59,17 +59,18 @@ pub enum Op {
         /// The [`Pin`](Op::Pin) operations, not the versions they keep.
         pins: Vec<VersionId>,
     },
-    /// The changes of these lost entries were written again, or the user does not need them, so
-    /// the user is not told about them any more. This changes no files, and it does not vouch for
-    /// the entries.
+    /// The author or the user has decided about these entries. So there is no message about their
+    /// loss, and the user is not asked about a [`Delete`](Op::Delete) or an [`Unpin`](Op::Unpin) of
+    /// a removed device in them. This does nothing else: it does not vouch for the entries, replaces
+    /// no versions and does not keep the entries from being applied.
     ///
-    /// If the changes were written again, this comes after all of them, in the same entry or in a
-    /// later one of the same branch.
+    /// If their changes were written again, this comes after all of them, in the same entry or in
+    /// a later one of the same branch.
     Settle {
         /// The last of the entries, in any log. It may be missing.
         last: LogHead,
-        /// How many entries: `last` and those before it on its branch. At least 1. The author has
-        /// read all of them.
+        /// How many entries: `last` and those before it on its branch, at least 1. The author has
+        /// read all of them, but a reader also counts those that it cannot read.
         count: u32,
     },
 }
