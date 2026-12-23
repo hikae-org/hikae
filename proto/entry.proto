@@ -246,8 +246,9 @@
 //   waits for it.
 // - After a fork, at an entry of any branch.
 //
-// The user does not see the errors of a closed log any more. RemoveMember counts as
-// closing a log once the record is here.
+// A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
+// then on, the user does not see its errors any more, and it does not stop checkpoints and
+// cleaning up.
 //
 // What else is different after a removal:
 //
