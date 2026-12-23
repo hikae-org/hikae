@@ -47,9 +47,11 @@ message AddMember {
   Role role = 2;
 }
 
+// Makes a member an administrator or an administrator a member. A device cannot get or
+// lose any other role.
 message SetRole {
   bytes device = 1; // 32 bytes
-  Role role = 2;
+  Role role = 2; // ROLE_ADMIN or ROLE_MEMBER
 }
 
 message RemoveMember {
@@ -65,18 +67,19 @@ message CloseLog {
   bytes folder = 1; // 16 bytes
   bytes device = 2; // 32 bytes
   fixed64 incarnation = 3;
-  uint64 seq = 4;
-  bytes hash = 5; // hash of the entry with this number, 32 bytes
+  uint64 seq = 4; // 0 if no entry of this log counts
+  bytes hash = 5; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
 // Every folder has its own log for each device and incarnation.
 message LastEntry {
   bytes folder = 1; // 16 bytes
   fixed64 incarnation = 2;
-  uint64 seq = 3;
-  bytes hash = 4; // hash of the entry with this number, 32 bytes
+  uint64 seq = 3; // 0 if no entry of this log counts
+  bytes hash = 4; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
+// A device that does not know the suite or the format level asks the user for an update.
 message NewEpoch {
   uint32 number = 1;
   bytes hash = 2; // epoch hash, 32 bytes, as in the headers of entries
