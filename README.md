@@ -69,7 +69,8 @@ So far the workspace contains the crate structure and these libraries:
 - a reader and writer for the draft [log entry format](#log-entry-format);
 - the cryptography: key derivation, hashes, hybrid device keys that sign and receive wrapped secrets, and log entries that are encrypted, padded, signed by their device and chained by their hashes;
 - content-defined chunking of file contents;
-- types for received entries and for the state of a folder, and short histories to test synchronization with. The rules that compute the state are not written yet.
+- the model, which computes the state of a folder from log entries in any delivery order: files and folders, their versions, conflicts, deletions, pinned versions, and logs that have forked or contain damaged entries. It does not apply renames yet, and it does not know about closed logs and removed devices;
+- short histories to test synchronization with.
 
 The records about the members of the group, in `proto/membership.proto`, are only a draft that no code reads. The `hikae` and `hikaed` programs do nothing yet.
 

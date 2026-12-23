@@ -9,7 +9,7 @@
 use wire::{Hash32, RawEntry, encode_unsigned};
 use zeroize::Zeroizing;
 
-use crate::suite::{CONTENT_ID, ChunkIdKey, ENTRY_HASH};
+use crate::suite::{CONTENT_ID, ChunkIdKey, ENTRY_HASH, FOLDER_STATE};
 
 /// Without the key, nobody can check whether a known chunk is present.
 pub fn chunk_id(key: &ChunkIdKey, data: &[u8]) -> Hash32 {
@@ -33,6 +33,13 @@ pub fn entry_hash(entry: &RawEntry) -> Hash32 {
 
 fn hash_unsigned(bytes: &[u8]) -> Hash32 {
     Hash32(blake3::derive_key(ENTRY_HASH, bytes))
+}
+
+/// Identifies the state of a folder. The caller decides how a state becomes bytes.
+///
+/// Needs no key: every device computes it for itself, and nobody sends it.
+pub fn state_hash(encoded: &[u8]) -> Hash32 {
+    Hash32(blake3::derive_key(FOLDER_STATE, encoded))
 }
 
 #[cfg(test)]
@@ -124,6 +131,27 @@ mod tests {
             ),
         ] {
             assert_eq!(hash_unsigned(&input(len)).0, unhex(expected), "{len}");
+        }
+    }
+
+    /// The expected values were computed with a separate implementation of BLAKE3.
+    #[test]
+    fn state_hashes_are_pinned() {
+        for (len, expected) in [
+            (
+                0,
+                "df9605af595a3d797cde4a3ff11f6a52714a3f8cf877c33fedfb831b94633145",
+            ),
+            (
+                3,
+                "70006ddbb0d1d94ab700ad7e01a771b26ddda5a26703ebaab08ce21414ec325e",
+            ),
+            (
+                5000,
+                "13e0e6a4361357d52d269118a6864041a031ebf95510e139f121686f31118d78",
+            ),
+        ] {
+            assert_eq!(state_hash(&input(len)).0, unhex(expected), "{len}");
         }
     }
 }

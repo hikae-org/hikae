@@ -29,6 +29,7 @@ pub(crate) const CONTENT_ID: &str = context!("content id");
 pub(crate) const ENTRY_HASH: &str = context!("entry hash");
 pub(crate) const ENTRY_SIGNATURE: &str = context!("entry signature");
 pub(crate) const WRAP_KEY: &str = context!("wrap key");
+pub(crate) const FOLDER_STATE: &str = context!("folder state");
 
 // The keys have no `Clone` and no comparison: the first would leave copies that
 // nobody clears, the second would leak a key through its timing.
@@ -221,6 +222,7 @@ mod tests {
             (ENTRY_HASH, "entry hash"),
             (ENTRY_SIGNATURE, "entry signature"),
             (WRAP_KEY, "wrap key"),
+            (FOLDER_STATE, "folder state"),
         ];
         for (context, purpose) in contexts {
             assert_eq!(context, format!("hikae 2026-12-23 v1-draft {purpose}"));

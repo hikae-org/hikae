@@ -60,7 +60,7 @@ mod wrap;
 
 pub use device::{DevicePublic, DeviceSecret, HybridSignature, verify};
 pub use entry::{ChainError, ChainVerifier, VerifiedEntry, open_entry, seal_entry, verify_entry};
-pub use hash::{chunk_id, content_id, entry_hash};
+pub use hash::{chunk_id, content_id, entry_hash, state_hash};
 pub use kdf::{auth_key, epoch_id, folder_key};
 pub use suite::{AuthKey, ChunkIdKey, EpochSecret, FolderKey, SUITE_V1};
 pub use wrap::{WrappedKey, wrap_key};
