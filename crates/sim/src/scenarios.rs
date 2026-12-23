@@ -166,6 +166,9 @@ pub fn all() -> Vec<Scenario> {
         entry_without_operations_does_not_split_a_chain(),
         waiting_entry_is_not_lost(),
         question_stays_until_every_pin_is_gone(),
+        renamed_folder_disappears_when_empty(),
+        renamed_folder_lives_again(),
+        rename_before_a_confirmed_deletion_is_reported(),
     ]
 }
 
@@ -2943,4 +2946,71 @@ fn question_stays_until_every_pin_is_gone() -> Scenario {
     let waiting = e.id(x1, 0);
     e.notice(Notice::UnconfirmedUnpin(waiting));
     e.done("question_stays_until_every_pin_is_gone")
+}
+
+/// C deletes the folder d while B puts the file g into it. Then B renames d with these operations.
+fn deleted_folder_renamed(ops: Vec<Op>) -> (Story, [StepNo; 4]) {
+    let mut s = Story::default();
+    let a1 = s.write(A, None, &[], vec![create(D, ROOT, "d")]);
+    let b1 = s.write(
+        B,
+        None,
+        &[a1],
+        vec![create(G, D, "g.txt"), put(G, &[], "w1")],
+    );
+    let c1 = s.write(C, None, &[a1], vec![delete(D, &[version(a1, 0)])]);
+    let b2 = s.write(B, Some(b1), &[c1], ops);
+    (s, [a1, b1, c1, b2])
+}
+
+/// `versions` are the ones of d.
+fn after_renamed_folder(
+    s: &Story,
+    [a1, b1, c1, b2]: [StepNo; 4],
+    versions: &[(StepNo, u16)],
+) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (b1, 2), (c1, 2), (b2, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b2]);
+    e.log(C, &[c1]);
+    e.node(D, (a1, 0), (ROOT, "e"), versions);
+    e.node(G, (b1, 0), (D, "g.txt"), &[(b1, 1)]);
+    e
+}
+
+/// Only g keeps d visible. B had seen the deletion, but C had not seen the rename.
+fn renamed_folder_disappears_when_empty() -> Scenario {
+    let (s, steps) = deleted_folder_renamed(vec![rename(D, ROOT, "e")]);
+    let mut e = after_renamed_folder(&s, steps, &[]);
+    e.notice(Notice::RenamedAndDeleted(D));
+    e.done("renamed_folder_lives_again")
+}
+
+/// This is how a device has to rename such a folder: now d has a version again.
+fn renamed_folder_lives_again() -> Scenario {
+    let again = vec![create(D, ROOT, "e"), rename(D, ROOT, "e")];
+    let (s, steps) = deleted_folder_renamed(again);
+    let [.., b2] = steps;
+    let e = after_renamed_folder(&s, steps, &[(b2, 0)]);
+    e.done("renamed_folder_lives_again")
+}
+
+/// B had seen the deletion in X:1 when it had no effect, so f was still there to rename. The second
+/// removal of X covers X:1. Without a message, f would just be gone.
+fn rename_before_a_confirmed_deletion_is_reported() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![delete(F, &[version(a1, 1)])]);
+    s.cut_device(X.0, &[]);
+    let b1 = s.write(B, None, &[a1, x1], vec![]);
+    let b2 = s.write(B, Some(b1), &[], vec![rename(F, ROOT, "b.txt")]);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 3), (b2, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b2]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "b.txt", &[]);
+    e.hidden(F);
+    e.notice(Notice::RenamedAndDeleted(F));
+    e.done("rename_before_a_confirmed_deletion_is_reported")
 }
