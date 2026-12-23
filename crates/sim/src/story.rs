@@ -78,7 +78,8 @@ impl Story {
     /// Adds an entry after `prev`, or the first entry of a log. Two entries with one `prev` are
     /// a fork. If `prev` belongs to another log, the entry is in a wrong place.
     ///
-    /// To name an operation of another entry in `ops`, use [`version`].
+    /// To name an operation of another entry in `ops`, use [`version`], and [`settle`] to settle
+    /// entries.
     pub fn write(
         &mut self,
         log: LogId,
@@ -204,7 +205,8 @@ impl Story {
     /// their own. So their epoch can change. Nothing names it any more: it is gone from
     /// `deps`, `base`, `pins` and cuts. A `Pin` of its version goes too, and so does an `Unpin`
     /// that has nothing left to cancel. A cut that named only this entry of a log now ends the
-    /// log before its first entry.
+    /// log before its first entry. A `Settle` keeps the other entries that it names, and goes if
+    /// there are none.
     pub fn without(&self, step: StepNo) -> Self {
         let mut story = self.clone();
         if let Some(removed) = story.steps[step.0].take() {
@@ -212,16 +214,16 @@ impl Story {
                 Action::Write(entry) => entry.prev,
                 Action::CutLog { .. } | Action::CutDevice { .. } => None,
             };
-            story.forget(step, None, before);
+            story.forget(self, step, None, before);
         }
         story
     }
 
     /// Takes one operation out of an entry. What names it goes too, as in
-    /// [`without`](Self::without).
+    /// [`without`](Self::without). A `Settle` names entries, so only the removed one changes.
     pub(crate) fn without_op(&self, step: StepNo, op: u16) -> Self {
         let mut story = self.clone();
-        story.forget(step, Some(op), None);
+        story.forget(self, step, Some(op), None);
         story
     }
 
@@ -231,8 +233,9 @@ impl Story {
         self.steps.push(None);
     }
 
-    /// Forgets a step that is gone, whose place `before` takes, or only one operation of it.
-    fn forget(&mut self, step: StepNo, gone: Option<u16>, before: Option<StepNo>) {
+    /// Forgets a step that is gone, whose place `before` takes, or only one operation of it. `old`
+    /// is the history that still has it.
+    fn forget(&mut self, old: &Self, step: StepNo, gone: Option<u16>, before: Option<StepNo>) {
         // For every step, the new places of its operations.
         let mut places: Vec<Vec<Option<u16>>> = vec![vec![]; self.steps.len()];
         for no in 0..self.steps.len() {
@@ -263,6 +266,7 @@ impl Story {
             for mut op in std::mem::take(ops) {
                 let is_gone = no == step.0 && gone == Some(places[no].len() as u16);
                 let stays = !is_gone
+                    && (gone.is_some() || old.settles_without(&mut op, step))
                     && retain_versions(&mut op, |version| match version {
                         VersionId::SameEntry { op } => {
                             new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
@@ -299,6 +303,11 @@ impl Story {
                     };
                     deps.iter_mut().for_each(|(dep, _)| *dep = new(dep));
                     for op in ops {
+                        if let Op::Settle { last, .. } = op
+                            && let Some(step) = step_of(last.hash)
+                        {
+                            *last = head_of(new(&step));
+                        }
                         retain_versions(op, |old| match old {
                             VersionId::OtherEntry { hash, op } => {
                                 Some(step_of(hash).map_or(old, |step| version(new(&step), op)))
@@ -330,6 +339,29 @@ impl Story {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Takes `removed` out of the entries that `op` settles. Returns `false` if none is left.
+    fn settles_without(&self, op: &mut Op, removed: StepNo) -> bool {
+        let Op::Settle { last, count } = op else {
+            return true;
+        };
+        let Some(end) = step_of(last.hash) else {
+            return true;
+        };
+        let mut named =
+            std::iter::successors(Some(end), |step| self.entry(*step).prev).take(*count as usize);
+        if !named.any(|step| step == removed) {
+            return true;
+        }
+        *count -= 1;
+        if end == removed {
+            match self.entry(end).prev {
+                Some(before) => *last = head_of(before),
+                None => return false,
+            }
+        }
+        *count > 0
     }
 
     /// Everything that has arrived, in the order in which it was written.
@@ -403,12 +435,36 @@ impl Story {
 ///
 /// Not for an earlier operation of the same entry: that is [`VersionId::SameEntry`].
 pub fn version(step: StepNo, op: u16) -> VersionId {
+    VersionId::OtherEntry {
+        hash: hash_of(step),
+        op,
+    }
+}
+
+fn hash_of(step: StepNo) -> Hash32 {
     let mut hash = [0; 32];
     hash[..STEP_TAG.len()].copy_from_slice(&STEP_TAG);
     hash[STEP_TAG.len()..].copy_from_slice(&(step.0 as u64).to_be_bytes());
-    VersionId::OtherEntry {
-        hash: Hash32(hash),
-        op,
+    Hash32(hash)
+}
+
+/// Settles the entry of a step and those before it, `count` in total.
+pub fn settle(last: StepNo, count: u32) -> Op {
+    Op::Settle {
+        last: head_of(last),
+        count,
+    }
+}
+
+/// Stands for the entry of a step until the history is built. Only the hash means something.
+fn head_of(step: StepNo) -> LogHead {
+    LogHead {
+        entry: EntryRef {
+            device: DeviceId([0; 32]),
+            incarnation: 1,
+            seq: 1,
+        },
+        hash: hash_of(step),
     }
 }
 
@@ -459,7 +515,8 @@ fn retain_versions(op: &mut Op, mut change: impl FnMut(VersionId) -> Option<Vers
         | Op::Move { .. }
         | Op::PackAdded { .. }
         | Op::PackRetired { .. }
-        | Op::Ack { .. } => true,
+        | Op::Ack { .. }
+        | Op::Settle { .. } => true,
     }
 }
 
@@ -486,6 +543,11 @@ fn build_entry(no: usize, entry: &Write, inputs: &BTreeMap<StepNo, Input>) -> En
                 ops: ops.clone(),
             };
             for op in &mut body.ops {
+                if let Op::Settle { last, .. } = op
+                    && let Some(step) = step_of(last.hash)
+                {
+                    *last = built(inputs, step).head();
+                }
                 retain_versions(op, |version| {
                     let VersionId::OtherEntry { hash, op } = version else {
                         return Some(version);
@@ -552,5 +614,96 @@ fn end_at(inputs: &BTreeMap<StepNo, Input>, (step, seq): Named) -> End {
     End {
         seq: seq.unwrap_or(entry.at.seq),
         hash: entry.hash,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use model::input::{Content, LogId};
+    use wire::{DeviceId, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
+
+    use crate::story::{StepNo, Story, built, head_of, node_id, settle, version};
+
+    const B: LogId = (DeviceId([2; 32]), 1);
+    const X: LogId = (DeviceId([3; 32]), 1);
+    const FILE: NodeId = node_id(1, NodeKind::File);
+
+    fn delete(base: &[VersionId]) -> Op {
+        Op::Delete {
+            node: FILE,
+            base: base.to_vec(),
+        }
+    }
+
+    /// X writes twice. `b1` gets the second of these entries.
+    fn settled(x2: Vec<Op>, b1: impl Fn(StepNo) -> Vec<Op>, b2: Vec<Op>) -> Story {
+        let mut story = Story::default();
+        let first = story.write(X, None, &[], vec![]);
+        let second = story.write(X, Some(first), &[], x2);
+        let b1 = story.write(B, None, &[], b1(second));
+        story.write(B, Some(b1), &[], b2);
+        story.numbered();
+        story
+    }
+
+    /// The entries stay, so they stay settled.
+    #[test]
+    fn settle_stays_without_an_operation() {
+        let [last, b1] = [1, 2].map(StepNo);
+        let all = |last| vec![delete(&[]), settle(last, 2), delete(&[])];
+        let names = |op| vec![delete(&[version(b1, op)])];
+        let story = settled(vec![delete(&[])], all, names(2));
+
+        let without = story.without_op(last, 0);
+        assert_eq!(without, settled(vec![], all, names(2)));
+
+        let before = |last| vec![settle(last, 2), delete(&[])];
+        let without = story.without_op(b1, 0);
+        assert_eq!(without, settled(vec![delete(&[])], before, names(1)));
+
+        let without = story.without_op(b1, 1);
+        let others = |_| vec![delete(&[]), delete(&[])];
+        assert_eq!(without, settled(vec![delete(&[])], others, names(1)));
+    }
+
+    /// A real hash is not the one of a step.
+    #[test]
+    fn settle_follows_the_new_numbers() {
+        let real = LogHead {
+            hash: Hash32([7; 32]),
+            ..head_of(StepNo(0))
+        };
+        let write = |gaps: bool| {
+            let mut story = Story::default();
+            let skip = |story: &mut Story| {
+                if gaps {
+                    story.skip();
+                }
+            };
+            skip(&mut story);
+            let x1 = story.write(X, None, &[], vec![]);
+            skip(&mut story);
+            let x2 = story.write(X, Some(x1), &[], vec![]);
+            let ops = vec![
+                settle(x2, 2),
+                settle(x1, 1),
+                Op::Settle {
+                    last: real,
+                    count: 1,
+                },
+            ];
+            skip(&mut story);
+            let b1 = story.write(B, None, &[], ops);
+            (story, x2, b1)
+        };
+        let (short, x2, b1) = write(false);
+        assert_eq!(write(true).0.renumbered(), short);
+
+        let inputs = short.numbered();
+        let Content::Opened(body) = &built(&inputs, b1).content else {
+            panic!("B:1 is readable");
+        };
+        let last = built(&inputs, x2).head();
+        assert_eq!(body.ops[0], Op::Settle { last, count: 2 });
     }
 }

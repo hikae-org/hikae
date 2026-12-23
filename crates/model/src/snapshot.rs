@@ -10,6 +10,15 @@
 //! - An entry *acts* if it counts, can be read, does not wait for anything, and the entry
 //!   before it acts. Only then do its operations change the folder.
 //! - A log *has gone past its cuts* if it has an acting entry that none of them covers.
+//! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
+//!   acting entry of a device that was not removed. It names its `last` entry and those before it on
+//!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
+//!   early at the first entry of the log or before a missing one. If the log, the number and the
+//!   hash of `last` do not belong together, or the entry is missing, nothing is settled yet, and
+//!   nothing waits for it. This only ends [`Notice::Recoverable`] for the settled entries.
+//!   They act, or do not act, as before.
+//! - A readable entry is *lost* if it does not act and will not act by itself any more. See
+//!   [`Notice::Recoverable`].
 //!
 //! A name in `base`, `Pin` or `Unpin` has an effect if it names an operation of the right kind on
 //! the same node, in an entry that acts. It does not matter whether `deps` name that entry.
@@ -42,7 +51,15 @@ impl From<OpId> for VersionId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Order {
     /// The logical time of the entry: one more than the largest time among the entries it
-    /// follows, and 1 if there are none.
+    /// follows, and 1 if there are none. For an entry in `deps` that does not act, the acting
+    /// entries of its log with smaller numbers stand in.
+    ///
+    /// So an acting entry has a larger time than all acting entries that its author had seen. There
+    /// is one exception: a log has a fork, some entries do not act here, because they are missing,
+    /// cannot be read or do not count, and the entries that stand in for others would make a circle
+    /// together with real names. Those are left out, and an older name or place can win. Once the
+    /// entries that did not act do, the order is right. This does not change which versions are
+    /// closed.
     pub time: u64,
     pub at: EntryRef,
     /// Decides between two branches of one log.
@@ -98,9 +115,11 @@ pub enum LogEnd {
 /// If there are several reasons, the first one that fits is given: `Previous`, then an
 /// unreadable content, then `Dependencies`.
 ///
-/// A closed log shows only `Dependencies` and `Locked`. For the others,
-/// [`Notice::Recoverable`] tells what is lost. But a log that has gone past its cuts shows all of
-/// them again.
+/// A closed log does not show `Previous` and `Damaged`: [`Notice::Recoverable`] tells what is lost
+/// after them. But a log that has gone past its cuts shows them again. The others are shown in a
+/// closed log too, because such an entry waits and can still act. But the entry has to count, and
+/// the entry before it has to act, unless it is the first entry of its log. They say nothing about
+/// the entries after it: some of these can be lost at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// The entry before this one is missing or in a wrong place, or it belongs to another log and
@@ -116,6 +135,7 @@ pub enum Stop {
     Dependencies(BTreeSet<LogHead>),
     Locked,
     Damaged,
+    /// Only an update of the program ends this, not the end of the log.
     NewerFormat,
 }
 
@@ -198,29 +218,45 @@ pub enum Notice {
     /// The author of a `Delete` had seen a rename if its entry, or one before it on its branch, is
     /// in the log of the rename and has the same number or a larger one, or names such an entry in
     /// `deps`. The branches of a log are not told apart here.
+    ///
+    /// It does not matter whether the author of the rename had seen the `Delete`: it may have had no
+    /// effect at that time. Without this message, the node would then just be gone.
     RenamedAndDeleted(NodeId),
     /// Two different entries of this log that count, readable or not, have the same number. Not
     /// shown once the log is closed.
     Forked(LogId),
-    /// This `Delete` of a removed device has no effect until the user confirms it. At least one
-    /// version that it would close is still there. As for any `Delete`, that is a version of
-    /// the same node from an acting entry.
+    /// This `Delete` of a removed device has no effect, and the user has to decide about it. Its
+    /// entry acts, and at least one version that it would close is still there. As for any `Delete`,
+    /// that is a version of the same node from an acting entry.
+    ///
+    /// To delete, a device writes its own `Delete` of these versions. To keep them, it writes them
+    /// again: a `Put` for each different content of a file, or a `Create` of the same folder and
+    /// after it a `Delete` of its earlier versions.
     UnconfirmedDelete(OpId),
-    /// This `Unpin` of a removed device has no effect until the user confirms it. At least one
-    /// pin that it would cancel is still in force. The conditions are the same as for a
-    /// `Delete`.
+    /// This `Unpin` of a removed device has no effect, and the user has to decide about it. Its
+    /// entry acts, and at least one pin that it would cancel is still in force. The conditions are
+    /// the same as for a `Delete`.
+    ///
+    /// To unpin, a device writes its own `Unpin`. To keep the version pinned, it writes a new `Pin`
+    /// and after it an `Unpin` of the earlier ones.
     UnconfirmedUnpin(OpId),
     /// Two versions of the node have the same contents, but only one is executable.
     ExecDiffers(NodeId),
-    /// The changes of a chain can be restored. A chain is made of the readable entries of a
-    /// branch that will not act by themselves any more, and this is the last of them. It begins
-    /// after the last acting entry or after a missing one. An unreadable entry does not split a
-    /// chain, a missing one does.
+    /// Changes are lost and can be restored. A readable entry that does not act is lost in two
+    /// cases:
     ///
-    /// The message ends when the last entry of the chain acts, or when every version that a
-    /// `Put` of the chain makes is named in `base` by a `Put` or `Delete` of the same node, from
-    /// this chain or from an acting entry. A `Delete` of the chain is enough even if it would have
-    /// no effect. A `Delete` of an acting entry is not enough while it is unconfirmed. If the
-    /// chain has no `Put`, only the first case ends the message.
+    /// - Its device was removed, and it does not count.
+    /// - Its log is closed, and an entry before it on its branch is damaged or missing. It does not
+    ///   matter whether another one before it waits. Until the log is closed, a stop is shown
+    ///   instead.
+    ///
+    /// First, settled entries are left out, and entries without a `Create`, `Put`, `Move`, `Delete`,
+    /// `Pin` or `Unpin`. The other lost entries of one branch that have no missing entry between
+    /// them are a chain. There is one message for a chain, with its last entry. A chain that is a
+    /// part of another one has no message of its own.
+    ///
+    /// Nothing else ends the message. A later `Put` or `Delete` of the chain does not, because a
+    /// thief can have written it, and neither do equal contents or a name in the `base` of another
+    /// entry.
     Recoverable(LogHead),
 }

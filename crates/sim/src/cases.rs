@@ -431,7 +431,8 @@ impl<'a> Replay<'a> {
                 self.add_if(Case::UnpinSeveral, pins.len() > 1);
             }
             Op::Ack { .. } => self.add_if(Case::Ack, true),
-            Op::Move { .. } | Op::PackAdded { .. } | Op::PackRetired { .. } => {}
+            Op::Move { .. } | Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Settle { .. } => {
+            }
         }
     }
 

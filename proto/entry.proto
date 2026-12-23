@@ -164,7 +164,15 @@
 // Then the entry is applied, once the entry before it and all entries in its `deps` are
 // applied. An entry that waits for them or for an epoch secret waits without a time
 // limit, and other logs go on. If a log has an end, others may not have to wait for its
-// entries, see "Ends of logs" below.
+// entries, see "Ends of logs" below. While an entry that counts waits for an epoch secret,
+// no checkpoint is made and nothing is cleaned up, even if its log is closed: it is not
+// known which chunks the entry needs. The same is true if the entry does not count yet
+// because it also waits for the entry before it. If its author has been removed, there may be
+// a time limit for this, see "Ends of logs" below.
+//
+// If the entry before some entry is missing, no checkpoint is made and nothing is cleaned up
+// until it arrives or the log is closed. If the entry after it cannot be read yet, closing the
+// log is not enough, as above.
 //
 // An item of `deps` names an entry only if the log, the number and the hash all fit. If
 // one of them does not, there is no such entry, and the item is treated like a missing
@@ -183,8 +191,10 @@
 //   applied.
 // - Entries of other branches and other logs are applied, and the device publishes its
 //   own changes. If the log is its own, it goes on in a new incarnation.
-// - No checkpoint is made and nothing is cleaned up until the log is closed or the
-//   program is updated. The user sees the error all this time.
+// - No checkpoint is made and nothing is cleaned up until the log is closed. If the entry
+//   counts and has an unknown field or operation, closing the log is not enough: this lasts
+//   until the program is updated and can read the entry, because it is not known which
+//   chunks the entry needs. All this time the user is told which entry holds this back.
 //
 //
 // FORKS
@@ -204,7 +214,7 @@
 //
 // ENDS OF LOGS
 //
-// The records that close a log are only a draft, and no code here applies them yet.
+// The records that close a log are only a draft. So far, only the reference model applies them.
 //
 // CloseLog closes one log and names one entry of it. RemoveMember closes all logs of a
 // device and names the last applied entry of every branch, so a log can be there several
@@ -217,7 +227,8 @@
 // Which entries count:
 //
 // - In a log of a device that is not removed, all accepted entries. CloseLog does not
-//   change this. It only ends the waiting and allows cleaning up.
+//   change this. It only ends the waiting for this log and allows cleaning up. But cleaning
+//   up still has to wait for some entries that cannot be read yet, see below.
 // - In a log of a removed device, an entry that every RemoveMember record of this device
 //   covers. A record covers the entries that it names and those before them, found
 //   through prev_hash. A named entry that is missing covers nothing yet.
@@ -249,46 +260,136 @@
 // The device may first wait for the entries that the record names, but until then it
 // changes no files. It looks for such entries again after every removal, when entries
 // arrive, when the program starts and after it is restored from a backup, because its own
-// entry may have been lost. A removed device does none of this.
+// entry may be missing. A removed device does none of this.
 //
-// Vouching does not help a damaged or lost entry, or those after it, because they cannot
-// be applied. The author writes their changes once more in a new incarnation. If this
-// is not done when the log is closed, the user is told and can restore them. Whoever writes
-// the changes again also names the lost versions in `base`. So does a device whose new content
-// of a node is equal to a lost version of it. This tells all devices that nothing is missing
-// any more. In all other cases a lost version is not named.
+// Vouching does not help a damaged or missing entry, or those after it, because they cannot
+// be applied. See "Lost entries" below.
 //
 // How to close a log:
 //
 // - If a branch has stopped, at the entry before the bad one.
-// - If an entry is lost for good, at the last entry before it. This is about the log that
-//   the lost entry belongs to, not the log that waits for it.
+// - If an entry is missing for good, at the last entry before it. This is about the log that
+//   the missing entry belongs to, not the log that waits for it.
 // - After a fork, at an entry of any branch.
 //
 // A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
-// then on, it does not hold back checkpoints and cleaning up. The user does not see its bad
-// entries, unknown operations and lost earlier entries as errors any more, but can restore
-// the changes. This is so while every applied entry of the log is covered by at least one
-// record about it. If the log has gone on after that, these errors are shown again. To end
-// this, close the log again at the last applied entry of every branch. An entry that waits
-// for its `deps` or for an epoch secret is always shown.
+// then on, its forks and its damaged and missing entries do not hold back checkpoints and
+// cleaning up. The user does not see these entries as errors any more, but can restore the
+// changes that come after them. This is so while every applied entry of the log is covered by at
+// least one record about it. If the log has gone on after that, these errors are shown again. To
+// end this, close the log again at the last applied entry of every branch.
+//
+// Closing a log does not hide an entry that counts and waits: for its `deps`, for an epoch
+// secret, or for an update of the program because it has an unknown field or operation. The user
+// sees this if the entry before it is applied or if it is the first entry of its log.
+//
+// Closing a log also does not allow cleaning up while an entry there waits for an epoch secret or
+// for an update, if it counts or also waits for the entry before it. No checkpoint is made and
+// nothing is cleaned up until the entry is read, because it is not known which chunks it needs.
+// The user is told which entry it is, even if its log does not show it as a stop.
+//
+// If nobody can read the entry, remove the device. The RemoveMember record names only applied
+// entries, so the entry does not count any more, unless another entry vouches for it. If one
+// does, there is no time limit: cleaning up has to wait until the entry is read or the device
+// that vouches for it is removed too.
+//
+// An entry of a removed device that does not count and waits for an epoch secret or for an
+// update holds back cleaning up for 30 days only. They begin on the day when this device learns
+// of the first removal of the author. If the entry held back cleaning up without a time limit
+// even after that, they begin on the day when this ended: because the author was removed again, or
+// because the device that vouched for the entry was removed. Other than that, new removals do not
+// make the time longer. It does not matter when the entry arrives, because otherwise a thief could
+// hold back cleaning up forever. A damaged entry does not do this at all, because nobody will ever
+// read it.
+//
+// This time limit also applies if such an entry waits for the entry before it, because a thief
+// could have made up a name for that one. There is no limit if all RemoveMember records about the
+// device cover the entry, or if another entry vouches for it. For this, the entry itself does not
+// have to be accepted yet.
 //
 // What else is different after a removal:
 //
 // - An entry that does not count and that this device has not applied stays without effect.
-//   The user is told and can restore its changes.
+//   It is lost, see below.
 // - A Delete of the removed device has an effect only if at least one RemoveMember record
 //   covers its entry. While no RemoveMember record is here for this log, it is enough that
 //   the number of the entry is lower than the number of an entry of this log that such a
 //   record names and that is not accepted here. CloseLog does not matter for any of this.
 //   Otherwise the Delete has no effect, even if another entry vouches for its entry. The user
-//   is told. If the user confirms the deletion, a device writes its own Delete. It names only
-//   the versions that the first one would have deleted.
-// - The same holds for an Unpin of the removed device. Until the user confirms it, the
-//   version stays pinned.
+//   is asked what to do with each file or directory, and a device writes the answer. It can do
+//   so even if it only sends or only receives changes in this folder. The answer consists of
+//   usual operations, so a later RemoveMember record about the removed device does not undo it.
+//   - To delete, the device writes its own Delete. It names only the versions that the first one
+//     would have deleted.
+//   - To keep a file, it writes these versions again: one Put for each different content, with
+//     the versions that have this content in `base`. If the file is changed at the same time
+//     where the answer is not known yet, there is a conflict.
+//   - To keep a directory, it writes a Create with the same node, parent and name, and after it
+//     a Delete that names the earlier versions.
+//   If a RemoveMember record that covers the entry arrives before the answer, the Delete has an
+//   effect and the user is not asked any more.
+// - The same holds for an Unpin of the removed device. The version stays pinned until a device
+//   writes its own Unpin. To keep it pinned, a device writes a new Pin of the same version, and
+//   after it an Unpin of the earlier ones.
 //
 // Once a RemoveMember record is here, nothing in the log of the removed device can make
 // other logs wait, not even an unknown operation.
+//
+//
+// LOST ENTRIES
+//
+// This part is a draft too. So far, only the reference model applies it.
+//
+// An entry is lost if it can be read, but is not applied and will not be applied by itself any
+// more:
+//
+// - in a log of a removed device, if it does not count;
+// - in a closed log of any device, if a damaged or a missing entry comes before it on its
+//   branch. Until the log is closed, the user sees that the log has stopped.
+//
+// It does not matter whether an entry before it waits for its `deps`, for an epoch secret or for
+// an update. Such an entry neither makes others lost nor hides that they are. When the user sees
+// that it waits is described in "Ends of logs".
+//
+// An entry is settled if a Settle names it. Only a Settle in an applied entry of a device
+// that is not removed counts, so not one in an entry that waits. If the device that wrote it is
+// removed later, the entry is not settled any more.
+//
+// This is only about the message that the entry is lost. If the entry is applied after all, the
+// user is asked about its Delete and Unpin operations as usual, see "Ends of logs".
+//
+// To find what to tell the user, first leave out the settled entries, and those without a
+// Create, Put, Move, Delete, Pin or Unpin. The other lost entries of one branch that have no
+// missing entry between them are a chain. An unreadable entry does not split a chain. There is
+// one message for a chain, with its last entry. If all of a chain is in another one, as after a
+// fork, it has no message of its own.
+//
+// Nothing else ends the message: no later version or deletion in the same chain, no equal
+// contents somewhere else, and no name in `base`. The end of the chain can come from a thief
+// who has the keys of the device.
+//
+// The message ends on all devices in one of these ways:
+//
+// - The author of the lost entries writes all their changes again from its disk, in a new
+//   incarnation, and a Settle after them. It does this at once and does not wait until the log
+//   is closed, so there may never be a message. But a Settle does not end the stop of the log:
+//   the user sees the error until the log is closed. The author settles only entries that it
+//   wrote itself and still knows. If it was restored from an old backup, it leaves the others to
+//   the user.
+// - The user restores the changes of a chain, all of them or those up to an entry. If nothing
+//   before that entry on its branch is damaged or missing, a device vouches for it. Otherwise
+//   it writes the changes again, and a Settle after them. There is still a message about the
+//   rest of the chain. The user cannot do this while an entry before the chosen one waits for an
+//   update or for an epoch secret.
+// - The user does not need the changes. Then a device writes only a Settle. It can do so even if
+//   it only sends or only receives changes in this folder.
+//
+// Whoever writes changes again writes all of them: contents, names, directories, deletions,
+// pins and unpins. The IDs of the nodes stay the same. `base` names the versions that the lost
+// entries had replaced and that are still there, and also the lost versions. Then they do not
+// come back if the entries are applied after all.
+//
+// A new entry on the same branch is not settled, so there is a new message.
 syntax = "proto3";
 
 package hikae.entry.v1;
@@ -371,6 +472,7 @@ message Op {
     Ack ack = 7;
     Pin pin = 8;
     Unpin unpin = 9;
+    Settle settle = 10;
   }
 }
 
@@ -415,6 +517,11 @@ message Put {
 
 // A new name and place of a node. It has no effect if it would put the node into itself. All
 // places count for this, also those of directories without a Create.
+//
+// A directory whose versions are all deleted is still shown while something inside it is. To
+// give it a new name or place, a device writes two operations in one entry: a Create with the
+// same node and the new parent and name, and after it the Move. So the directory has a version
+// again and does not disappear once it is empty.
 message Move {
   bytes node = 1; // 16 bytes, required
   bytes parent = 2; // 16 bytes, not the same as `node`, required
@@ -457,6 +564,38 @@ message Pin {
 message Unpin {
   bytes node = 1; // 16 bytes, required
   repeated VersionId pins = 2; // the Pin operations, not versions; at least one, each at most once
+}
+
+// The author or the user has decided about these entries. So there is no message about their loss,
+// see "Lost entries" above. This does nothing else: it does not vouch for the entries, it does not
+// take back what others vouch for, it replaces no versions, cancels no pins, does not end the stop
+// of a log, and does not keep the entries from being applied. It also is no answer to the question
+// about a Delete or an Unpin of a removed device, see "Ends of logs".
+//
+// If the changes were written again, this comes after all of them: later in the same entry, or
+// in a later entry of the same branch. Otherwise it could be applied without them.
+//
+// Only entries that the writing device has read are named. The author of the entries names those
+// that come after a damaged or missing one, even if the log is not closed yet. A device that
+// answers for the user names only what the user is asked about now: entries of a chain that there
+// is a message about.
+//
+// One Settle can name several of them in a row. Between them there can only be entries that this
+// device has read and that have no Create, Put, Move, Delete, Pin or Unpin. Any other entry
+// divides them: one that is missing, cannot be read, is applied or is settled already. Then each
+// side needs a Settle of its own. Otherwise the answer would hide something that the user has not
+// seen. Only the author of the entries may include settled ones.
+//
+// A reader does not check any of this. It counts back through prev_hash, also through entries that
+// it cannot read: the device that wrote the Settle may know an epoch secret that is missing here.
+message Settle {
+  // The last of the entries, in any log, also in the one of this entry. Required. If the log,
+  // the number and the hash do not belong together, or the entry has not arrived, nothing is
+  // settled yet. This is not an error, and nothing waits for the entry.
+  LogHead last = 1;
+  // How many entries are named: `last` and those before it on its branch. 1 or more, required.
+  // The count ends early at the first entry of the log or before a missing one.
+  uint32 count = 2;
 }
 
 // An operation, named by its entry and its place there.

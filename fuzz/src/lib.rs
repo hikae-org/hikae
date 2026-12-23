@@ -212,6 +212,8 @@ fn check_numbers(mut bytes: &[u8], path: &mut Vec<u128>) {
             [2] | [2, 1] => true,
             // Operations, and the versions that they name.
             [4] | [4, _] | [4, 2 | 4 | 8 | 9, 2] => true,
+            // The last entry that a Settle names.
+            [4, 10, 1] | [4, 10, 1, 1] => true,
             // Chunks of a pack and of a file.
             [4, 5, 3] | [4, 2, 4 | 5] | [4, 2, 4 | 5, 1] => true,
             _ => false,
@@ -343,6 +345,11 @@ fn check_limits(place: usize, op: &Op) {
             node(n);
             versions(pins);
             assert!(!pins.is_empty(), "no pin is named");
+        }
+        Op::Settle { last, count } => {
+            assert_ne!(*count, 0, "a Settle that names nothing");
+            assert_ne!(last.entry.seq, 0, "an entry without a number");
+            assert_ne!(last.entry.incarnation, 0, "an entry without a log");
         }
         Op::PackRetired { .. } | Op::Ack { .. } => {}
     }

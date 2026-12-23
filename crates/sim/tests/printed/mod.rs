@@ -3,11 +3,12 @@
 pub fn history() -> hikae_sim::generate::Run {
     use hikae_sim::generate::Event::{Got, Locked, Restored};
     use hikae_sim::generate::Run;
-    use hikae_sim::story::{Story, node_id, version};
+    use hikae_sim::story::{Story, node_id, settle, version};
     use model::input::Content;
     use std::collections::BTreeSet;
     use wire::{
-        ChunkRef, DeviceId, EpochId, Hash32, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
+        ChunkRef, DeviceId, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind,
+        Op, VersionId,
     };
 
     let mut story = Story::default();
@@ -111,6 +112,21 @@ pub fn history() -> hikae_sim::generate::Run {
                     16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0, 0, 0, 0, 0, 0,
                 ]),
+            },
+            settle(s0, 23),
+            Op::Settle {
+                last: LogHead {
+                    entry: EntryRef {
+                        device: DeviceId([2; 32]),
+                        incarnation: 24,
+                        seq: 25,
+                    },
+                    hash: Hash32([
+                        26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0,
+                    ]),
+                },
+                count: 27,
             },
         ],
     );

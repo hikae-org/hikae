@@ -135,6 +135,7 @@ fn op_parts() -> Vec<(u64, Parts)> {
         (7, vec![(1, len(1, &[[0x6a; 32]]))]),
         (8, vec![(1, node()), (2, version(2, 1))]),
         (9, vec![(1, node()), (2, version(2, 3))]),
+        (10, vec![(1, log_head(1, 0x5e, 2, 7, 0x5f)), (2, num(2, 3))]),
     ]
 }
 
@@ -195,6 +196,17 @@ fn ops() -> Vec<Op> {
         Op::Unpin {
             node,
             pins: vec![version(3)],
+        },
+        Op::Settle {
+            last: LogHead {
+                entry: EntryRef {
+                    device: DeviceId([0x5e; 32]),
+                    incarnation: 2,
+                    seq: 7,
+                },
+                hash: Hash32([0x5f; 32]),
+            },
+            count: 3,
         },
     ]
 }
@@ -272,6 +284,10 @@ fn messages() -> Vec<Message> {
             decode_header(&join(&parts)).map(drop)
         }
     };
+    let in_settle = |bytes: &[u8]| {
+        let last = len(1, &[bytes]);
+        decode_body(&body_with(&[len(10, &[last, num(2, 3)])])).map(drop)
+    };
     let mut all: Vec<Message> = vec![
         (
             "header".into(),
@@ -331,6 +347,16 @@ fn messages() -> Vec<Message> {
             "put.segmented".into(),
             segmented_parts(&[1024 * 36, 1024 * 36], 1 << 33),
             Box::new(|bytes| decode_body(&segmented_put(bytes)).map(drop)),
+        ),
+        (
+            "settle.last".into(),
+            vec![(1, entry_ref(1, 1, 1, 1)), (2, len(2, &[[1u8; 32]]))],
+            Box::new(in_settle),
+        ),
+        (
+            "settle.last.entry".into(),
+            vec![(1, len(1, &[[1u8; 32]])), (2, fixed(2, 1)), (3, num(3, 1))],
+            Box::new(move |bytes| in_settle(&[len(1, &[bytes]), len(2, &[[1u8; 32]])].concat())),
         ),
     ];
     for (kind, parts) in op_parts() {
@@ -435,7 +461,7 @@ fn unknown_op_is_error() {
     let known = len(1, &[join(&op_parts()[0].1)]);
     for unknown in [
         len(999, &[b""]),
-        len(10, &[b"abc"]),
+        len(11, &[b"abc"]),
         num(999, 1),
         [known.clone(), len(999, &[b""])].concat(),
         [len(999, &[b""]), known.clone()].concat(),
@@ -860,6 +886,30 @@ fn removed_fields_are_unknown() {
     }
 }
 
+/// Unlike `deps`, a `Settle` can name an entry of its own log, or one that `deps` name too. A
+/// count that is larger than the number of the entry is not an error either.
+#[test]
+fn settle_names_any_entry() {
+    for (seq, count) in [(1, 1), (7, 7), (7, 8), (1, u32::MAX)] {
+        let last = LogHead {
+            entry: EntryRef {
+                device: DeviceId([0xd2; 32]),
+                incarnation: 1,
+                seq,
+            },
+            hash: Hash32([0xd3; 32]),
+        };
+        let settle = Op::Settle { last, count };
+        let body = EntryBody {
+            deps: vec![last],
+            wall_time_ms: 0,
+            // Naming the entries once more changes nothing.
+            ops: vec![settle.clone(), settle],
+        };
+        assert_eq!(decode_body(&encode_body(&body)), Ok(body));
+    }
+}
+
 #[test]
 fn limits_are_pinned() {
     assert_eq!(limits::ENTRY_SIZES, [4096, 16_384, 65_536, 262_144]);
@@ -1128,6 +1178,8 @@ fn wrong_lengths_and_types_rejected() {
         ("operation 7", 1, 32),
         ("operation 8", 1, 16),
         ("operation 9", 1, 16),
+        ("settle.last", 2, 32),
+        ("settle.last.entry", 1, 32),
     ];
     for (name, parts, decode) in messages() {
         let replaced = |field: u64, bytes: Vec<u8>| {
@@ -1171,7 +1223,7 @@ fn wrong_lengths_and_types_rejected() {
 
 #[test]
 fn numbers_out_of_range_rejected() {
-    let allowed: [(&str, u64, &[u64], &[u64]); 9] = [
+    let allowed: [(&str, u64, &[u64], &[u64]); 11] = [
         ("header", 1, &[1, 65535], &[65536, 1 << 32 | 1, u64::MAX]),
         ("header.entry", 3, &[1, u64::MAX], &[]),
         ("header.epoch", 1, &[1, u32::MAX as u64], &[1 << 32]),
@@ -1191,6 +1243,13 @@ fn numbers_out_of_range_rejected() {
             &[1_000_000_000, 1 << 32],
         ),
         ("operation 2", 8, &[0, 1], &[2]),
+        (
+            "operation 10",
+            2,
+            &[1, u32::MAX as u64],
+            &[1 << 32, 1 << 32 | 1],
+        ),
+        ("settle.last.entry", 3, &[1, u64::MAX], &[]),
     ];
     // Zero means the same as an absent field.
     let required = [
@@ -1200,6 +1259,8 @@ fn numbers_out_of_range_rejected() {
         ("body.deps.entry", 3),
         ("put.inline.chunk", 2),
         ("put.segmented", 2),
+        ("operation 10", 2),
+        ("settle.last.entry", 3),
     ];
     let mut checked = 0;
     for (name, parts, decode) in messages() {
@@ -1416,14 +1477,17 @@ fn distinct<T, K: Ord>(mut list: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     list
 }
 
-fn any_deps() -> impl Strategy<Value = Vec<LogHead>> {
+fn any_head() -> impl Strategy<Value = LogHead> {
     // A few hashes repeat, and several entries of one log are common.
     let hash = prop_oneof![any::<[u8; 32]>(), (0..9u8).prop_map(|byte| [byte; 32])];
-    let head = (any_entry_ref(), hash).prop_map(|(entry, hash)| LogHead {
+    (any_entry_ref(), hash).prop_map(|(entry, hash)| LogHead {
         entry,
         hash: Hash32(hash),
-    });
-    vec(head, 0..8).prop_map(|list| distinct(list, |head| head.hash))
+    })
+}
+
+fn any_deps() -> impl Strategy<Value = Vec<LogHead>> {
+    vec(any_head(), 0..8).prop_map(|list| distinct(list, |head| head.hash))
 }
 
 fn any_versions(min: usize) -> impl Strategy<Value = Vec<VersionId>> {
@@ -1540,6 +1604,7 @@ fn any_op() -> impl Strategy<Value = Op> {
         hash().prop_map(|group| Op::Ack { group }),
         (node(), any_version()).prop_map(|(node, version)| Op::Pin { node, version }),
         (node(), any_versions(1)).prop_map(|(node, pins)| Op::Unpin { node, pins }),
+        (any_head(), 1..=u32::MAX).prop_map(|(last, count)| Op::Settle { last, count }),
     ]
 }
 

@@ -15,7 +15,8 @@
 //!    group, an entry counts only if all records about the removal cover it, or if an entry
 //!    of a device that is not removed names it, or a later entry of its branch, in `deps`. If
 //!    it does not count, it is kept but not applied, because such `deps` may still arrive.
-//!    `proto/entry.proto` has all rules about the ends of logs. No code applies them yet.
+//!    `proto/entry.proto` has all rules about the ends of logs. So far, only the reference model
+//!    in `crates/sim` applies them.
 //! 4. The place of the entry is checked against the entry that its `prev_hash` names. An
 //!    entry in a wrong place is not accepted: for all other rules it does not exist. It stops
 //!    nothing, and there is no need to keep it. The user is told. A fork is not an error: a
@@ -26,7 +27,10 @@
 //!    of its author. It also does not notice that the previous hash is the one of an entry in
 //!    another log. The answer is then the same as for a missing entry or another branch.
 //! 5. [`open_entry`] decrypts it and checks the contents. If the epoch is not known yet,
-//!    the entry waits, and so do the later entries of its branch.
+//!    the entry waits, and so do the later entries of its branch. If it counts or also waits for
+//!    the entry before it, no checkpoint is made and nothing is cleaned up until it is read, even
+//!    if its log is closed, because it is not known which chunks it needs. In a log of a removed
+//!    device, an entry that does not count does this only for a time, see `proto/entry.proto`.
 //!
 //! Steps 4 and 5 take only a [`VerifiedEntry`], and nothing but [`verify_entry`] makes
 //! one, so the signatures cannot be skipped. A blind node has no keys and stops after
@@ -43,8 +47,10 @@
 //!   applied.
 //! - Entries of other branches and other logs are applied, and the device publishes its own
 //!   changes. If the log is its own, it goes on in a new incarnation.
-//! - No checkpoint is made and nothing is cleaned up until the log is closed or the
-//!   program is updated. The user sees the error all this time.
+//! - No checkpoint is made and nothing is cleaned up until the log is closed. If the entry
+//!   counts and has an unknown field or operation, this lasts until the program is updated and
+//!   can read it, even if the log is closed. All this time the user is told which
+//!   entry holds this back.
 //!
 //! Once the entries named in the removal of a device are here, nothing in its logs can make
 //! other logs wait, not even an unknown operation.

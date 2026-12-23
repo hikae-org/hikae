@@ -338,7 +338,8 @@ fn names(op: &Op) -> &[VersionId] {
         | Op::Move { .. }
         | Op::PackAdded { .. }
         | Op::PackRetired { .. }
-        | Op::Ack { .. } => &[],
+        | Op::Ack { .. }
+        | Op::Settle { .. } => &[],
     }
 }
 

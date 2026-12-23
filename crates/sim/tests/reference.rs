@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hikae_sim::reference::{covered, rejected, run, to_vouch};
 use hikae_sim::scenarios;
-use hikae_sim::story::{StepNo, Story, version};
+use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use wire::{
@@ -217,7 +217,7 @@ fn recoverable(state: &Snapshot) -> BTreeSet<LogHead> {
 #[test]
 fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), 67);
+    assert_eq!(names.len(), 106);
     let names: Vec<&str> = names.into_iter().collect();
     scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
 }
@@ -404,193 +404,485 @@ mod corners_without_a_scenario {
         assert!(!state.nodes[&D].shown);
     }
 
-    /// X:3 has the same contents as X:1, X:2b and an entry of B. None of them names the version of
-    /// X:3, so its edit is still lost. An entry that does name it may have other contents.
-    #[test]
-    fn equal_contents_do_not_end_the_message() {
-        for x2_is_missing in [true, false] {
-            let (mut s, a1) = start();
-            let edit = || vec![put(F, &[version(a1, 1)], 2)];
-            let x1 = s.write(X, None, &[a1], edit());
-            let x2 = if x2_is_missing {
-                let x2 = s.write(X, Some(x1), &[], vec![]);
-                s.lose(x2);
-                x2
-            } else {
-                s.unreadable(X, Some(x1), Content::Damaged)
-            };
-            let x3 = s.write(X, Some(x2), &[], edit());
-            s.cut_log(X, Some(x1));
-            assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x3]));
-
-            s.write(X, Some(x1), &[], edit());
-            let b1 = s.write(B, None, &[a1], edit());
-            assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x3]));
-
-            s.write(B, Some(b1), &[], vec![put(F, &[version(x3, 0)], 7)]);
-            assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
+    /// Each entry of the log of X renames f. X was removed, and none of them counts.
+    fn lost_renames(count: usize) -> (Story, StepNo, Vec<StepNo>) {
+        let (mut s, a1) = start();
+        let mut renames: Vec<StepNo> = Vec::new();
+        for _ in 0..count {
+            let last = renames.last().copied();
+            renames.push(s.write(X, last, &[], vec![rename(F, ROOT, "x")]));
         }
+        s.cut_device(X.0, &[]);
+        (s, a1, renames)
     }
 
-    /// The chain writes f, closes that version again and writes g. B names only the version of g.
+    /// B writes everything again that X:2 and X:3 did, and names their versions. But it does not
+    /// settle the entries.
     #[test]
-    fn version_replaced_in_the_chain_does_not_have_to_be_named() {
-        for closed_by_a_deletion in [true, false] {
-            let (mut s, a1) = start();
-            let x1 = s.unreadable(X, None, Content::Damaged);
-            let x2 = s.write(X, Some(x1), &[a1], vec![put(F, &[version(a1, 1)], 2)]);
-            let close = if closed_by_a_deletion {
-                delete(F, &[version(x2, 0)])
-            } else {
-                put(F, &[version(x2, 0)], 3)
-            };
-            let x3 = s.write(X, Some(x2), &[], vec![close, put(G, &[], 4)]);
-            s.cut_device(X.0, &[]);
-            assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x3]));
+    fn only_a_settle_ends_the_message() {
+        let (mut s, a1) = start();
+        let x1 = s.unreadable(X, None, Content::Damaged);
+        let ops = vec![put(F, &[version(a1, 1)], 2), create(D, ROOT, "d")];
+        let x2 = s.write(X, Some(x1), &[], ops);
+        let ops = vec![put(F, &[version(x2, 0)], 3), rename(F, D, "f")];
+        let x3 = s.write(X, Some(x2), &[], ops);
+        s.cut_log(X, None);
 
-            s.write(B, None, &[], vec![put(G, &[version(x3, 1)], 4)]);
-            let left = recoverable(&state_of(&s));
-            if closed_by_a_deletion {
-                assert_eq!(left, BTreeSet::new());
-            } else {
-                assert_eq!(left, heads(&s, &[x3]));
+        let lost = [version(x2, 0), version(x3, 0)];
+        let again = [
+            create(D, ROOT, "d"),
+            put(F, &[version(a1, 1)], 3),
+            put(F, &lost, 3),
+            rename(F, D, "f"),
+            pin(F, lost[1]),
+            delete(D, &[version(x2, 1)]),
+            delete(F, &lost),
+        ];
+        let mut b = None;
+        for op in again {
+            b = Some(s.write(B, b, &[], vec![op]));
+            assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x3]));
+        }
+        b = Some(s.write(B, b, &[], vec![settle(x3, 1)]));
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2]));
+        s.write(B, b, &[], vec![settle(x2, 1)]);
+        assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
+    }
+
+    /// X:3 is missing, so there are two chains. The count does not get over the gap, but once X:3
+    /// is here, it does.
+    #[test]
+    fn missing_entry_ends_the_count() {
+        let (mut s, _, x) = lost_renames(5);
+        let b1 = s.write(B, None, &[], vec![]);
+        s.lose(x[2]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[1], x[4]]));
+
+        for (count, left) in [
+            (1, vec![x[1], x[3]]),
+            (2, vec![x[1]]),
+            (u32::MAX, vec![x[1]]),
+        ] {
+            let mut s = s.clone();
+            s.write(B, Some(b1), &[], vec![settle(x[4], count)]);
+            assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{count}");
+        }
+
+        let (mut s, _, x) = lost_renames(5);
+        s.write(B, None, &[], vec![settle(x[4], u32::MAX)]);
+        assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
+        s.lose(x[2]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[1]]));
+    }
+
+    /// Nobody can read the two entries in the middle, but they are counted.
+    #[test]
+    fn count_includes_unreadable_entries() {
+        for content in [Content::Damaged, Content::Locked, Content::NewerFormat] {
+            let (mut s, _) = start();
+            let x1 = s.write(X, None, &[], vec![rename(F, ROOT, "x")]);
+            let x2 = s.unreadable(X, Some(x1), content.clone());
+            let x3 = s.unreadable(X, Some(x2), content);
+            let x4 = s.write(X, Some(x3), &[], vec![rename(F, ROOT, "x")]);
+            s.cut_device(X.0, &[]);
+            for (count, left) in [(1, vec![x1]), (3, vec![x1]), (4, vec![])] {
+                let mut s = s.clone();
+                s.write(B, None, &[], vec![settle(x4, count)]);
+                assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{count}");
             }
         }
     }
 
-    /// X:2 replaces what X:1 wrote, so only the version of X:2 has to be named. The one of X:1 alone
-    /// is not enough.
+    /// X:2a and X:2b come after X:1. Counting back from X:2a never gets to X:2b.
     #[test]
-    fn only_the_last_version_of_a_chain_has_to_be_named() {
-        for names_the_last in [true, false] {
-            let (mut s, [a1, x1, x2]) = two_edits();
-            s.cut_device(X.0, &[]);
-            assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2]));
+    fn count_follows_one_branch() {
+        let (mut s, _, x) = lost_renames(2);
+        let x2b = s.write(X, Some(x[0]), &[], vec![rename(F, ROOT, "x")]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[1], x2b]));
+        s.write(B, None, &[], vec![settle(x[1], 9)]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2b]));
+    }
 
-            let named = version(if names_the_last { x2 } else { x1 }, 0);
-            s.write(B, None, &[a1], vec![put(F, &[version(a1, 1), named], 9)]);
-            let left = if names_the_last {
+    /// Two devices settle X:2 to X:4, and both name X:3. The entries around them are still one
+    /// chain.
+    #[test]
+    fn settled_parts_may_overlap() {
+        let (mut s, _, x) = lost_renames(5);
+        let b1 = s.write(B, None, &[], vec![settle(x[2], 2)]);
+        let c1 = s.write(C, None, &[], vec![settle(x[3], 2)]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[4]]));
+        s.write(B, Some(b1), &[], vec![settle(x[4], 1)]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+        // Without C, nobody settles X:4 any more, but X:3 still is.
+        s.cut_device(C.0, &[c1]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[3]]));
+    }
+
+    /// X:2 is lost behind a damaged entry, and some other entry settles it.
+    #[test]
+    fn only_an_acting_entry_of_a_device_in_the_group_settles() {
+        /// Writes the entry that settles X:2. The step is an entry that is missing.
+        type Write = fn(&mut Story, StepNo, Op);
+        let cases: [(&str, bool, Write); 9] = [
+            ("acts", true, |s, _, op| {
+                s.write(C, None, &[], vec![op]);
+            }),
+            ("on another branch of the log of X", true, |s, _, op| {
+                s.write(X, None, &[], vec![op]);
+            }),
+            ("past the end of its log", true, |s, _, op| {
+                s.write(C, None, &[], vec![op]);
+                s.cut_log(C, None);
+            }),
+            ("waits", false, |s, missing, op| {
+                s.write(C, None, &[missing], vec![op]);
+            }),
+            ("after a missing entry", false, |s, _, op| {
+                let c1 = s.write(C, None, &[], vec![]);
+                s.write(C, Some(c1), &[], vec![op]);
+                s.lose(c1);
+            }),
+            ("after a damaged entry", false, |s, _, op| {
+                let c1 = s.unreadable(C, None, Content::Damaged);
+                s.write(C, Some(c1), &[], vec![op]);
+            }),
+            ("removed after it", false, |s, _, op| {
+                let c1 = s.write(C, None, &[], vec![op]);
+                s.cut_device(C.0, &[c1]);
+            }),
+            ("removed, but vouched for", false, |s, _, op| {
+                let c1 = s.write(C, None, &[], vec![op]);
+                s.cut_device(C.0, &[]);
+                s.write(B, None, &[c1], vec![]);
+            }),
+            ("removed, but the end is missing", false, |s, _, op| {
+                let c1 = s.write(C, None, &[], vec![op]);
+                let c1b = s.write(C, None, &[], vec![]);
+                s.cut_device(C.0, &[c1, c1b]);
+                s.lose(c1b);
+            }),
+        ];
+        for (name, settles, write) in cases {
+            let (mut s, _) = start();
+            let missing = s.write(Y, None, &[], vec![]);
+            s.lose(missing);
+            let x1 = s.unreadable(X, None, Content::Damaged);
+            let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "x")]);
+            s.cut_log(X, None);
+            write(&mut s, missing, settle(x2, 1));
+            let left = if settles { vec![] } else { vec![x2] };
+            assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{name}");
+        }
+    }
+
+    /// B:1 settles X:2 as soon as both can be used: once the secret of B:1 is here, and once X:2 is.
+    #[test]
+    fn settle_works_in_any_order() {
+        let (mut s, a1, x) = lost_renames(2);
+        let b1 = s.write(B, None, &[a1], vec![settle(x[1], 1)]);
+        let arrived = s.build();
+        let mut locked = entry(&s, b1);
+        locked.content = Content::Locked;
+        let mut inputs = arrived.clone();
+        inputs.retain(|input| *input != Input::Entry(entry(&s, b1)));
+        inputs.push(Input::Entry(locked));
+        assert_eq!(recoverable(&state(&inputs)), heads(&s, &[x[1]]));
+        inputs.push(Input::Entry(entry(&s, b1)));
+        assert_eq!(state(&inputs), state(&arrived));
+        assert_eq!(recoverable(&state(&arrived)), heads(&s, &[x[0]]));
+
+        s.lose(x[1]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+    }
+
+    /// The log of X is open, and X:1 is missing. B:1 names it only to settle it, so B:1 acts.
+    #[test]
+    fn nothing_waits_for_a_settled_entry() {
+        let (mut s, a1) = start();
+        let x1 = s.write(X, None, &[], vec![rename(F, ROOT, "x")]);
+        let b1 = s.write(B, None, &[], vec![settle(x1, 1)]);
+        s.lose(x1);
+        let state = state_of(&s);
+        assert_eq!(tips(&state), heads(&s, &[a1, b1]));
+        assert_eq!(stops(&state), BTreeMap::new());
+    }
+
+    #[test]
+    fn settle_needs_the_whole_name() {
+        let changes: [fn(&mut LogHead); 5] = [
+            |_| {},
+            |last| last.entry.device = Y.0,
+            |last| last.entry.incarnation = 2,
+            |last| last.entry.seq = 1,
+            |last| last.hash = Hash32([7; 32]),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let (mut s, _, x) = lost_renames(2);
+            let mut last = head(&s, x[1]);
+            change(&mut last);
+            s.write(B, None, &[], vec![Op::Settle { last, count: 2 }]);
+            let left = if i == 0 { vec![] } else { vec![x[1]] };
+            assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{i}");
+        }
+
+        // An entry in a wrong place does not exist, so nothing is counted back from it.
+        let (mut s, _, x) = lost_renames(1);
+        let misplaced = s.write(X, Some(x[0]), &[], vec![]);
+        s.set_number(misplaced, 3);
+        s.write(B, None, &[], vec![settle(misplaced, 2)]);
+        assert_eq!(rejected(&s.build()).len(), 1);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+    }
+
+    /// X:2 acts after the end of the log, so the user sees that X:3 is damaged. That X:4 is settled
+    /// does not repair the log.
+    #[test]
+    fn settle_does_not_hide_a_stop() {
+        let (mut s, [_, x1, x2]) = two_edits();
+        let x3 = s.unreadable(X, Some(x2), Content::Damaged);
+        let x4 = s.write(X, Some(x3), &[], vec![rename(F, ROOT, "x")]);
+        s.cut_log(X, Some(x1));
+        let stop = BTreeMap::from([(head(&s, x3), Stop::Damaged)]);
+        let state = state_of(&s);
+        assert_eq!(stops(&state), stop);
+        assert_eq!(recoverable(&state), heads(&s, &[x4]));
+
+        s.write(B, None, &[], vec![settle(x4, 2)]);
+        let state = state_of(&s);
+        assert_eq!(stops(&state), stop);
+        assert_eq!(state.notices, BTreeSet::new());
+    }
+
+    /// X:1 acts, because C vouches for it. X:2 is lost. The `Settle` in B:1 names both, but it only
+    /// ends the message about X:2.
+    #[test]
+    fn settle_ends_only_the_message_about_a_loss() {
+        let history = |settles: bool| {
+            let mut s = Story::default();
+            let mut ops = file(F, 1);
+            ops.push(pin(F, VersionId::SameEntry { op: 1 }));
+            let a1 = s.write(A, None, &[], ops);
+            let ops = vec![
+                rename(F, ROOT, "x"),
+                delete(F, &[version(a1, 1)]),
+                unpin(F, &[version(a1, 2)]),
+            ];
+            let x1 = s.write(X, None, &[a1], ops);
+            let x2 = s.write(X, Some(x1), &[], vec![put(F, &[version(a1, 1)], 2)]);
+            s.write(C, None, &[x1], vec![]);
+            let answer = settles.then(|| settle(x2, 2));
+            let b1 = s.write(B, None, &[a1], answer.into_iter().collect());
+            let removal = s.cut_device(X.0, &[]);
+            let mut state = state_of(&s);
+            state.logs.remove(&B);
+            let vouch = to_vouch(&with_last(&s, removal), B.0);
+            assert_eq!(vouch, heads(&s, &[x2]));
+            assert_eq!(
+                covered(&s.build(), head(&s, b1).hash),
+                hashes(&s, &[a1, b1])
+            );
+            let questions = BTreeSet::from([
+                Notice::UnconfirmedDelete(id(&s, x1, 1)),
+                Notice::UnconfirmedUnpin(id(&s, x1, 2)),
+            ]);
+            (state, questions, Notice::Recoverable(head(&s, x2)))
+        };
+        let (mut reported, questions, loss) = history(false);
+        let (settled, ..) = history(true);
+        assert_eq!(settled.notices, questions);
+        assert_eq!(settled.nodes[&F].place, Some((ROOT, "x".to_owned())));
+        assert!(reported.notices.remove(&loss));
+        assert_eq!(settled, reported);
+    }
+
+    /// A:1 creates f and pins its version. It also creates the folder d.
+    fn pinned_file_and_folder() -> (Story, StepNo) {
+        let mut s = Story::default();
+        let mut ops = file(F, 1);
+        ops.push(pin(F, VersionId::SameEntry { op: 1 }));
+        ops.push(create(D, ROOT, "d"));
+        let a1 = s.write(A, None, &[], ops);
+        (s, a1)
+    }
+
+    /// What X does in X:1, and how C keeps what is there. All names are from A:1.
+    struct Question {
+        change: fn(StepNo) -> Op,
+        keep: fn(StepNo) -> Vec<Op>,
+        notice: fn(OpId) -> Notice,
+    }
+
+    const QUESTIONS: [Question; 3] = [
+        Question {
+            change: |a1| delete(F, &[version(a1, 1)]),
+            keep: |a1| vec![put(F, &[version(a1, 1)], 1)],
+            notice: Notice::UnconfirmedDelete,
+        },
+        Question {
+            change: |a1| delete(D, &[version(a1, 3)]),
+            keep: |a1| vec![create(D, ROOT, "d"), delete(D, &[version(a1, 3)])],
+            notice: Notice::UnconfirmedDelete,
+        },
+        Question {
+            change: |a1| unpin(F, &[version(a1, 2)]),
+            keep: |a1| vec![pin(F, version(a1, 1)), unpin(F, &[version(a1, 2)])],
+            notice: Notice::UnconfirmedUnpin,
+        },
+    ];
+
+    /// The version of f, the version of d and the pin of f.
+    fn what_is_there(state: &Snapshot) -> [Vec<OpId>; 3] {
+        let pins = state.pins.get(&F).into_iter().flatten();
+        let pins = pins.map(|(pin, _)| *pin).collect();
+        [versions(state, F), versions(state, D), pins]
+    }
+
+    /// B settles X:1 while it is lost. Then C vouches for it, so it acts after all, and the user has
+    /// to be asked. Another `Settle` does not change this.
+    #[test]
+    fn settle_does_not_hide_a_question() {
+        for Question { change, notice, .. } in QUESTIONS {
+            let (mut s, a1) = pinned_file_and_folder();
+            let x1 = s.write(X, None, &[a1], vec![change(a1)]);
+            s.cut_device(X.0, &[]);
+            let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+            assert_eq!(state_of(&s).notices, BTreeSet::new());
+
+            s.write(C, None, &[a1, x1], vec![]);
+            let question = BTreeSet::from([notice(id(&s, x1, 0))]);
+            assert_eq!(state_of(&s).notices, question);
+            s.write(B, Some(b1), &[x1], vec![settle(x1, 1)]);
+            let state = state_of(&s);
+            assert_eq!(state.notices, question);
+            let kept = [1, 3, 2].map(|op| vec![id(&s, a1, op)]);
+            assert_eq!(what_is_there(&state), kept);
+        }
+    }
+
+    /// C:1 keeps what X:1 would take away. Later removals of X and of C can cover X:1 and C:1 or not.
+    /// Whatever arrives, and in any order, the answer stays, and nobody asks again.
+    #[test]
+    fn answer_outlives_all_removals() {
+        for (i, Question { change, keep, .. }) in QUESTIONS.into_iter().enumerate() {
+            let (mut s, a1) = pinned_file_and_folder();
+            let x1 = s.write(X, None, &[a1], vec![change(a1)]);
+            let b1 = s.write(B, None, &[a1, x1], vec![]);
+            let c1 = s.write(C, None, &[a1, b1], keep(a1));
+            let entries = s.build();
+            let mut kept = [1, 3, 2].map(|op| vec![id(&s, a1, op)]);
+            kept[i] = vec![id(&s, c1, 0)];
+
+            let first = s.cut_device(X.0, &[]);
+            let later = [
+                s.cut_device(X.0, &[x1]),
+                s.cut_device(X.0, &[]),
+                s.cut_device(C.0, &[c1]),
+            ];
+            for some in 0..8_usize {
+                let chosen = (0..3).filter(|k| some & (1 << k) != 0).map(|k| later[k]);
+                let cuts: Vec<Input> = std::iter::once(first)
+                    .chain(chosen)
+                    .map(|step| s.numbered()[&step].clone())
+                    .collect();
+                for order in permutations(&cuts) {
+                    for inputs in [
+                        [entries.clone(), order.clone()].concat(),
+                        [order, entries.clone()].concat(),
+                    ] {
+                        let state = run(&inputs);
+                        assert_eq!(what_is_there(&state), kept, "{i}, {some}");
+                        assert_eq!(state.notices, BTreeSet::new(), "{i}, {some}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// C was removed, and C:1 does not count. So its answer is lost, and the user sees this. If B
+    /// vouches for C:1, everything is kept. But a `Delete` or an `Unpin` of C needs the user too.
+    #[test]
+    fn answer_past_a_removal_is_not_lost_silently() {
+        for (i, question) in QUESTIONS.into_iter().enumerate() {
+            let (mut s, a1) = pinned_file_and_folder();
+            let x1 = s.write(X, None, &[a1], vec![(question.change)(a1)]);
+            let b1 = s.write(B, None, &[a1, x1], vec![]);
+            let c1 = s.write(C, None, &[a1, b1], (question.keep)(a1));
+            s.cut_device(X.0, &[]);
+            s.cut_device(C.0, &[]);
+            let lost = Notice::Recoverable(head(&s, c1));
+            let asked = (question.notice)(id(&s, x1, 0));
+            assert_eq!(state_of(&s).notices, BTreeSet::from([asked, lost]));
+
+            // Now the change of X:1 has an effect, but there is still a message.
+            let mut covered = s.clone();
+            covered.cut_device(X.0, &[x1]);
+            let state = state_of(&covered);
+            assert_eq!(state.notices, BTreeSet::from([lost]));
+            assert_eq!(what_is_there(&state)[i], []);
+
+            s.write(B, Some(b1), &[c1], vec![]);
+            let state = state_of(&s);
+            assert!(what_is_there(&state)[i].contains(&id(&s, c1, 0)));
+            let questions = if i == 0 {
                 BTreeSet::new()
             } else {
-                heads(&s, &[x2])
+                BTreeSet::from([asked, (question.notice)(id(&s, c1, 1))])
             };
-            assert_eq!(recoverable(&state_of(&s)), left);
+            assert_eq!(state.notices, questions);
         }
     }
 
-    /// C:2 is lost behind a damaged entry, and X names its version.
+    /// X:2 and X:3 change no files. Nobody has to restore them.
     #[test]
-    fn only_an_effective_operation_replaces_a_lost_version() {
-        /// Puts the end of the log of X into the history. The steps are X:1 and an empty B:1.
-        type End = fn(&mut Story, StepNo, StepNo);
-        /// What X:1 does with the lost version.
-        type Replace = fn(VersionId) -> Op;
-        let deletion: Replace = |lost| delete(F, &[lost]);
-        let edit: Replace = |lost| put(F, &[lost], 7);
-        let cases: [(&str, bool, Replace, End); 6] = [
-            ("not removed", true, deletion, |_, _, _| {}),
-            ("removed before it", false, deletion, |s, x1, b1| {
-                s.cut_device(X.0, &[]);
-                s.write(B, Some(b1), &[x1], vec![]);
-            }),
-            ("removed after it", true, deletion, |s, x1, _| {
-                s.cut_device(X.0, &[x1]);
-            }),
-            ("does not count", false, edit, |s, _, _| {
-                s.cut_device(X.0, &[]);
-            }),
-            // Only deletions need the user.
-            ("an edit, vouched for", true, edit, |s, x1, b1| {
-                s.cut_device(X.0, &[]);
-                s.write(B, Some(b1), &[x1], vec![]);
-            }),
-            ("waits", false, edit, |s, _, b1| s.lose(b1)),
+    fn only_changes_of_files_are_reported() {
+        let (mut s, _, x) = lost_renames(1);
+        let others = vec![
+            Op::PackAdded {
+                storage_node: Y.0,
+                pack_id: Hash32([1; 32]),
+                chunks: vec![],
+            },
+            Op::PackRetired {
+                storage_node: Y.0,
+                pack_id: Hash32([1; 32]),
+            },
+            Op::Ack {
+                group: Hash32([2; 32]),
+            },
+            settle(x[0], 1),
         ];
-        for (name, ends, op, end) in cases {
-            let (mut s, a1) = start();
-            let c1 = s.unreadable(C, None, Content::Damaged);
-            let c2 = s.write(C, Some(c1), &[], vec![put(F, &[version(a1, 1)], 2)]);
-            s.cut_log(C, None);
-            assert_eq!(recoverable(&state_of(&s)), heads(&s, &[c2]), "{name}");
+        let x2 = s.write(X, Some(x[0]), &[], others);
+        s.write(X, Some(x2), &[], vec![]);
+        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+        s.write(B, None, &[], vec![settle(x[0], 1)]);
+        assert_eq!(state_of(&s).notices, BTreeSet::new());
+    }
 
-            let b1 = s.write(B, None, &[], vec![]);
-            let x1 = s.write(X, None, &[a1, b1], vec![op(version(c2, 0))]);
-            end(&mut s, x1, b1);
-            let state = state_of(&s);
-            assert_eq!(!recoverable(&state).contains(&head(&s, c2)), ends, "{name}");
-            // Nothing that the user can see would be deleted, so nobody asks.
-            let waiting = Notice::UnconfirmedDelete(id(&s, x1, 0));
-            assert!(!state.notices.contains(&waiting), "{name}");
+    /// X:1 can still act, but X:2 is damaged. So X:3 is lost, and both are shown.
+    #[test]
+    fn waiting_entry_does_not_hide_a_loss() {
+        for is_locked in [true, false] {
+            let (mut s, _) = start();
+            let c1 = s.write(C, None, &[], vec![]);
+            s.lose(c1);
+            let (x1, stop) = if is_locked {
+                (s.unreadable(X, None, Content::Locked), Stop::Locked)
+            } else {
+                let x1 = s.write(X, None, &[c1], vec![rename(F, ROOT, "x")]);
+                (x1, Stop::Dependencies(heads(&s, &[c1])))
+            };
+            let x2 = s.unreadable(X, Some(x1), Content::Damaged);
+            let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "x")]);
+            let stop = BTreeMap::from([(head(&s, x1), stop)]);
+            let open = state_of(&s);
+            assert_eq!(stops(&open), stop);
+            assert_eq!(open.notices, BTreeSet::new());
+
+            s.cut_log(X, None);
+            let closed = state_of(&s);
+            assert_eq!(stops(&closed), stop);
+            assert_eq!(recoverable(&closed), heads(&s, &[x3]));
         }
-    }
-
-    /// X:4 names the version of X:2, but X:3 is missing, so they are not in one chain.
-    #[test]
-    fn another_chain_replaces_nothing() {
-        let (mut s, a1) = start();
-        let x1 = s.unreadable(X, None, Content::Damaged);
-        let x2 = s.write(X, Some(x1), &[a1], vec![put(F, &[version(a1, 1)], 2)]);
-        let x3 = s.write(X, Some(x2), &[], vec![]);
-        let x4 = s.write(X, Some(x3), &[], vec![put(F, &[version(x2, 0)], 3)]);
-        s.cut_log(X, None);
-        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x4]));
-        s.lose(x3);
-        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2, x4]));
-
-        s.write(B, None, &[a1], vec![put(F, &[version(x4, 0)], 3)]);
-        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2]));
-    }
-
-    /// Nobody creates the folder d again.
-    #[test]
-    fn folder_does_not_hold_the_message() {
-        let (mut s, a1) = start();
-        let x1 = s.unreadable(X, None, Content::Damaged);
-        let ops = vec![create(D, ROOT, "d"), put(F, &[version(a1, 1)], 2)];
-        let x2 = s.write(X, Some(x1), &[a1], ops);
-        s.cut_log(X, None);
-        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2]));
-
-        s.write(B, None, &[a1], vec![put(F, &[version(x2, 1)], 2)]);
-        assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
-    }
-
-    /// X:3 and B:1 name the version of f, but they write g. This closes nothing.
-    #[test]
-    fn name_on_another_node_replaces_nothing() {
-        let (mut s, a1) = start();
-        let x1 = s.unreadable(X, None, Content::Damaged);
-        let x2 = s.write(X, Some(x1), &[a1], vec![put(F, &[version(a1, 1)], 2)]);
-        let x3 = s.write(X, Some(x2), &[], vec![put(G, &[version(x2, 0)], 3)]);
-        s.cut_log(X, None);
-        let base = [version(x2, 0), version(x3, 0)];
-        let b1 = s.write(B, None, &[], vec![put(G, &base, 3)]);
-        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x3]));
-        s.write(B, Some(b1), &[], vec![put(F, &base, 2)]);
-        assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
-    }
-
-    /// A folder has no contents, so there is no version that could be replaced. Even creating and
-    /// deleting the folder again does not end the message.
-    #[test]
-    fn chain_of_folders_keeps_its_message() {
-        let (mut s, a1) = start();
-        let x1 = s.write(X, None, &[a1], vec![create(D, ROOT, "d")]);
-        let removal = s.cut_device(X.0, &[]);
-        let state = state_of(&s);
-        assert_eq!(
-            state.notices,
-            BTreeSet::from([Notice::Recoverable(head(&s, x1))])
-        );
-        assert!(!state.nodes.contains_key(&D));
-        // If B had the folder before the removal, it vouches for it.
-        assert_eq!(to_vouch(&with_last(&s, removal), B.0), heads(&s, &[x1]));
-        assert_eq!(to_vouch(&with_last(&s, x1), B.0), BTreeSet::new());
-
-        let b1 = s.write(B, None, &[], vec![create(D, ROOT, "d")]);
-        let base = [version(b1, 0), version(x1, 0)];
-        s.write(B, Some(b1), &[], vec![delete(D, &base)]);
-        assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x1]));
     }
 
     #[test]
@@ -929,7 +1221,7 @@ fn applied_entries_have_to_be_vouched_for() {
         "X:2 came after the removal"
     );
 
-    // Its own entry settles it.
+    // Once its own entry names X:2, nothing is left.
     s.write(B, Some(b1), &[x2], vec![]);
     let mut inputs = with_last(&s, removal);
     inputs.swap(4, 5);
@@ -1073,7 +1365,7 @@ fn any_kind_of_cut_ends_the_waiting() {
 fn removed_device_that_goes_on_has_no_missing_previous_entry() {
     let (mut s, [a1, x1, x2]) = two_edits();
     let x3 = s.write(X, Some(x2), &[], vec![]);
-    let x4 = s.write(X, Some(x3), &[], vec![]);
+    let x4 = s.write(X, Some(x3), &[], vec![rename(F, ROOT, "x")]);
     let b1 = s.write(B, None, &[a1, x2], vec![]);
     s.cut_device(X.0, &[x1]);
     s.lose(x3);
@@ -1146,7 +1438,8 @@ fn log_whose_end_is_missing_shows_its_stop() {
     );
 }
 
-/// What comes after a bad or a missing entry can be restored, but only once the log is closed.
+/// What comes after a damaged or a missing entry is lost once the log is closed. After an entry in a
+/// newer format, it is not: an update ends the waiting, whether the log is closed or not.
 #[test]
 fn closed_log_offers_what_comes_after_a_bad_entry() {
     for bad in [Some(Content::Damaged), Some(Content::NewerFormat), None] {
@@ -1166,13 +1459,18 @@ fn closed_log_offers_what_comes_after_a_bad_entry() {
 
         s.cut_log(X, Some(x1));
         let closed = state_of(&s);
-        assert_eq!(recoverable(&closed), heads(&s, &[x3]));
-        assert_eq!(closed.logs[&X].stops, BTreeMap::new());
+        if bad == Some(Content::NewerFormat) {
+            assert_eq!(closed.notices, BTreeSet::new());
+            assert_eq!(closed.logs[&X].stops, open.logs[&X].stops);
+        } else {
+            assert_eq!(recoverable(&closed), heads(&s, &[x3]));
+            assert_eq!(closed.logs[&X].stops, BTreeMap::new());
+        }
     }
 }
 
 /// X:2 acts after the end of the log. So the end does not explain why the log stops after X:2, and
-/// the user has to see it. Closing the log at X:2 ends this.
+/// the user has to see it. Closing the log at X:2 ends this, but not the waiting for an update.
 #[test]
 fn closed_log_shows_every_later_stop() {
     for bad in [Some(Content::Damaged), Some(Content::NewerFormat), None] {
@@ -1201,12 +1499,18 @@ fn closed_log_shows_every_later_stop() {
         assert_eq!(state.logs[&X].end, LogEnd::Closed);
         assert_eq!(times(&state)[&head(&s, x2)], 3);
         assert_eq!(versions(&state, G), [id(&s, x2, 0)]);
-        assert_eq!(stops(&state), BTreeMap::from([stop]));
+        let stop = BTreeMap::from([stop]);
+        assert_eq!(stops(&state), stop);
         assert_eq!(recoverable(&state), offered);
 
         s.cut_log(X, Some(x2));
         let state = state_of(&s);
-        assert_eq!(stops(&state), BTreeMap::new());
+        let left = if bad == Some(Content::NewerFormat) {
+            stop
+        } else {
+            BTreeMap::new()
+        };
+        assert_eq!(stops(&state), left);
         assert_eq!(recoverable(&state), offered);
     }
 }
@@ -1293,7 +1597,7 @@ fn closed_log_shows_what_it_waits_for() {
 #[test]
 fn log_of_a_removed_device_has_no_missing_previous_entry() {
     let (mut s, [a1, x1, x2]) = two_edits();
-    let x3 = s.write(X, Some(x2), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "x")]);
     let end = s.write(X, Some(x3), &[], vec![]);
     s.cut_device(X.0, &[end]);
     s.lose(x2);

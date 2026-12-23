@@ -8,14 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Entry, Input, LogId};
+use model::input::{Content, Cut, Entry, Input, LogId};
 use model::snapshot::{
     FileVersion, LogEnd, LogView, NodeView, Notice, OpId, Order, Snapshot, Stop, VersionView,
 };
 use wire::{ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId};
 
 use crate::random::Random;
-use crate::story::{StepNo, Story, node_id, version};
+use crate::story::{StepNo, Story, node_id, settle, version};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scenario {
@@ -25,12 +25,13 @@ pub struct Scenario {
     pub inputs: Vec<Input>,
     pub expected: Snapshot,
     /// What device B has to vouch for in the end. `None` if this depends on the order in which
-    /// the inputs arrive. Then it can only be entries that the user is offered to restore.
+    /// the inputs arrive. Then it can only be readable entries of removed devices that do not act,
+    /// whether the user is told about them or not.
     pub vouch: Option<BTreeSet<LogHead>>,
 }
 
-/// All scenarios. If two of them stand next to each other with the same name, they show two sides
-/// of one rule.
+/// All scenarios. If several of them stand next to each other with the same name, they show
+/// different sides of one rule.
 pub fn all() -> Vec<Scenario> {
     vec![
         seen_version_is_replaced(),
@@ -93,8 +94,8 @@ pub fn all() -> Vec<Scenario> {
         foreign_create_changes_only_the_place(),
         log_that_goes_past_its_end_stops_visibly(),
         log_that_is_closed_again_shows_no_stop(),
-        lost_version_has_to_be_named(),
-        named_lost_version_ends_the_message(),
+        lost_entry_has_to_be_settled(),
+        settled_entry_is_not_reported(),
         node_without_a_create_keeps_its_folder(),
         folder_without_a_create_is_not_a_parent(),
         branch_stays_in_its_log(),
@@ -105,6 +106,69 @@ pub fn all() -> Vec<Scenario> {
         closed_log_shows_a_later_gap(),
         circle_through_a_folder_without_create_is_skipped(),
         chain_of_folders_keeps_its_message(),
+        deletion_at_the_end_cannot_end_the_message(),
+        edit_at_the_end_cannot_end_the_message(),
+        name_in_another_log_does_not_end_the_message(),
+        lost_folder_is_reported(),
+        settled_folder_is_not_reported(),
+        temporary_file_does_not_hide_a_lost_rename(),
+        settled_entry_ends_the_message(),
+        new_entry_after_a_settled_one_is_reported(),
+        count_limits_what_is_settled(),
+        removed_device_settles_nothing(),
+        empty_chain_is_not_reported(),
+        entry_in_a_newer_format_is_shown_in_a_closed_log(),
+        entry_in_a_newer_format_is_not_shown_after_a_removal(),
+        settled_entry_waits_for_the_one_before_it(),
+        settled_entry_may_act_later(),
+        damaged_entry_before_a_newer_format(),
+        newer_format_before_a_damaged_entry(),
+        reader_counts_through_unreadable_entries(),
+        entry_before_the_settled_one_is_reported(),
+        settled_branch_is_crossed_out_first(),
+        common_part_of_settled_branches_is_reported(),
+        count_goes_back_to_the_first_entry(),
+        count_goes_past_the_first_entry(),
+        waiting_entry_settles_nothing(),
+        entry_settles_once_it_acts(),
+        settle_needs_the_right_number(),
+        lost_deletion_is_reported(),
+        lost_pin_is_reported(),
+        lost_unpin_is_reported(),
+        message_names_the_last_change(),
+        settled_change_before_an_empty_entry_is_not_reported(),
+        kept_deletion_is_not_asked_again(),
+        kept_file_of_two_is_not_asked_again(),
+        kept_pin_is_not_asked_again(),
+        kept_pin_outlives_the_removal_of_c(),
+        settle_does_not_stop_an_entry(),
+        count_ends_before_a_missing_entry(),
+        settle_needs_the_right_log(),
+        settle_leaves_the_stop(),
+        settled_entry_acts_in_an_open_log(),
+        answer_outlives_a_second_removal(),
+        kept_pin_outlives_a_second_removal(),
+        kept_folder_stays(),
+        kept_folder_stays_after_a_second_removal(),
+        unread_entry_of_a_removed_device_stops_nothing(),
+        locked_entry_of_a_removed_device_stops_nothing(),
+        vouched_entry_in_a_newer_format_is_shown(),
+        circle_can_hide_who_was_later(),
+        later_rename_wins_without_a_circle(),
+        vouched_edit_counts(),
+        removed_voucher_does_not_count(),
+        removed_voucher_is_replaced_by_another(),
+        count_includes_entries_without_operations(),
+        one_change_of_a_file_is_enough(),
+        removal_closes_the_log_too(),
+        everything_after_a_missing_entry_is_lost(),
+        last_settled_entry_may_be_locked(),
+        entry_without_operations_does_not_split_a_chain(),
+        waiting_entry_is_not_lost(),
+        question_stays_until_every_pin_is_gone(),
+        renamed_folder_disappears_when_empty(),
+        renamed_folder_lives_again(),
+        rename_before_a_confirmed_deletion_is_reported(),
     ]
 }
 
@@ -127,7 +191,7 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
             ..
         } in found
         {
-            let offered = offered(inputs, expected);
+            let not_acting = not_acting(inputs, expected);
             for order in orders(inputs.len()) {
                 let delivered: Vec<Input> = order.iter().map(|i| inputs[*i].clone()).collect();
                 let (state, vouched) = run(&delivered);
@@ -138,12 +202,12 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
                 );
                 let is_right = match vouch {
                     Some(vouch) => vouched == *vouch,
-                    None => vouched.is_subset(&offered),
+                    None => vouched.is_subset(&not_acting),
                 };
                 assert!(
                     is_right,
                     "{name}, inputs delivered in the order {order:?}\n\
-                     expected to vouch for: {vouch:?} or a part of {offered:?}\n\
+                     expected to vouch for: {vouch:?} or a part of {not_acting:?}\n\
                      got: {vouched:?}"
                 );
             }
@@ -151,8 +215,8 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
     }
 }
 
-/// The readable entries up to those in [`Notice::Recoverable`], back to the last acting one.
-fn offered(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
+/// The readable entries of removed devices that do not act in this state.
+fn not_acting(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
     let entries: BTreeMap<Hash32, &Entry> = inputs
         .iter()
         .filter_map(|input| match input {
@@ -169,11 +233,16 @@ fn offered(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
         .flat_map(|tip| branch(tip.hash))
         .map(|entry| entry.hash)
         .collect();
-    let ends = state.notices.iter().filter_map(|notice| match notice {
-        Notice::Recoverable(end) => Some(end.hash),
-        _ => None,
-    });
-    ends.flat_map(branch)
+    let removed: BTreeSet<DeviceId> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Cut(Cut::Device { device, .. }) => Some(*device),
+            _ => None,
+        })
+        .collect();
+    entries
+        .values()
+        .filter(|entry| removed.contains(&entry.at.device))
         .filter(|entry| matches!(entry.content, Content::Opened(_)))
         .filter(|entry| !acting.contains(&entry.hash))
         .map(|entry| entry.head())
@@ -276,6 +345,13 @@ fn delete(node: NodeId, base: &[VersionId]) -> Op {
 
 fn pin(node: NodeId, version: VersionId) -> Op {
     Op::Pin { node, version }
+}
+
+fn unpin(node: NodeId, pin: VersionId) -> Op {
+    Op::Unpin {
+        node,
+        pins: vec![pin],
+    }
 }
 
 /// Most scenarios begin with A:1, which creates the file f with the version v1.
@@ -1049,14 +1125,17 @@ fn late_entry_of_a_closed_log_counts() -> Scenario {
     e.done("late_entry_of_a_closed_log_counts")
 }
 
-/// X:3 is lost behind a damaged entry. X writes its contents again in a new log and names the lost
-/// version, so nothing is missing.
+/// X:3 is lost behind a damaged entry. X writes its contents again in a new log and settles X:3, so
+/// nothing is missing.
 fn republished_content_ends_the_message() -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let x2 = s.unreadable(X, Some(x1), Content::Damaged);
     let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(x1, 0)], "v3")]);
-    let again = vec![put(F, &[version(x1, 0), version(x3, 0)], "v3")];
+    let again = vec![
+        put(F, &[version(x1, 0), version(x3, 0)], "v3"),
+        settle(x3, 1),
+    ];
     let new1 = s.write(X_NEW, None, &[a1, x1], again);
     s.cut_log(X, Some(x1));
 
@@ -1302,11 +1381,7 @@ fn unpin_past_a_removal_waits_for_the_owner() -> Scenario {
     let (mut s, a1) = start();
     let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
     let x1 = s.write(X, None, &[a2], file(G, "g.txt", "w1"));
-    let unpin = Op::Unpin {
-        node: F,
-        pins: vec![version(a2, 0)],
-    };
-    let x2 = s.write(X, Some(x1), &[], vec![unpin]);
+    let x2 = s.write(X, Some(x1), &[], vec![unpin(F, version(a2, 0))]);
     let b1 = s.write(B, None, &[a2, x2], vec![]);
     s.cut_device(X.0, &[x1]);
 
@@ -1470,7 +1545,7 @@ fn missing_entry_splits_a_chain() -> Scenario {
 }
 
 /// X:2 and X:3 both replace v1, so the chain has a conflict of two versions. Only the later one
-/// is named by the entry that takes its place.
+/// was written again, and nobody settled the two entries.
 fn one_republished_version_is_not_enough() -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.unreadable(X, None, Content::Damaged);
@@ -1636,7 +1711,7 @@ fn lost_edit() -> (Story, [StepNo; 4]) {
 }
 
 /// There was a version with the same contents before, but this does not bring back the edit of X.
-fn lost_version_has_to_be_named() -> Scenario {
+fn lost_entry_has_to_be_settled() -> Scenario {
     let (s, [a1, b1, c1, x3]) = lost_edit();
 
     let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (c1, 3)]);
@@ -1647,14 +1722,19 @@ fn lost_version_has_to_be_named() -> Scenario {
     e.file(F, (a1, 0), "a.txt", &[(c1, 0)]);
     let offered = e.head(x3);
     e.notice(Notice::Recoverable(offered));
-    e.done("lost_version_has_to_be_named")
+    e.done("lost_entry_has_to_be_settled")
 }
 
-/// B:2 names the lost version. Its own contents are different, and that is fine.
-fn named_lost_version_ends_the_message() -> Scenario {
+/// The user decided on other contents in B:2, and it settles X:3.
+fn settled_entry_is_not_reported() -> Scenario {
     let (mut s, [a1, b1, c1, x3]) = lost_edit();
     let base = [version(c1, 0), version(x3, 0)];
-    let b2 = s.write(B, Some(b1), &[c1], vec![put(F, &base, "v10")]);
+    let b2 = s.write(
+        B,
+        Some(b1),
+        &[c1],
+        vec![put(F, &base, "v10"), settle(x3, 1)],
+    );
 
     let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (c1, 3), (b2, 4)]);
     e.log(A, &[a1]);
@@ -1662,7 +1742,7 @@ fn named_lost_version_ends_the_message() -> Scenario {
     e.log(C, &[c1]);
     e.closed(X, &[]);
     e.file(F, (a1, 0), "a.txt", &[(b2, 0)]);
-    e.done("lost_version_has_to_be_named")
+    e.done("lost_entry_has_to_be_settled")
 }
 
 /// Nothing creates g, but it has a version and lies in d. So d is shown although C deleted it.
@@ -1844,8 +1924,8 @@ fn circle_through_a_folder_without_create_is_skipped() -> Scenario {
     e.done("circle_through_a_folder_without_create_is_skipped")
 }
 
-/// A folder has versions, but no `Put` makes them. So nobody can name what is lost, and the message
-/// stays. Nothing of the log of X counts, so it is not in the list of logs.
+/// Nobody created the folder again or settled X:1. Nothing of the log of X counts, so it is not in
+/// the list of logs.
 fn chain_of_folders_keeps_its_message() -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![create(D, ROOT, "d")]);
@@ -1857,4 +1937,1080 @@ fn chain_of_folders_keeps_its_message() -> Scenario {
     let offered = e.head(x1);
     e.notice(Notice::Recoverable(offered));
     e.done_in_any_order("chain_of_folders_keeps_its_message")
+}
+
+// Settled entries
+
+/// The entries of X do not count, and nothing takes their place.
+fn only_the_start(s: &Story, a1: StepNo) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1)]);
+    e.log(A, &[a1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e
+}
+
+/// The last entry of a chain replaces what the one before it wrote. A thief can add such an entry,
+/// so it says nothing about what is lost.
+fn end_of_a_chain(last: impl Fn(VersionId) -> Op) -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = s.write(X, Some(x1), &[], vec![last(version(x1, 0))]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x2);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("end_of_a_chain_cannot_end_the_message")
+}
+
+fn deletion_at_the_end_cannot_end_the_message() -> Scenario {
+    end_of_a_chain(|lost| delete(F, &[lost]))
+}
+
+fn edit_at_the_end_cannot_end_the_message() -> Scenario {
+    end_of_a_chain(|lost| put(F, &[lost], "w"))
+}
+
+/// The new log of X names the lost version and acts, but it does not settle X:1. Nothing closes
+/// v1: neither X:1 nor its version acts.
+fn name_in_another_log_does_not_end_the_message() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let new1 = s.write(X_NEW, None, &[a1], vec![put(F, &[version(x1, 0)], "w")]);
+    s.cut_device(X.0, &[new1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0), (a1, 1)]);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("name_in_another_log_does_not_end_the_message")
+}
+
+/// X:1 creates g inside the new folder d. B has written g again, but without d.
+fn file_without_its_folder() -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let ops = vec![
+        create(D, ROOT, "d"),
+        create(G, D, "g.txt"),
+        put(G, &[], "w1"),
+    ];
+    let x1 = s.write(X, None, &[a1], ops);
+    let again = vec![create(G, ROOT, "g.txt"), put(G, &[version(x1, 2)], "w1")];
+    let b1 = s.write(B, None, &[a1], again);
+    s.cut_device(X.0, &[]);
+    (s, [a1, x1, b1])
+}
+
+fn lost_folder_is_reported() -> Scenario {
+    let (s, [a1, x1, b1]) = file_without_its_folder();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.file(G, (b1, 0), "g.txt", &[(b1, 1)]);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("lost_folder_is_reported_until_it_is_settled")
+}
+
+fn settled_folder_is_not_reported() -> Scenario {
+    let (mut s, [a1, x1, b1]) = file_without_its_folder();
+    let ops = vec![create(D, ROOT, "d"), settle(x1, 1)];
+    let b2 = s.write(B, Some(b1), &[], ops);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (b2, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b2]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.file(G, (b1, 0), "g.txt", &[(b1, 1)]);
+    e.folder(D, (b2, 0), (ROOT, "d"));
+    e.done_in_any_order("lost_folder_is_reported_until_it_is_settled")
+}
+
+/// X:2 creates a file and deletes it at once. The rename in X:1 is still lost.
+fn temporary_file_does_not_hide_a_lost_rename() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let mut temporary = file(H, "t.txt", "t1");
+    temporary.push(delete(H, &[VersionId::SameEntry { op: 1 }]));
+    let x2 = s.write(X, Some(x1), &[], temporary);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x2);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("temporary_file_does_not_hide_a_lost_rename")
+}
+
+/// The user does not need the edit in X:1.
+fn unneeded_edit() -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+    s.cut_device(X.0, &[]);
+    (s, [a1, x1, b1])
+}
+
+fn only_the_start_and_b1(s: &Story, a1: StepNo, b1: StepNo) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (b1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e
+}
+
+/// B:1 does not vouch for X:1, so its edit has no effect.
+fn settled_entry_ends_the_message() -> Scenario {
+    let (s, [a1, _, b1]) = unneeded_edit();
+    let e = only_the_start_and_b1(&s, a1, b1);
+    e.done_in_any_order("new_entry_after_a_settled_one_is_reported")
+}
+
+fn new_entry_after_a_settled_one_is_reported() -> Scenario {
+    let (mut s, [a1, x1, b1]) = unneeded_edit();
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x2);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("new_entry_after_a_settled_one_is_reported")
+}
+
+/// Only X:2 is settled. The message names the last entry that is not.
+fn count_limits_what_is_settled() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![create(D, ROOT, "d")]);
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2, 1)]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("count_limits_what_is_settled")
+}
+
+/// C:1 acts, but this is not enough.
+fn removed_device_settles_nothing() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let c1 = s.write(C, None, &[a1], vec![settle(x1, 1)]);
+    s.cut_device(X.0, &[]);
+    s.cut_device(C.0, &[c1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (c1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(C, &[c1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("removed_device_settles_nothing")
+}
+
+/// There is nothing to restore.
+fn empty_chain_is_not_reported() -> Scenario {
+    let (mut s, a1) = start();
+    s.write(X, None, &[a1], vec![]);
+    s.cut_device(X.0, &[]);
+
+    let e = only_the_start(&s, a1);
+    e.done_in_any_order("empty_chain_is_not_reported")
+}
+
+/// X:2 has an operation that this program does not know, and X:3 comes after it.
+fn newer_format() -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], file(G, "g.txt", "w1"));
+    let x2 = s.unreadable(X, Some(x1), Content::NewerFormat);
+    let x3 = s.write(X, Some(x2), &[], vec![put(G, &[version(x1, 1)], "w3")]);
+    (s, [a1, x1, x2, x3])
+}
+
+fn only_x1_in_a_closed_log(s: &Story, a1: StepNo, x1: StepNo) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (x1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.file(G, (x1, 0), "g.txt", &[(x1, 1)]);
+    e
+}
+
+/// Before X:3, nothing is damaged or missing. After an update, X:2 and X:3 can act.
+fn entry_in_a_newer_format_is_shown_in_a_closed_log() -> Scenario {
+    let (mut s, [a1, x1, x2, _]) = newer_format();
+    s.cut_log(X, Some(x1));
+
+    let mut e = only_x1_in_a_closed_log(&s, a1, x1);
+    e.stop(x2, Stop::NewerFormat);
+    e.done("entry_in_a_newer_format_is_shown_in_a_closed_log")
+}
+
+/// Here X:2 and X:3 do not count, and an update does not change this.
+fn entry_in_a_newer_format_is_not_shown_after_a_removal() -> Scenario {
+    let (mut s, [a1, x1, _, x3]) = newer_format();
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = only_x1_in_a_closed_log(&s, a1, x1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("entry_in_a_newer_format_is_shown_in_a_closed_log")
+}
+
+/// X is not removed, so its entries act as soon as they are all here. B wrote X:2 again before X:1
+/// arrived.
+fn edit_after_a_missing_one() -> (Story, [StepNo; 4]) {
+    let (mut s, [a1, x1, x2]) = two_edits();
+    s.cut_log(X, None);
+    let again = vec![
+        put(F, &[version(a1, 1), version(x2, 0)], "v4"),
+        settle(x2, 1),
+    ];
+    let b1 = s.write(B, None, &[a1], again);
+    (s, [a1, x1, x2, b1])
+}
+
+fn settled_entry_waits_for_the_one_before_it() -> Scenario {
+    let (mut s, [a1, x1, _, b1]) = edit_after_a_missing_one();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.file(F, (a1, 0), "a.txt", &[(b1, 0)]);
+    e.done("settled_entry_may_act_later")
+}
+
+/// B:1 has named the version of X:2, so it does not come back.
+fn settled_entry_may_act_later() -> Scenario {
+    let (s, [a1, x1, x2, b1]) = edit_after_a_missing_one();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x2]);
+    e.file(F, (a1, 0), "a.txt", &[(b1, 0)]);
+    e.done("settled_entry_may_act_later")
+}
+
+/// Neither of the first two entries of X can be read, so X:3 will never act. X is closed, but not
+/// removed.
+fn lost_behind_two(first: Content, second: Content) -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.unreadable(X, None, first);
+    let x2 = s.unreadable(X, Some(x1), second);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
+    s.cut_log(X, None);
+    (s, [a1, x1, x2, x3])
+}
+
+/// The entry before X:2 does not act, so X:2 is not shown.
+fn damaged_entry_before_a_newer_format() -> Scenario {
+    let (s, [a1, _, _, x3]) = lost_behind_two(Content::Damaged, Content::NewerFormat);
+
+    let mut e = only_the_start(&s, a1);
+    e.closed(X, &[]);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("newer_format_does_not_hide_a_loss")
+}
+
+/// X:1 waits for an update, but X:2 stays damaged after it.
+fn newer_format_before_a_damaged_entry() -> Scenario {
+    let (s, [a1, x1, _, x3]) = lost_behind_two(Content::NewerFormat, Content::Damaged);
+
+    let mut e = only_the_start(&s, a1);
+    e.closed(X, &[]);
+    e.stop(x1, Stop::NewerFormat);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("newer_format_does_not_hide_a_loss")
+}
+
+/// The device that settles X:3 may know the secret of X:2, which is missing here.
+fn settle_across_a_locked_entry(count: u32) -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = s.unreadable(X, Some(x1), Content::Locked);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x3, count)]);
+    s.cut_device(X.0, &[]);
+    (s, [a1, x1, b1])
+}
+
+fn reader_counts_through_unreadable_entries() -> Scenario {
+    let (s, [a1, _, b1]) = settle_across_a_locked_entry(3);
+    let e = only_the_start_and_b1(&s, a1, b1);
+    e.done_in_any_order("reader_counts_through_unreadable_entries")
+}
+
+fn entry_before_the_settled_one_is_reported() -> Scenario {
+    let (s, [a1, x1, b1]) = settle_across_a_locked_entry(2);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("reader_counts_through_unreadable_entries")
+}
+
+/// Two branches of X begin with X:1, and B:1 settles the last entry of some of them.
+fn lost_fork(settled: impl Fn(StepNo, StepNo) -> Vec<Op>) -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![create(D, ROOT, "d")]);
+    let x2a = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let x2b = s.write(X, Some(x1), &[], vec![put(F, &[version(a1, 1)], "v2")]);
+    let b1 = s.write(B, None, &[a1], settled(x2a, x2b));
+    s.cut_device(X.0, &[]);
+    (s, [a1, x1, x2b, b1])
+}
+
+/// What is left of the branch of X:2a is X:1, and the other branch has it too. So there is one
+/// message.
+fn settled_branch_is_crossed_out_first() -> Scenario {
+    let (s, [a1, _, x2b, b1]) = lost_fork(|x2a, _| vec![settle(x2a, 1)]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x2b);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("settled_entries_are_crossed_out_first")
+}
+
+fn common_part_of_settled_branches_is_reported() -> Scenario {
+    let (s, [a1, x1, _, b1]) = lost_fork(|x2a, x2b| vec![settle(x2a, 1), settle(x2b, 1)]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("settled_entries_are_crossed_out_first")
+}
+
+/// B:1 settles both entries of X.
+fn settled_branch(count: u32) -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2, count)]);
+    s.cut_device(X.0, &[]);
+
+    let e = only_the_start_and_b1(&s, a1, b1);
+    e.done_in_any_order("count_goes_back_along_the_branch")
+}
+
+fn count_goes_back_to_the_first_entry() -> Scenario {
+    settled_branch(2)
+}
+
+/// The branch has only two entries, so both are settled.
+fn count_goes_past_the_first_entry() -> Scenario {
+    settled_branch(9)
+}
+
+/// B:1 names C:1 in `deps` and settles X:1.
+fn settled_after_c1() -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let c1 = s.write(C, None, &[a1], vec![]);
+    let b1 = s.write(B, None, &[a1, c1], vec![settle(x1, 1)]);
+    s.cut_device(X.0, &[]);
+    (s, [a1, x1, c1, b1])
+}
+
+fn waiting_entry_settles_nothing() -> Scenario {
+    let (mut s, [a1, x1, c1, b1]) = settled_after_c1();
+    s.lose(c1);
+
+    let mut e = only_the_start(&s, a1);
+    e.log(B, &[]);
+    let missing = BTreeSet::from([e.head(c1)]);
+    e.stop(b1, Stop::Dependencies(missing));
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("waiting_entry_settles_nothing")
+}
+
+fn entry_settles_once_it_acts() -> Scenario {
+    let (s, [a1, _, c1, b1]) = settled_after_c1();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (c1, 2), (b1, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.done_in_any_order("waiting_entry_settles_nothing")
+}
+
+/// B:1 has the hash of X:1, but calls it the entry number 2. There is no such entry.
+fn settle_needs_the_right_number() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let mut last = Expected::new(&s, &[]).head(x1);
+    last.entry.seq = 2;
+    let b1 = s.write(B, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("settle_needs_the_right_number")
+}
+
+/// X:1 has a single operation, which can name the version v1 and the pin of A:2.
+fn lost_change(change: impl Fn(VersionId, VersionId) -> Op) -> Scenario {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let ops = vec![change(version(a1, 1), version(a2, 0))];
+    let x1 = s.write(X, None, &[a2], ops);
+    s.cut_device(X.0, &[]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2)]);
+    e.log(A, &[a2]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let pinned = (e.id(a2, 0), e.id(a1, 1));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("every_kind_of_lost_change_is_reported")
+}
+
+fn lost_deletion_is_reported() -> Scenario {
+    lost_change(|v1, _| delete(F, &[v1]))
+}
+
+fn lost_pin_is_reported() -> Scenario {
+    lost_change(|v1, _| pin(F, v1))
+}
+
+fn lost_unpin_is_reported() -> Scenario {
+    lost_change(|_, pinned| unpin(F, pinned))
+}
+
+/// X:2 has no operations, so there is nothing to restore in it.
+fn change_before_an_empty_entry() -> (Story, [StepNo; 2]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    s.write(X, Some(x1), &[], vec![]);
+    s.cut_device(X.0, &[]);
+    (s, [a1, x1])
+}
+
+fn message_names_the_last_change() -> Scenario {
+    let (s, [a1, x1]) = change_before_an_empty_entry();
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("message_names_the_last_change")
+}
+
+fn settled_change_before_an_empty_entry_is_not_reported() -> Scenario {
+    let (mut s, [a1, x1]) = change_before_an_empty_entry();
+    let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+
+    let e = only_the_start_and_b1(&s, a1, b1);
+    e.done_in_any_order("message_names_the_last_change")
+}
+
+/// A:1 creates f and g, and X:1 does nothing. X was removed there, so X:2 needs an entry that
+/// vouches for it, and its deletions need the user.
+fn two_files_and_x2(changes: impl Fn(StepNo) -> Vec<Op>) -> (Story, [StepNo; 3]) {
+    let mut s = Story::default();
+    let mut two_files = file(F, "a.txt", "v1");
+    two_files.extend(file(G, "g.txt", "w1"));
+    let a1 = s.write(A, None, &[], two_files);
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.write(X, Some(x1), &[], changes(a1));
+    s.cut_device(X.0, &[x1]);
+    (s, [a1, x1, x2])
+}
+
+/// B:1 vouches for X:2, and C:1 has the answer of the user: its last operation writes g again.
+fn answered_deletion(
+    changes: impl Fn(StepNo) -> Vec<Op>,
+    answer: impl Fn(StepNo) -> Vec<Op>,
+) -> Expected {
+    let (mut s, [a1, x1, x2]) = two_files_and_x2(changes);
+    let b1 = s.write(B, None, &[a1, x2], vec![]);
+    let answer = answer(a1);
+    let kept = answer.len() as u16 - 1;
+    let c1 = s.write(C, None, &[a1, b1], answer);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4), (c1, 5)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x2]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.file(G, (a1, 2), "g.txt", &[(c1, kept)]);
+    e
+}
+
+/// The user keeps g. The deletion does not name its new version.
+fn kept_deletion_is_not_asked_again() -> Scenario {
+    let e = answered_deletion(
+        |a1| vec![delete(G, &[version(a1, 3)])],
+        |a1| vec![put(G, &[version(a1, 3)], "w1")],
+    );
+    e.done("kept_deletion_is_not_asked_again")
+}
+
+/// The user deletes f and keeps g.
+fn kept_file_of_two_is_not_asked_again() -> Scenario {
+    let mut e = answered_deletion(
+        |a1| vec![delete(G, &[version(a1, 3)]), delete(F, &[version(a1, 1)])],
+        |a1| {
+            vec![
+                delete(F, &[version(a1, 1)]),
+                put(G, &[version(a1, 3)], "w1"),
+            ]
+        },
+    );
+    e.hidden(F);
+    e.done("kept_deletion_is_not_asked_again")
+}
+
+/// A new pin, and the end of the old one.
+fn pin_again(kept: VersionId, old: VersionId) -> Vec<Op> {
+    vec![pin(F, kept), unpin(F, old)]
+}
+
+/// The user keeps the version that X:2 would unpin. X was removed at X:1, and B:1 vouches for X:2.
+fn kept_pin() -> (Story, [StepNo; 6]) {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let x1 = s.write(X, None, &[a2], vec![]);
+    let x2 = s.write(X, Some(x1), &[], vec![unpin(F, version(a2, 0))]);
+    let b1 = s.write(B, None, &[a2, x2], vec![]);
+    s.cut_device(X.0, &[x1]);
+    let again = pin_again(version(a1, 1), version(a2, 0));
+    let c1 = s.write(C, None, &[a2, b1], again);
+    (s, [a1, a2, x1, x2, b1, c1])
+}
+
+fn after_kept_pin(s: &Story, [a1, a2, x1, x2, b1, c1]: [StepNo; 6]) -> Expected {
+    let times = [(a1, 1), (a2, 2), (x1, 3), (x2, 4), (b1, 5), (c1, 6)];
+    let mut e = Expected::new(s, &times);
+    e.log(A, &[a2]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x2]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let pinned = (e.id(c1, 0), e.id(a1, 1));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    e
+}
+
+fn kept_pin_is_not_asked_again() -> Scenario {
+    let (s, steps) = kept_pin();
+    let [.., c1] = steps;
+
+    let mut e = after_kept_pin(&s, steps);
+    e.log(C, &[c1]);
+    e.done("kept_pin_is_not_asked_again")
+}
+
+/// The device that gave the answer was removed too, but C:1 still acts.
+fn kept_pin_outlives_the_removal_of_c() -> Scenario {
+    let (mut s, steps) = kept_pin();
+    let [.., c1] = steps;
+    s.cut_device(C.0, &[c1]);
+
+    let mut e = after_kept_pin(&s, steps);
+    e.closed(C, &[c1]);
+    e.done("kept_pin_is_not_asked_again")
+}
+
+/// B:1 settles X:2, and C:1 vouches for it. So X:2 acts, but its deletion still needs the user.
+fn settle_does_not_stop_an_entry() -> Scenario {
+    let (mut s, [a1, x1, x2]) =
+        two_files_and_x2(|a1| vec![delete(G, &[version(a1, 3)]), rename(F, ROOT, "b.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2, 1)]);
+    let c1 = s.write(C, None, &[a1, x2], vec![]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 2), (c1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x2]);
+    e.file(F, (a1, 0), "b.txt", &[(a1, 1)]);
+    e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
+    let waiting = e.id(x2, 0);
+    e.notice(Notice::UnconfirmedDelete(waiting));
+    e.done("settle_does_not_stop_an_entry")
+}
+
+/// The count of B:1 would cover all of X, but it cannot go past the missing X:2.
+fn count_ends_before_a_missing_entry() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x3, 3)]);
+    s.lose(x2);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("count_ends_before_a_missing_entry")
+}
+
+/// B:1 has the hash and the number of X:1, but names the log of C. There is no such entry.
+fn settle_needs_the_right_log() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let mut last = Expected::new(&s, &[]).head(x1);
+    (last.entry.device, last.entry.incarnation) = C;
+    let b1 = s.write(B, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("settle_needs_the_right_log")
+}
+
+/// X writes the contents of X:3 again in a new log and settles X:3. Nobody closes the old log.
+/// `second` writes X:2.
+fn settled_in_an_open_log(second: impl Fn(&mut Story, StepNo) -> StepNo) -> (Story, [StepNo; 5]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    let x2 = second(&mut s, x1);
+    let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(x1, 0)], "v3")]);
+    let again = vec![
+        put(F, &[version(x1, 0), version(x3, 0)], "v3"),
+        settle(x3, 1),
+    ];
+    let new1 = s.write(X_NEW, None, &[a1, x1], again);
+    (s, [a1, x1, x2, x3, new1])
+}
+
+/// The log still has to be closed, so the user sees that it has stopped.
+fn settle_leaves_the_stop() -> Scenario {
+    let (s, [a1, x1, x2, _, new1]) =
+        settled_in_an_open_log(|s, x1| s.unreadable(X, Some(x1), Content::Damaged));
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (new1, 3)]);
+    e.log(A, &[a1]);
+    e.log(X, &[x1]);
+    e.stop(x2, Stop::Damaged);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    e.done("settle_leaves_the_stop")
+}
+
+/// Now X:3 acts and is later than the new log, but the new log has named its version.
+fn settled_entry_acts_in_an_open_log() -> Scenario {
+    let (s, [a1, x1, x2, x3, new1]) =
+        settled_in_an_open_log(|s, x1| s.write(X, Some(x1), &[], vec![]));
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, 3)]);
+    e.log(A, &[a1]);
+    e.log(X, &[x3]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    e.done("settle_leaves_the_stop")
+}
+
+/// B:1 vouches for the deletion in X:1, and C:1 writes the same contents again for the user. The
+/// second removal of X covers X:1, so the deletion has an effect, but not on the new version.
+fn answer_outlives_a_second_removal() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![delete(F, &[version(a1, 1)])]);
+    let b1 = s.write(B, None, &[a1, x1], vec![]);
+    s.cut_device(X.0, &[]);
+    let c1 = s.write(C, None, &[a1, b1], vec![put(F, &[version(a1, 1)], "v1")]);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 3), (c1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(c1, 0)]);
+    e.done("answer_outlives_a_second_removal")
+}
+
+/// The same with a pin.
+fn kept_pin_outlives_a_second_removal() -> Scenario {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let x1 = s.write(X, None, &[a2], vec![unpin(F, version(a2, 0))]);
+    let b1 = s.write(B, None, &[a2, x1], vec![]);
+    s.cut_device(X.0, &[]);
+    let again = pin_again(version(a1, 1), version(a2, 0));
+    let c1 = s.write(C, None, &[a2, b1], again);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2), (x1, 3), (b1, 4), (c1, 5)]);
+    e.log(A, &[a2]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let pinned = (e.id(c1, 0), e.id(a1, 1));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    e.done("answer_outlives_a_second_removal")
+}
+
+/// The user keeps the folder that X:1 deletes. So C:1 creates it again and deletes the old version.
+fn kept_folder() -> (Story, [StepNo; 4]) {
+    let mut s = Story::default();
+    let a1 = s.write(A, None, &[], vec![create(D, ROOT, "d")]);
+    let x1 = s.write(X, None, &[a1], vec![delete(D, &[version(a1, 0)])]);
+    let b1 = s.write(B, None, &[a1, x1], vec![]);
+    s.cut_device(X.0, &[]);
+    let again = vec![create(D, ROOT, "d"), delete(D, &[version(a1, 0)])];
+    let c1 = s.write(C, None, &[a1, b1], again);
+    (s, [a1, x1, b1, c1])
+}
+
+fn after_kept_folder(s: &Story, [a1, x1, b1, c1]: [StepNo; 4]) -> Scenario {
+    let mut e = Expected::new(s, &[(a1, 1), (x1, 2), (b1, 3), (c1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.node(D, (a1, 0), (ROOT, "d"), &[(c1, 0)]);
+    e.done("kept_folder_stays")
+}
+
+fn kept_folder_stays() -> Scenario {
+    let (s, steps) = kept_folder();
+    after_kept_folder(&s, steps)
+}
+
+/// Now the deletion in X:1 has an effect.
+fn kept_folder_stays_after_a_second_removal() -> Scenario {
+    let (mut s, steps) = kept_folder();
+    let [_, x1, ..] = steps;
+    s.cut_device(X.0, &[x1]);
+    after_kept_folder(&s, steps)
+}
+
+/// X was removed at X:1, and X:2 cannot be read.
+fn unread_after_a_removal(content: Content) -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.unreadable(X, Some(x1), content);
+    s.cut_device(X.0, &[x1]);
+    (s, [a1, x1, x2])
+}
+
+fn only_an_empty_x1(s: &Story, a1: StepNo, x1: StepNo) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (x1, 2)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e
+}
+
+/// Nobody vouches for X:2, so it does not count.
+fn unread_entry_of_a_removed_device_stops_nothing() -> Scenario {
+    let (s, [a1, x1, _]) = unread_after_a_removal(Content::NewerFormat);
+    let e = only_an_empty_x1(&s, a1, x1);
+    e.done("unread_entry_of_a_removed_device_stops_nothing")
+}
+
+fn locked_entry_of_a_removed_device_stops_nothing() -> Scenario {
+    let (s, [a1, x1, _]) = unread_after_a_removal(Content::Locked);
+    let e = only_an_empty_x1(&s, a1, x1);
+    e.done("unread_entry_of_a_removed_device_stops_nothing")
+}
+
+/// B:1 vouches for X:2, so it counts and waits for an update.
+fn vouched_entry_in_a_newer_format_is_shown() -> Scenario {
+    let (mut s, [a1, x1, x2]) = unread_after_a_removal(Content::NewerFormat);
+    let b1 = s.write(B, None, &[a1, x2], vec![]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.stop(x2, Stop::NewerFormat);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.done("unread_entry_of_a_removed_device_stops_nothing")
+}
+
+/// Y has a fork, and only the branch with Y:1b is here. X:1 names the other one, and B:1 names X:2.
+fn renames_around_a_fork() -> (Story, [StepNo; 5]) {
+    let (mut s, a1) = start();
+    let y1a = s.write(Y, None, &[], vec![]);
+    let y2a = s.write(Y, Some(y1a), &[], vec![]);
+    let x1 = s.write(X, None, &[a1, y2a], vec![rename(F, ROOT, "old.txt")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let b1 = s.write(B, None, &[a1, x2], vec![rename(F, ROOT, "new.txt")]);
+    let y1b = s.write(Y, None, &[a1, b1], vec![]);
+    s.cut_log(X, Some(x1));
+    s.cut_log(Y, Some(y1b));
+    s.lose(y1a);
+    s.lose(y2a);
+    (s, [a1, x1, x2, b1, y1b])
+}
+
+/// Y:1b would stand in for Y:2a, and X:1 for X:2. With the real names, this makes a circle. So
+/// neither does, and B:1 is not later than X:1, although its author had seen X:1.
+fn circle_can_hide_who_was_later() -> Scenario {
+    let (mut s, [a1, x1, x2, b1, y1b]) = renames_around_a_fork();
+    s.lose(x2);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 2), (y1b, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.closed(Y, &[y1b]);
+    e.file(F, (a1, 0), "old.txt", &[(a1, 1)]);
+    e.done("circle_can_hide_who_was_later")
+}
+
+/// Now B:1 names an entry that is here.
+fn later_rename_wins_without_a_circle() -> Scenario {
+    let (s, [a1, x1, x2, b1, y1b]) = renames_around_a_fork();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4), (y1b, 5)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x2]);
+    e.closed(Y, &[y1b]);
+    e.file(F, (a1, 0), "new.txt", &[(a1, 1)]);
+    e.done("circle_can_hide_who_was_later")
+}
+
+/// X was removed, and Y:1 vouches for its edit.
+fn edit_with_a_voucher() -> (Story, [StepNo; 3]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
+    s.cut_device(X.0, &[]);
+    let y1 = s.write(Y, None, &[a1, x1], vec![]);
+    (s, [a1, x1, y1])
+}
+
+fn vouched_edit_counts() -> Scenario {
+    let (s, [a1, x1, y1]) = edit_with_a_voucher();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (y1, 3)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x1]);
+    e.log(Y, &[y1]);
+    e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
+    e.done("removed_voucher_is_replaced_by_another")
+}
+
+/// Y was removed too, so nobody vouches for X:1 any more.
+fn removed_voucher_does_not_count() -> Scenario {
+    let (mut s, [a1, x1, _]) = edit_with_a_voucher();
+    s.cut_device(Y.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("removed_voucher_is_replaced_by_another")
+}
+
+/// B had applied both entries, so B:1 vouches for them.
+fn removed_voucher_is_replaced_by_another() -> Scenario {
+    let (mut s, [a1, x1, y1]) = edit_with_a_voucher();
+    s.cut_device(Y.0, &[]);
+    let b1 = s.write(B, None, &[a1, x1, y1], vec![]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (y1, 3), (b1, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.closed(Y, &[y1]);
+    e.file(F, (a1, 0), "a.txt", &[(x1, 0)]);
+    e.done("removed_voucher_is_replaced_by_another")
+}
+
+/// B:1 settles X:3 and X:2, although X:2 has nothing to restore. So X:1 is still reported.
+fn count_includes_entries_without_operations() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x3, 2)]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start_and_b1(&s, a1, b1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("count_includes_entries_without_operations")
+}
+
+/// An `Ack` cannot be restored, but the rename next to it can.
+fn one_change_of_a_file_is_enough() -> Scenario {
+    let (mut s, a1) = start();
+    let ack = Op::Ack {
+        group: Hash32([1; 32]),
+    };
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt"), ack]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("one_change_of_a_file_is_enough")
+}
+
+/// The removal covers X:3, but X:3 cannot act after the damaged X:2. X is closed, so the user sees
+/// what is lost and not where the log has stopped.
+fn removal_closes_the_log_too() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.unreadable(X, Some(x1), Content::Damaged);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
+    s.cut_device(X.0, &[x3]);
+
+    let mut e = only_an_empty_x1(&s, a1, x1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("removal_closes_the_log_too")
+}
+
+/// X:2 is not the only one that cannot act without X:1. Nobody removed X.
+fn everything_after_a_missing_entry_is_lost() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
+    s.lose(x1);
+    s.cut_log(X, None);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("everything_after_a_missing_entry_is_lost")
+}
+
+/// The author of B:1 could read X:2.
+fn last_settled_entry_may_be_locked() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.unreadable(X, Some(x1), Content::Locked);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2, 2)]);
+    s.cut_device(X.0, &[]);
+
+    let e = only_the_start_and_b1(&s, a1, b1);
+    e.done_in_any_order("last_settled_entry_may_be_locked")
+}
+
+fn entry_without_operations_does_not_split_a_chain() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = only_the_start(&s, a1);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("entry_without_operations_does_not_split_a_chain")
+}
+
+/// X:1 counts and will act once C:1 is here.
+fn waiting_entry_is_not_lost() -> Scenario {
+    let (mut s, a1) = start();
+    let c1 = s.write(C, None, &[], vec![]);
+    let x1 = s.write(X, None, &[a1, c1], vec![rename(F, ROOT, "b.txt")]);
+    s.lose(c1);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = only_the_start(&s, a1);
+    e.closed(X, &[]);
+    let missing = e.head(c1);
+    e.stop(x1, Stop::Dependencies(BTreeSet::from([missing])));
+    e.done("waiting_entry_is_not_lost")
+}
+
+/// B:1 vouches for X:1 and removes only one of the two pins that X:1 names. The user is still asked
+/// about the other one.
+fn question_stays_until_every_pin_is_gone() -> Scenario {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![pin(F, version(a1, 1))]);
+    let a3 = s.write(A, Some(a2), &[], vec![pin(F, version(a1, 1))]);
+    let both = Op::Unpin {
+        node: F,
+        pins: vec![version(a2, 0), version(a3, 0)],
+    };
+    let x1 = s.write(X, None, &[a3], vec![both]);
+    let b1 = s.write(B, None, &[a3, x1], vec![unpin(F, version(a2, 0))]);
+    s.cut_device(X.0, &[]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2), (a3, 3), (x1, 4), (b1, 5)]);
+    e.log(A, &[a3]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    let pinned = (e.id(a3, 0), e.id(a1, 1));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    let waiting = e.id(x1, 0);
+    e.notice(Notice::UnconfirmedUnpin(waiting));
+    e.done("question_stays_until_every_pin_is_gone")
+}
+
+/// C deletes the folder d while B puts the file g into it. Then B renames d with these operations.
+fn deleted_folder_renamed(ops: Vec<Op>) -> (Story, [StepNo; 4]) {
+    let mut s = Story::default();
+    let a1 = s.write(A, None, &[], vec![create(D, ROOT, "d")]);
+    let b1 = s.write(
+        B,
+        None,
+        &[a1],
+        vec![create(G, D, "g.txt"), put(G, &[], "w1")],
+    );
+    let c1 = s.write(C, None, &[a1], vec![delete(D, &[version(a1, 0)])]);
+    let b2 = s.write(B, Some(b1), &[c1], ops);
+    (s, [a1, b1, c1, b2])
+}
+
+/// `versions` are the ones of d.
+fn after_renamed_folder(
+    s: &Story,
+    [a1, b1, c1, b2]: [StepNo; 4],
+    versions: &[(StepNo, u16)],
+) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (b1, 2), (c1, 2), (b2, 3)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b2]);
+    e.log(C, &[c1]);
+    e.node(D, (a1, 0), (ROOT, "e"), versions);
+    e.node(G, (b1, 0), (D, "g.txt"), &[(b1, 1)]);
+    e
+}
+
+/// Only g keeps d visible. B had seen the deletion, but C had not seen the rename.
+fn renamed_folder_disappears_when_empty() -> Scenario {
+    let (s, steps) = deleted_folder_renamed(vec![rename(D, ROOT, "e")]);
+    let mut e = after_renamed_folder(&s, steps, &[]);
+    e.notice(Notice::RenamedAndDeleted(D));
+    e.done("renamed_folder_lives_again")
+}
+
+/// This is how a device has to rename such a folder: now d has a version again.
+fn renamed_folder_lives_again() -> Scenario {
+    let again = vec![create(D, ROOT, "e"), rename(D, ROOT, "e")];
+    let (s, steps) = deleted_folder_renamed(again);
+    let [.., b2] = steps;
+    let e = after_renamed_folder(&s, steps, &[(b2, 0)]);
+    e.done("renamed_folder_lives_again")
+}
+
+/// B had seen the deletion in X:1 when it had no effect, so f was still there to rename. The second
+/// removal of X covers X:1. Without a message, f would just be gone.
+fn rename_before_a_confirmed_deletion_is_reported() -> Scenario {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![delete(F, &[version(a1, 1)])]);
+    s.cut_device(X.0, &[]);
+    let b1 = s.write(B, None, &[a1, x1], vec![]);
+    let b2 = s.write(B, Some(b1), &[], vec![rename(F, ROOT, "b.txt")]);
+    s.cut_device(X.0, &[x1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (b1, 3), (b2, 4)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b2]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "b.txt", &[]);
+    e.hidden(F);
+    e.notice(Notice::RenamedAndDeleted(F));
+    e.done("rename_before_a_confirmed_deletion_is_reported")
 }

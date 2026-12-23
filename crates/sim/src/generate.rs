@@ -1446,7 +1446,7 @@ impl View {
                     self.pins.remove(&pin);
                 }
             }
-            Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } => {}
+            Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => {}
         }
     }
 

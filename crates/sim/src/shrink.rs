@@ -124,8 +124,11 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
     broken
 }
 
-/// The entries whose operations this one names.
+/// The entries that this operation names, or whose operations it names.
 fn named_in(op: &Op) -> Vec<StepNo> {
+    if let Op::Settle { last, .. } = op {
+        return step_of(last.hash).into_iter().collect();
+    }
     let versions = match op {
         Op::Put { base, .. } | Op::Delete { base, .. } => &base[..],
         Op::Pin { version, .. } => std::slice::from_ref(version),
@@ -344,7 +347,10 @@ pub fn as_code(run: &Run) -> String {
     let imports: [(&str, &[&str]); 6] = [
         ("hikae_sim::generate::Event", &["Got", "Locked", "Restored"]),
         ("hikae_sim::generate", &["Run"]),
-        ("hikae_sim::story", &["Story", "node_id", "version"]),
+        (
+            "hikae_sim::story",
+            &["Story", "node_id", "settle", "version"],
+        ),
         ("model::input", &["Content"]),
         ("std::collections", &["BTreeSet"]),
         (
@@ -352,8 +358,10 @@ pub fn as_code(run: &Run) -> String {
             &[
                 "ChunkRef",
                 "DeviceId",
+                "EntryRef",
                 "EpochId",
                 "Hash32",
+                "LogHead",
                 "Manifest",
                 "Mtime",
                 "NodeId",
@@ -584,5 +592,16 @@ fn print_op(op: &Op) -> String {
             print_node(*node),
             versions(pins)
         ),
+        Op::Settle { last, count } => match step_of(last.hash) {
+            Some(step) => format!("settle(s{}, {count})", step.0),
+            None => format!(
+                "Op::Settle {{ last: LogHead {{ entry: EntryRef {{ device: {}, incarnation: {}, \
+                 seq: {} }}, hash: {} }}, count: {count} }}",
+                print_device(last.entry.device),
+                last.entry.incarnation,
+                last.entry.seq,
+                print_hash(last.hash)
+            ),
+        },
     }
 }

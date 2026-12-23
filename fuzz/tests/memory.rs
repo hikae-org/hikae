@@ -98,12 +98,19 @@ fn longest_lists_stay_within_the_limit() {
         ],
     );
 
+    let settle = Op::Settle {
+        last: head(1),
+        count: 1,
+    };
+    let settled = body(vec![], vec![settle; MAX_OPS_PER_ENTRY]);
+
     for (name, bytes) in [
         ("deps", longest(deps)),
         ("chunks", longest(packed)),
         ("base", longest(deleted)),
         ("pins", longest(unpinned)),
         ("operations", encode_body(&retired)),
+        ("settled", encode_body(&settled)),
     ] {
         eprintln!("{name}: {} bytes", bytes.len());
         assert!(check_decode_body(&bytes), "{name}");

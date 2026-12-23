@@ -11,7 +11,7 @@ use crypto::{
     verify_entry,
 };
 use hikae_sim::scenarios::{self, Scenario};
-use hikae_sim::story::{StepNo, Story, version};
+use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
 use model::snapshot::{LogEnd, OpId, Order, Snapshot};
 use wire::{
@@ -331,6 +331,84 @@ fn lost_step_keeps_its_references() {
 }
 
 #[test]
+fn settle_names_the_entry_of_a_step() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![create("a")]);
+    let x2 = story.write(X, Some(x1), &[], vec![put(&[], 1)]);
+    let own = story.write(X, Some(x2), &[], vec![settle(x2, 2)]);
+    let real = entry(&story, x1).head();
+    let ops = vec![
+        settle(x2, 1),
+        Op::Settle {
+            last: real,
+            count: 7,
+        },
+    ];
+    let b1 = story.write(B, None, &[], ops);
+    story.lose(x2);
+    let last = |story: &Story| entry(story, x2).head();
+    let settled = |story: &Story, step| body(&entry(story, step)).ops.clone();
+
+    let named = |last, count| Op::Settle { last, count };
+    assert_eq!(settled(&story, own), [named(last(&story), 2)]);
+    let both = [named(last(&story), 1), named(real, 7)];
+    assert_eq!(settled(&story, b1), both);
+
+    // The name follows the entry of the step. A real hash stays.
+    let before = last(&story);
+    story.set_number(x2, 5);
+    assert_eq!((last(&story).entry.seq, before.entry.seq), (5, 2));
+    assert_eq!(settled(&story, own), [named(last(&story), 2)]);
+    let both = [named(last(&story), 1), named(real, 7)];
+    assert_eq!(settled(&story, b1), both);
+}
+
+/// The other entries stay settled, and no more than those.
+#[test]
+fn settle_does_without_a_removed_step() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let x4 = story.write(X, Some(x3), &[], vec![]);
+    let branch = story.write(X, Some(x3), &[], vec![]);
+    let ops = vec![settle(x4, 3), put(&[], 1), settle(x1, 1), settle(x2, 9)];
+    let b1 = story.write(B, None, &[], ops);
+
+    // The number of the last entry, then the count.
+    let settled = |story: &Story| -> Vec<(u64, u32)> {
+        let entry = entry(story, b1);
+        let ops = body(&entry).ops.iter();
+        ops.filter_map(|op| match op {
+            Op::Settle { last, count } => Some((last.entry.seq, *count)),
+            _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(settled(&story), [(4, 3), (1, 1), (2, 9)]);
+    assert_eq!(settled(&story.without(branch)), settled(&story));
+    // The entries after a removed one get smaller numbers.
+    assert_eq!(settled(&story.without(x4)), [(3, 2), (1, 1), (2, 9)]);
+    assert_eq!(settled(&story.without(x3)), [(3, 2), (1, 1), (2, 9)]);
+    assert_eq!(settled(&story.without(x2)), [(3, 2), (1, 1), (1, 8)]);
+    let shorter = story.without(x1);
+    assert_eq!(settled(&shorter), [(3, 3), (1, 8)]);
+    assert_eq!(settled(&shorter.without(x2)), [(2, 2)]);
+
+    // A Settle of nothing is gone, and the operations after it are named by their new places.
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let b1 = story.write(B, None, &[], vec![settle(x2, 1), put(&[], 1)]);
+    let b2 = story.write(B, Some(b1), &[], vec![put(&[version(b1, 1)], 2)]);
+    let shorter = story.without(x2);
+    let first = entry(&shorter, b1);
+    assert_eq!(body(&first).ops, [put(&[], 1)]);
+    let second = entry(&shorter, b2);
+    assert_eq!(body(&second).ops, [put(&[other(first.hash, 0)], 2)]);
+}
+
+#[test]
 fn fork_has_one_previous_entry() {
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![]);
@@ -548,7 +626,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 67] = [
+const NAMES: [&str; 106] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -606,7 +684,7 @@ const NAMES: [&str; 67] = [
     "node_without_create_is_reported",
     "foreign_create_changes_only_the_place",
     "log_that_goes_past_its_end_stops_visibly",
-    "lost_version_has_to_be_named",
+    "lost_entry_has_to_be_settled",
     "node_without_a_create_keeps_its_folder",
     "folder_without_a_create_is_not_a_parent",
     "branch_stays_in_its_log",
@@ -616,23 +694,95 @@ const NAMES: [&str; 67] = [
     "closed_log_shows_every_later_stop",
     "circle_through_a_folder_without_create_is_skipped",
     "chain_of_folders_keeps_its_message",
+    "end_of_a_chain_cannot_end_the_message",
+    "name_in_another_log_does_not_end_the_message",
+    "lost_folder_is_reported_until_it_is_settled",
+    "temporary_file_does_not_hide_a_lost_rename",
+    "new_entry_after_a_settled_one_is_reported",
+    "count_limits_what_is_settled",
+    "removed_device_settles_nothing",
+    "empty_chain_is_not_reported",
+    "entry_in_a_newer_format_is_shown_in_a_closed_log",
+    "settled_entry_may_act_later",
+    "newer_format_does_not_hide_a_loss",
+    "reader_counts_through_unreadable_entries",
+    "settled_entries_are_crossed_out_first",
+    "count_goes_back_along_the_branch",
+    "waiting_entry_settles_nothing",
+    "settle_needs_the_right_number",
+    "every_kind_of_lost_change_is_reported",
+    "message_names_the_last_change",
+    "kept_deletion_is_not_asked_again",
+    "kept_pin_is_not_asked_again",
+    "settle_does_not_stop_an_entry",
+    "count_ends_before_a_missing_entry",
+    "settle_needs_the_right_log",
+    "settle_leaves_the_stop",
+    "answer_outlives_a_second_removal",
+    "kept_folder_stays",
+    "unread_entry_of_a_removed_device_stops_nothing",
+    "circle_can_hide_who_was_later",
+    "removed_voucher_is_replaced_by_another",
+    "count_includes_entries_without_operations",
+    "one_change_of_a_file_is_enough",
+    "removal_closes_the_log_too",
+    "everything_after_a_missing_entry_is_lost",
+    "last_settled_entry_may_be_locked",
+    "entry_without_operations_does_not_split_a_chain",
+    "waiting_entry_is_not_lost",
+    "question_stays_until_every_pin_is_gone",
+    "renamed_folder_lives_again",
+    "rename_before_a_confirmed_deletion_is_reported",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 5] = [
+const TWICE: [&str; 23] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
-    "lost_version_has_to_be_named",
+    "lost_entry_has_to_be_settled",
     "closed_log_shows_every_later_stop",
+    "end_of_a_chain_cannot_end_the_message",
+    "lost_folder_is_reported_until_it_is_settled",
+    "new_entry_after_a_settled_one_is_reported",
+    "entry_in_a_newer_format_is_shown_in_a_closed_log",
+    "settled_entry_may_act_later",
+    "newer_format_does_not_hide_a_loss",
+    "reader_counts_through_unreadable_entries",
+    "settled_entries_are_crossed_out_first",
+    "count_goes_back_along_the_branch",
+    "waiting_entry_settles_nothing",
+    "message_names_the_last_change",
+    "kept_deletion_is_not_asked_again",
+    "kept_pin_is_not_asked_again",
+    "settle_leaves_the_stop",
+    "answer_outlives_a_second_removal",
+    "kept_folder_stays",
+    "circle_can_hide_who_was_later",
+    "renamed_folder_lives_again",
+];
+/// Each of these stands for three.
+const THRICE: [&str; 3] = [
+    "every_kind_of_lost_change_is_reported",
+    "unread_entry_of_a_removed_device_stops_nothing",
+    "removed_voucher_is_replaced_by_another",
 ];
 
 #[test]
 fn scenarios_are_listed() {
-    let mut names: Vec<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), NAMES.len() + TWICE.len());
+    let all = scenarios::all();
+    let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 67);
+    assert_eq!(BTreeSet::from(NAMES).len(), 106);
+    for name in NAMES {
+        let histories = match name {
+            _ if THRICE.contains(&name) => 3,
+            _ if TWICE.contains(&name) => 2,
+            _ => 1,
+        };
+        let found = all.iter().filter(|scenario| scenario.name == name).count();
+        assert_eq!(found, histories, "{name}");
+    }
 }
 
 /// Does not check the rules, only slips of the pen that would make an expected state
@@ -787,7 +937,7 @@ fn wrong_answers_are_noticed() {
         strict.name,
         (strict.expected, BTreeSet::from([head]))
     ));
-    // Only an entry that is offered to the user can be one to vouch for.
+    // Only an entry that does not act can be one to vouch for.
     for (vouched, wrong) in [
         (entry_of(&loose, 2), false),
         (entry_of(&loose, 1), true),
@@ -837,6 +987,60 @@ fn whole_chain_can_be_vouched_for() {
         [1, 2, 3, 4].map(|seq| checked(seq) > 1),
         [false, true, false, true]
     );
+}
+
+/// The device may have applied X:1 before the removal. It has to vouch for it even if the user is not
+/// told about X:1.
+#[test]
+fn settled_entry_can_be_vouched_for() {
+    let scenario = scenarios::all()
+        .into_iter()
+        .find(|scenario| scenario.name == "new_entry_after_a_settled_one_is_reported")
+        .unwrap();
+    assert_eq!(scenario.expected.notices, BTreeSet::new());
+    assert_eq!(scenario.vouch, None);
+    let mut allowed = BTreeMap::new();
+    for input in &scenario.inputs {
+        let Input::Entry(entry) = input else { continue };
+        let vouched = BTreeSet::from([entry.head()]);
+        // The second history of this name has another state, so it always fails.
+        let count = RefCell::new(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            scenarios::check(&[scenario.name], |_| {
+                *count.borrow_mut() += 1;
+                (scenario.expected.clone(), vouched.clone())
+            });
+        }));
+        allowed.insert(entry.at.device, count.into_inner() > 1);
+    }
+    let expected = BTreeMap::from([(A.0, false), (B.0, false), (X.0, true)]);
+    assert_eq!(allowed, expected);
+}
+
+/// X:1 of a removed device and B:1 do not act. B has no need to vouch for its own entry.
+#[test]
+fn only_a_removed_device_needs_a_vouch() {
+    let scenario = scenarios::all()
+        .into_iter()
+        .find(|scenario| scenario.name == "waiting_entry_settles_nothing")
+        .unwrap();
+    assert_eq!(scenario.vouch, None);
+    let mut allowed = BTreeMap::new();
+    for input in &scenario.inputs {
+        let Input::Entry(entry) = input else { continue };
+        let vouched = BTreeSet::from([entry.head()]);
+        // The second history of this name has another state, so it always fails.
+        let count = RefCell::new(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            scenarios::check(&[scenario.name], |_| {
+                *count.borrow_mut() += 1;
+                (scenario.expected.clone(), vouched.clone())
+            });
+        }));
+        allowed.insert(entry.at.device, count.into_inner() > 1);
+    }
+    let expected = BTreeMap::from([(A.0, false), (B.0, false), (X.0, true)]);
+    assert_eq!(allowed, expected);
 }
 
 /// Both histories of a scenario are checked under its name.
