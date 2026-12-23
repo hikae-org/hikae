@@ -5,6 +5,7 @@ use std::fmt;
 use aws_lc_rs::signature::{
     ED25519, Ed25519KeyPair, KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
 };
+use wire::DeviceId;
 use x_wing::{DecapsulationKeyRejectNonContrib, Decapsulator, KeyExport};
 use zeroize::ZeroizeOnDrop;
 
@@ -68,6 +69,11 @@ impl DeviceSecret {
         }
     }
 
+    /// The name of this device in entries.
+    pub fn id(&self) -> DeviceId {
+        DeviceId(fixed(self.ed25519_pair().public_key().as_ref()))
+    }
+
     /// Signs `msg` for one purpose, named by `context`.
     ///
     /// ML-DSA mixes in random bytes from the generator of the library, not from
@@ -99,6 +105,13 @@ impl DeviceSecret {
 
     pub(crate) fn xwing_key(&self) -> DecapsulationKeyRejectNonContrib {
         self.xwing.into()
+    }
+}
+
+impl DevicePublic {
+    /// The name of this device in entries.
+    pub fn id(&self) -> DeviceId {
+        DeviceId(self.ed25519)
     }
 }
 
@@ -272,6 +285,27 @@ mod tests {
         UnparsedPublicKey::new(&ML_DSA_65, &pk.mldsa65)
             .verify(b"\0\0\0\x0amembershipadd a device", &signature.mldsa65)
             .unwrap();
+    }
+
+    /// RFC 8032 allows two ways to check a signature, and devices that use different
+    /// ones would disagree about an entry. The second signature here was made from the
+    /// first by adding a point of order 8 to R, with a separate implementation. Only the
+    /// check that multiplies by the cofactor accepts it.
+    #[test]
+    fn ed25519_check_does_not_use_the_cofactor() {
+        let key: [u8; 32] =
+            unhex("197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61");
+        let good: [u8; 64] = unhex(
+            "7767a3242dc9b58bbc68488c1265cc6cc5f26c6f3c88a5d55e901b0734dca572\
+             8707bb80ec471ba78f1b96e34c4a7ff6fb61d4e349f747bce9985a3f781e6500",
+        );
+        let moved: [u8; 64] = unhex(
+            "6a84d583f06569edb3f5ed77df65544b27d6948b4f0b2cb76f33dd8413b20719\
+             d087b13d24f7d24bb4d0561e129437b452fd1c0f2def72e725307e6bf2f3a300",
+        );
+        let key = UnparsedPublicKey::new(&ED25519, &key);
+        assert!(key.verify(b"cofactor", &good).is_ok());
+        assert!(key.verify(b"cofactor", &moved).is_err());
     }
 
     #[test]

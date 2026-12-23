@@ -22,7 +22,10 @@
 //!
 //! The bytes of a segment are its rows one after another. A segment is stored
 //! and sent like any other chunk: its ID is the chunk ID of these bytes, and its
-//! length is counted in bytes.
+//! length is counted in bytes. The manifest also tells the size of the file, which is
+//! the sum of the lengths in all rows.
+//!
+//! `wire` refuses a list of segments with lengths that this rule never gives.
 //!
 //! # Root
 //!
@@ -30,16 +33,18 @@
 //! and 1 for segmented, followed by the rows of the file or by the rows of its
 //! segments. Rows have a fixed size, so no two manifests have the same root. The
 //! root of an empty file is a single zero byte.
+//!
+//! The size of the file is not in the root, because the segments fix it. Until they are
+//! loaded, a manifest from another device can claim a wrong size and still have the same
+//! content ID as the right one.
 
 use crypto::ChunkIdKey;
 use wire::Hash32;
+use wire::limits::{MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES};
 use wire::ops::{ChunkRef, Manifest};
 
 use crate::INLINE_MANIFEST_ROWS;
 
-const ROW_BYTES: usize = 36;
-const MIN_SEGMENT_ROWS: usize = 64;
-const MAX_SEGMENT_ROWS: usize = 1024;
 const INLINE: u8 = 0;
 const SEGMENTED: u8 = 1;
 
@@ -49,6 +54,7 @@ pub fn build_manifest(chunks: Vec<ChunkRef>, key: &ChunkIdKey) -> (Manifest, Vec
     if chunks.len() <= INLINE_MANIFEST_ROWS {
         return (Manifest::Inline(chunks), Vec::new());
     }
+    let size = chunks.iter().map(|chunk| u64::from(chunk.len)).sum();
     let mut segments = Vec::new();
     let mut rest = &chunks[..];
     while !rest.is_empty() {
@@ -60,10 +66,14 @@ pub fn build_manifest(chunks: Vec<ChunkRef>, key: &ChunkIdKey) -> (Manifest, Vec
         .iter()
         .map(|bytes| ChunkRef {
             id: crypto::chunk_id(key, bytes),
-            len: bytes.len() as u32, // at most MAX_SEGMENT_ROWS * ROW_BYTES
+            len: bytes.len() as u32, // at most MAX_SEGMENT_ROWS * SEGMENT_ROW_BYTES
         })
         .collect();
-    (Manifest::Segmented(refs), segments)
+    let manifest = Manifest::Segmented {
+        segments: refs,
+        size,
+    };
+    (manifest, segments)
 }
 
 fn first_segment_rows(rows: &[ChunkRef]) -> usize {
@@ -79,13 +89,13 @@ fn first_segment_rows(rows: &[ChunkRef]) -> usize {
 pub fn content_id(m: &Manifest, key: &ChunkIdKey) -> Hash32 {
     let (form, rows) = match m {
         Manifest::Inline(chunks) => (INLINE, chunks),
-        Manifest::Segmented(segments) => (SEGMENTED, segments),
+        Manifest::Segmented { segments, .. } => (SEGMENTED, segments),
     };
     crypto::content_id(key, &[&[form], &encode(rows)[..]].concat())
 }
 
 fn encode(rows: &[ChunkRef]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(rows.len() * ROW_BYTES);
+    let mut bytes = Vec::with_capacity(rows.len() * SEGMENT_ROW_BYTES);
     for row in rows {
         bytes.extend_from_slice(&row.id.0);
         bytes.extend_from_slice(&row.len.to_le_bytes());

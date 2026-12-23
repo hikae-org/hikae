@@ -87,7 +87,7 @@
       "name": "empty",
       "data": [],
       "chunks": [],
-      "content_id": "b3d92bc0d702093ae5ac9f4283ca2543cb174604c5e1252c1311032d3dd75a85"
+      "content_id": "be87c53aa9680892de8e331421ae44d9319b29e88a1e4af817527b62634f62ee"
     },
     {
       "name": "one byte",
@@ -97,7 +97,7 @@
       "chunks": [
         { "id": "538b8f2a2b1a04a5d427e97de10674bb33364a790dc6452700a72cdcd695299d", "len": 1 }
       ],
-      "content_id": "c40078d050d4b3c13813698a1bc5747dbb8d16e3a0725c6e0e1d33214fc0726e"
+      "content_id": "82f027e3dcdd37702b50daa048c258515764edd839f31887758cdd1f3223a16d"
     },
     {
       "name": "one byte below the minimum",
@@ -107,7 +107,7 @@
       "chunks": [
         { "id": "f5b61814b02818a1bf44f1c8c18263ad254a020da676b2f4b8c0d4fcccdc6811", "len": 262143 }
       ],
-      "content_id": "265ed35b261f86de7da57ee60cec9595d578216f18e3f9e8aa9668453917ec31"
+      "content_id": "e984a695c9e74f056b2b1d8e15c15949ff4b055a1b2407f0c9f2931ea6775eb0"
     },
     {
       "name": "exactly the minimum",
@@ -117,7 +117,7 @@
       "chunks": [
         { "id": "cf216d0b40f51d5db0817d635d59439cdfc20bc7ca02e0c7e63ddd56204087ad", "len": 262144 }
       ],
-      "content_id": "d065100513f6982b1fe50e87f882960203585eee5b298d2c713b0f4f8a577cda"
+      "content_id": "9cf774ef068d05a05941a545eb4e18ca4d07b23292601d3e2747abeed387f56d"
     },
     {
       "name": "one byte over the minimum",
@@ -127,7 +127,7 @@
       "chunks": [
         { "id": "c9cdb0b9d4c2d858da9fbc3624ca213cc5e429d30507e83ae51a4fd9bab8fb03", "len": 262145 }
       ],
-      "content_id": "c9a9a62aeb45c550d2888275d4ec505cd331e1f43e1e16ee45a68ba51f4ae8b7"
+      "content_id": "8591ca51ed84c5ead60d0e56aa9d7a3c1dcc166d0692e7243c15c92ac5fd4e5c"
     },
     {
       "name": "exactly the maximum without a cut point",
@@ -137,7 +137,7 @@
       "chunks": [
         { "id": "203ea15bc37441c8c5a4e26db9199276d7d18855381c29d26c6036e849b2146c", "len": 4194304 }
       ],
-      "content_id": "97a46dd8d26bcefda4358b5dbd9609454719da310c00384e204286017ba47a41"
+      "content_id": "1d99da57faa83ca09331b6267679704356d47fa1e90366c9f135e9c077ab77b9"
     },
     {
       "name": "one byte over the maximum without a cut point",
@@ -148,7 +148,7 @@
         { "id": "203ea15bc37441c8c5a4e26db9199276d7d18855381c29d26c6036e849b2146c", "len": 4194304 },
         { "id": "d08b45c6b127ee94f3f8527a0b82a5f80be1695a0eaec6022e772c0eb95a7e8b", "len": 1 }
       ],
-      "content_id": "cd43c3166aad6b8c25db4301351eb7fdacfbfaee3ab18c5d96466506a9e4eec9"
+      "content_id": "9ec039257916e240178576992e5f19afe3d15d99afc850a11cb2880c3b3d7788"
     },
     {
       "name": "random",
@@ -169,7 +169,7 @@
         { "id": "038d40cf3eca54be6394268a70bcfeaa40f0646426cb226a349a5433a69dc049", "len": 1895610 },
         { "id": "a52425d220268880f6ba00214c4a2c96b041eb8e1d5af3770e14e08cb0dabbf7", "len": 1023147 }
       ],
-      "content_id": "940d3d5945112512d8676b9ecce066a0bda1809bf9834b3d1274c1b5e2160210"
+      "content_id": "33fc79f5154709b0bc1897446575140ad758b986d19a7f46bcb91e2fcd369b04"
     },
     {
       "name": "random after an inserted byte",
@@ -191,7 +191,7 @@
         { "id": "038d40cf3eca54be6394268a70bcfeaa40f0646426cb226a349a5433a69dc049", "len": 1895610 },
         { "id": "a52425d220268880f6ba00214c4a2c96b041eb8e1d5af3770e14e08cb0dabbf7", "len": 1023147 }
       ],
-      "content_id": "ad2eef7b787af2912e4c6b0321954a3ca8cbe59ecb6701292bc1bfbe2872a0b0"
+      "content_id": "3b9b6969372b9f4ee20da4dc6a479fb5098ec78ad07aae0f5573b6391803f47d"
     },
     {
       "name": "cut before an even last byte",
@@ -202,7 +202,7 @@
         { "id": "b688586b97d8394013a95eeea4deeaec1ae25738803e04c630fd6491e1462c80", "len": 1261617 },
         { "id": "44f419bdabc7bcb0a37d22a18fd8cc118f759eed53a8b4b009014697a88c534c", "len": 1 }
       ],
-      "content_id": "5c024ef4b35af92761449d3e5539cf04c53eddced41398fd3a21040863543c5b"
+      "content_id": "050e2fe3a18928c46dbece30c3e378ce5c068a1b6692c445b80a2e1b54e842f6"
     },
     {
       "name": "no cut before an odd last byte",
@@ -213,7 +213,7 @@
       "chunks": [
         { "id": "f81e08886ebe11175ae8233b6d00d9f0817d0421b9ba4ba689ba0dc69fe9e986", "len": 1261619 }
       ],
-      "content_id": "051bc81789700588d62a85c122f77310b57acbc3b2618316da71c458e582e256"
+      "content_id": "9509c60dbd4e24a5f1b4018622e2e4f2feb187fd8c4b2c59731f94bfc8570e1a"
     },
     {
       "name": "match just below the minimum",
@@ -224,7 +224,7 @@
       "chunks": [
         { "id": "4829b529e736465763d8f01fe9b0e0d26543c3826fc8db587e517eeae7013b1c", "len": 362143 }
       ],
-      "content_id": "c30f824a43ed1a116dfcc6475196448b74d173048a70b9f4242925a945a16d17"
+      "content_id": "d1b4832cbe4063563fd8f64c453f5fa699601237cc318483247d10daf513ef4c"
     },
     {
       "name": "match too close to the minimum for the hash",
@@ -235,7 +235,7 @@
       "chunks": [
         { "id": "e1168ee1d024f01d21ed4bffb02ae1d434a72ee840bb4d9a2f825de10be0ef87", "len": 362164 }
       ],
-      "content_id": "8c22feaa57e83b57c93cfb1e86c48c80c3f2fc3b56c692c3171331ac778b9386"
+      "content_id": "806909faeb413b0afd009656fb944483c16336ecbc3788f2de43dfa233e888cd"
     },
     {
       "name": "match as early as the hash allows",
@@ -247,7 +247,7 @@
         { "id": "3ec8f8e10e68435cd30c01d93b74ff5fdcefae1411118dc3879938aa70b10dfe", "len": 262191 },
         { "id": "08763f433b9bc7101141c4433013190c3ca6d16beab8839b0e067b206bf9f192", "len": 100000 }
       ],
-      "content_id": "08a14723ff4a9602e03454274e9654e8546c62770e5ed8b6af7d73473db81aab"
+      "content_id": "8676dc6f1c86af3e0a32e931197457ec607ddcc3c75ae9ea07d03f549475d15f"
     },
     {
       "name": "match one byte too early for the hash",
@@ -258,7 +258,7 @@
       "chunks": [
         { "id": "b699b3f754e8c29981ec99f020b0169b31cca597ba5f143c9c4ac14fee20a87f", "len": 362190 }
       ],
-      "content_id": "5a9a70a25f521dae784328ab99baa01aacce754a0734dbead120cbd46394607b"
+      "content_id": "156348d30f30f7c2e16e0c8764e23ac287ef59d70eee79b1722ac71dc2b4613d"
     },
     {
       "name": "match in the first bytes after the minimum",
@@ -270,7 +270,7 @@
         { "id": "097c842b020599a8ed7ebd9042f7e2eea7b72beecee73ae4693f67f6f4b47487", "len": 262187 },
         { "id": "08763f433b9bc7101141c4433013190c3ca6d16beab8839b0e067b206bf9f192", "len": 100000 }
       ],
-      "content_id": "6c43a339c28d6bb1da703a0bbd6afdebd64c2c6178611a852446ad849511161c"
+      "content_id": "a81f06838c28a79a61e354655b2f5bf6437d90bdbe1e160f6f61e0c7071c073e"
     },
     {
       "name": "loose match just below the average",
@@ -282,7 +282,7 @@
         { "id": "21cba9490ba46999170f784372573a9145cef11c9a7f5b0310b1feb94592b471", "len": 1113161 },
         { "id": "303f79cf5bae6e69367d2f000749ff0551a67584700f5a0e5e2d819ed3170cae", "len": 35414 }
       ],
-      "content_id": "37cbf32f0caaa2204120846b62b6197c9a529a03d8ad8582449ec367f4e61681"
+      "content_id": "42a61e29ea712e2ab57c802ea2041b8ba49fb75b7ff7d99612271fa187c79d9e"
     },
     {
       "name": "loose match at the average",
@@ -294,7 +294,7 @@
         { "id": "bd0aef85f8e6dab81480f47be799f0f692b1c3f3067084497c17edacbc2a260b", "len": 1048576 },
         { "id": "44adab9ce1ba9accb35ad09577d76e3360dc8f60f477d445e960712e68d9bc26", "len": 100000 }
       ],
-      "content_id": "0ded8ea1a5c1f4cf17c2cd923789a98fd5a5720f6ddb0dc2f1395880700472f0"
+      "content_id": "1f74acd594cc40e2c3eb86aee2ef0abc405abd246dfb653c48f2913a949c2bde"
     },
     {
       "name": "match at the last byte of the window",
@@ -306,7 +306,7 @@
         { "id": "ad3f98cfad6ba239829a11ddb1b74b7b0f11f6066a549dc1b2f9eca2a73ed937", "len": 4194303 },
         { "id": "44adab9ce1ba9accb35ad09577d76e3360dc8f60f477d445e960712e68d9bc26", "len": 100000 }
       ],
-      "content_id": "10dcc134ea6303d4e5ec43e41a364b9f2ff3e37739f82faaca5c7f683fb77198"
+      "content_id": "1f69454e63f0860c66c9e20e65b0dbf9e42e18540331d9156da7c220723c0d20"
     },
     {
       "name": "repeats between random parts",
@@ -323,7 +323,7 @@
         { "id": "9f6936a88008eb91e9d8b6338626b0b60b31c9809a25fb64e2b02c46927cdfa4", "len": 563806 },
         { "id": "0bcfde0b9e466d70260d9b241d512b4d7658e150479de4af0eeb5fc9dc36c55e", "len": 1083934 }
       ],
-      "content_id": "34b26ac16988459c0beb9772c9cbc5fe800da9505e333c019f3387ba3c5077e1"
+      "content_id": "8e42192d43d87bdffcae3d26d4698a8f1b77fed966116fceec49b2382771269e"
     }
   ],
   "manifests": [
@@ -331,7 +331,7 @@
       "name": "longest inline",
       "rows": { "random": 5, "count": 1024 },
       "segments": null,
-      "content_id": "3afc89468d200357070a5867fd710ab257a71c90e439c76498e1e94391057589"
+      "content_id": "6fa226d66ccf003f8052b3a49720c343707835d48890fd13d200fd8879f50b15"
     },
     {
       "name": "shortest segmented",
@@ -343,7 +343,7 @@
         { "id": "69558f8405e7aa4a51ab2c6400223e2dd3e6648cd10a05ef13e2cfeb46b4df2c", "len": 6912 },
         { "id": "67d33f52041e630276d8a77886be47e1244026201586104630d3883044bd1860", "len": 4968 }
       ],
-      "content_id": "4a847e99f000f9b520a1821c39513f0641df4dadbfbf46618551550927391c26"
+      "content_id": "22f839a02753f07161880805b5a86322d552e4f4655999f48149492909589a3d"
     },
     {
       "name": "many segments",
@@ -363,7 +363,7 @@
         { "id": "2ac9c01fe23eb3041fc5ff48a88ea13558d1f4ec5b5a14ec502969d72faef0f2", "len": 11196 },
         { "id": "4e353a310a047ac8b115400560b43509d978c3dfe668f376423194a6194d9269", "len": 3924 }
       ],
-      "content_id": "0fc2c6bff237acfea6c00843160007c9e50d23f5c735041226307528e3215e9c"
+      "content_id": "4e2ea7ec47b3bae8fd7cdb6a06741e401dd0899696ab3112bc699f0b2051d4df"
     },
     {
       "name": "segments cut by the row limit",
@@ -373,7 +373,7 @@
         { "id": "35ab3cdbf87a64cf3d568ba7d5ecf8ce79e230d50633c2b32f32c51774eafe69", "len": 36864 },
         { "id": "807dba2deb141b3fd3bb692fb2ad6c1dbc10550a3dd7a8599fb18f2743fe0d72", "len": 36 }
       ],
-      "content_id": "4d3adefd612c6c6a9a8641833bf98ca13278a85df405303647517281de743428"
+      "content_id": "eaec256cdec7a5b59c3b47f2bc1dab1ec88d331a7f8c9a79985cf6c387adef67"
     },
     {
       "name": "one repeated chunk",
@@ -398,7 +398,7 @@
         { "id": "788ed56dbbd602d97626fe7cce41c3a27859d2ebc3664b61a2806c06c0fb8dd8", "len": 2304 },
         { "id": "0cc9c47eb04c4531c2311b5ec87b5ae058b6c278efb08417d56c0df3defcfa11", "len": 432 }
       ],
-      "content_id": "531062105bd741368676ad88f94197edb33d8930222b36445ff1dcf7fa3f6cf7"
+      "content_id": "7b26adbc158bc9b7fbfaa8d583e7978591aebf26ab3e0932cb03838211c2b00e"
     }
   ]
 }

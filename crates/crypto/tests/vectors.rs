@@ -1,0 +1,439 @@
+//! The frozen format of entries. The vectors were computed without this repository, and
+//! their file says how.
+
+mod common;
+
+use std::sync::LazyLock;
+
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+use common::Device;
+use hikae_crypto::*;
+use serde_json::Value;
+use wire::*;
+
+static FILE: LazyLock<Value> = LazyLock::new(|| {
+    let text = include_str!("../../../testdata/vectors/entries-v1.json");
+    serde_json::from_str(text).unwrap()
+});
+
+fn text(value: &Value) -> &str {
+    value.as_str().expect("a string")
+}
+
+fn number(value: &Value) -> u64 {
+    value.as_u64().expect("a number")
+}
+
+fn list(name: &str) -> &'static [Value] {
+    FILE[name].as_array().expect("an array")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(value: &Value) -> Vec<u8> {
+    from_hex(text(value))
+}
+
+fn from_hex(text: &str) -> Vec<u8> {
+    assert!(text.len().is_multiple_of(2));
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+fn array<const N: usize>(value: &Value) -> [u8; N] {
+    unhex(value).try_into().expect("the right length")
+}
+
+fn device(name: &str) -> Device {
+    let device = &FILE[name];
+    let not_used = vec![0; 32];
+    let seeds = [
+        unhex(&device["ed25519_seed"]),
+        unhex(&device["mldsa65_seed"]),
+        not_used,
+    ];
+    let made = Device::from_seeds(seeds.concat());
+    assert_eq!(hex(&made.public.ed25519), text(&device["id"]));
+    assert_eq!(hex(&made.public.mldsa65), text(&device["mldsa65"]));
+    made
+}
+
+/// The device named in every header.
+static AUTHOR: LazyLock<Device> = LazyLock::new(|| device("device"));
+
+fn folder() -> FolderId {
+    FolderId(array(&FILE["folder"]))
+}
+
+/// The epoch of a vector.
+fn epoch(vector: &Value) -> (u32, &'static Value) {
+    let epoch = list("epochs")
+        .iter()
+        .find(|epoch| epoch["number"] == vector["epoch"])
+        .unwrap();
+    (number(&epoch["number"]).try_into().unwrap(), epoch)
+}
+
+fn header(vector: &Value) -> EntryHeader {
+    let (number_of_epoch, epoch) = epoch(vector);
+    EntryHeader {
+        suite: 1,
+        folder: folder(),
+        entry: EntryRef {
+            device: AUTHOR.public.id(),
+            incarnation: u64::from_str_radix(text(&vector["incarnation"]), 16).unwrap(),
+            seq: number(&vector["seq"]),
+        },
+        prev_hash: Hash32(array(&vector["prev_hash"])),
+        epoch: EpochId {
+            number: number_of_epoch,
+            hash: Hash32(array(&epoch["hash"])),
+        },
+    }
+}
+
+fn key(vector: &Value) -> FolderKey {
+    let (number, epoch) = epoch(vector);
+    let secret = EpochSecret::from_bytes(Zeroizing::new(array(&epoch["secret"])));
+    assert_eq!(epoch_id(number, &secret), header(vector).epoch);
+    folder_key(number, &secret, &folder())
+}
+
+fn body_bytes(vector: &Value) -> Vec<u8> {
+    let parts = vector["body"].as_array().unwrap();
+    parts
+        .iter()
+        .flat_map(|part| unhex(&part["hex"]).repeat(number(&part["times"]) as usize))
+        .collect()
+}
+
+/// The entry as the file describes it, without the functions that seal entries.
+fn assembled(vector: &Value) -> RawEntry {
+    let header_bytes = unhex(&vector["header"]);
+    assert_eq!(header_bytes, encode_header(&header(vector)));
+    let zeros = vec![0; number(&vector["zeros"]) as usize];
+    let plain = [body_bytes(vector), unhex(&vector["marker"]), zeros].concat();
+    let folder_key: [u8; 32] = array(&epoch(vector).1["folder_key"]);
+    let nonce: [u8; 24] = array(&vector["nonce"]);
+    let aad = match vector.get("associated_data") {
+        Some(other) => unhex(other),
+        None => header_bytes.clone(),
+    };
+    let payload = Payload {
+        msg: &plain,
+        aad: &aad,
+    };
+    let ciphertext = XChaCha20Poly1305::new(&folder_key.into())
+        .encrypt(&nonce.into(), payload)
+        .unwrap();
+    let tag = &ciphertext[ciphertext.len() - 16..];
+    assert_eq!(hex(tag), text(&vector["tag"]));
+    let raw = RawEntry {
+        header_bytes,
+        nonce,
+        ciphertext,
+        ed25519: array(&vector["ed25519"]),
+        mldsa65: array(&vector["mldsa65"]),
+    };
+    assert_eq!(hex(&entry_hash(&raw).0), text(&vector["hash"]));
+    assert_eq!(encode_raw(&raw).len() as u64, number(&vector["size"]));
+    raw
+}
+
+/// The words of the file for an error.
+fn wire_error(error: WireError) -> String {
+    match error {
+        WireError::OverLimit { what, .. } => format!("over limit: {what}"),
+        WireError::Malformed => "malformed".into(),
+        WireError::UnknownOp => "unknown operation".into(),
+        WireError::UnknownField(number) => format!("unknown field: {number}"),
+        WireError::MissingField(name) => format!("missing: {name}"),
+        WireError::DuplicateField(name) => format!("repeated field: {name}"),
+        WireError::DuplicateItem(name) => format!("repeated item: {name}"),
+        WireError::BadValue(name) => format!("bad value: {name}"),
+        WireError::BadName => "bad name".into(),
+        WireError::NotCanonical => "not canonical".into(),
+        other => panic!("no words for {other:?}"),
+    }
+}
+
+fn crypto_error(error: CryptoError) -> String {
+    match error {
+        CryptoError::Header(error) | CryptoError::Body(error) => wire_error(error),
+        CryptoError::UnknownSuite(_) => "unknown suite".into(),
+        CryptoError::Signature => "signature".into(),
+        CryptoError::Open => "decryption".into(),
+        CryptoError::Padding => "padding".into(),
+        other => panic!("no words for {other:?}"),
+    }
+}
+
+fn chain_error(error: ChainError) -> &'static str {
+    match error {
+        ChainError::EntrySize => "entry size",
+        ChainError::Gap => "gap",
+        ChainError::Fork => "fork",
+        ChainError::BadPrevHash => "previous hash",
+        ChainError::OlderEpoch => "older epoch",
+        other => panic!("no words for {other:?}"),
+    }
+}
+
+/// The body of the first vector: every operation, with every kind of node, manifest and
+/// version.
+fn every_operation() -> EntryBody {
+    let node = NodeId([1; 16]);
+    let parent = NodeId([2; 16]);
+    let storage_node = DeviceId([0x5a; 32]);
+    let pack_id = Hash32([0x9a; 32]);
+    let head = |incarnation, seq, hash| LogHead {
+        entry: EntryRef {
+            device: DeviceId([0xd2; 32]),
+            incarnation,
+            seq,
+        },
+        hash: Hash32([hash; 32]),
+    };
+    let here = |op| VersionId::SameEntry { op };
+    let other = |hash, op| VersionId::OtherEntry {
+        hash: Hash32([hash; 32]),
+        op,
+    };
+    let chunk = |id, len| ChunkRef {
+        id: Hash32([id; 32]),
+        len,
+    };
+    let create = |parent, name: &str, kind| Op::Create {
+        node,
+        parent,
+        name: name.into(),
+        kind,
+    };
+    let put = |base, manifest, secs, nanos, exec| Op::Put {
+        node,
+        base,
+        manifest,
+        mtime: Mtime { secs, nanos },
+        exec,
+    };
+    let segments = [(0x13, 1024), (0x14, 64), (0x14, 64), (0x15, 1)];
+    EntryBody {
+        deps: vec![head(1, 4, 0xe1), head(u64::MAX, u64::MAX, 0xe2)],
+        wall_time_ms: -1,
+        ops: vec![
+            create(NodeId::ROOT, "фото", NodeKind::Dir),
+            create(parent, "link", NodeKind::Symlink),
+            create(parent, "a.txt", NodeKind::File),
+            put(vec![], Manifest::Inline(vec![]), 0, 0, false),
+            put(
+                vec![other(0xb0, 0), other(0xb0, 999)],
+                Manifest::Inline(vec![chunk(0x11, 1), chunk(0x12, 4_194_304)]),
+                -1,
+                999_999_999,
+                true,
+            ),
+            put(
+                vec![here(4), other(0xb0, 4)],
+                Manifest::Segmented {
+                    segments: segments.map(|(id, rows)| chunk(id, rows * 36)).to_vec(),
+                    size: 1153 * 4_194_304,
+                },
+                1_700_000_000,
+                0,
+                false,
+            ),
+            Op::Move {
+                node,
+                parent: NodeId::ROOT,
+                name: "b.txt".into(),
+            },
+            Op::Delete {
+                node,
+                base: vec![other(0xb1, 2)],
+            },
+            Op::PackAdded {
+                storage_node,
+                pack_id,
+                chunks: vec![chunk(0x16, 20), chunk(0x17, 20)],
+            },
+            Op::PackRetired {
+                storage_node,
+                pack_id,
+            },
+            Op::Ack {
+                group: Hash32([0x6a; 32]),
+            },
+            Op::Pin {
+                node,
+                version: here(0),
+            },
+            Op::Pin {
+                node,
+                version: other(0xb0, 1),
+            },
+            Op::Unpin {
+                node,
+                pins: vec![here(11), other(0xb0, 0)],
+            },
+        ],
+    }
+}
+
+#[test]
+fn vectors_v1_stable() {
+    let vectors = list("entries");
+    assert_eq!(vectors.len(), 10);
+
+    let mut chain = ChainVerifier::default();
+    let mut sizes = vec![];
+    for (i, vector) in vectors.iter().enumerate() {
+        let name = text(&vector["name"]);
+        let body = decode_body(&body_bytes(vector)).unwrap();
+        assert_eq!(encode_body(&body), body_bytes(vector), "{name}");
+        if i == 0 {
+            assert_eq!(body, every_operation());
+        }
+        let nonce = array(&vector["nonce"]);
+        let key = key(vector);
+        let sealed = seal_entry(&key, &AUTHOR.secret, &header(vector), &body, nonce).unwrap();
+
+        // ML-DSA gives other bytes every time. Everything else is the same.
+        let expected = assembled(vector);
+        let RawEntry { mldsa65, .. } = expected;
+        assert!(
+            RawEntry {
+                mldsa65,
+                ..sealed.clone()
+            } == expected,
+            "{name}"
+        );
+        for raw in [sealed, expected] {
+            let received = decode_raw(&encode_raw(&raw)).unwrap().0;
+            let entry = verify_entry(&AUTHOR.public, received).unwrap();
+            assert_eq!(open_entry(&key, &entry).as_ref(), Ok(&body), "{name}");
+            let expected = if i + 1 < vectors.len() {
+                Ok(entry.hash())
+            } else {
+                Err(ChainError::Gap)
+            };
+            assert_eq!(chain.accept(&entry), expected, "{name}");
+        }
+        sizes.push(number(&vector["size"]));
+    }
+    sizes.sort();
+    sizes.dedup();
+    assert_eq!(sizes, [4096, 16384, 65536, 262144]);
+}
+
+#[test]
+fn rejected_entries_are_refused_at_their_step() {
+    let good: Vec<_> = list("entries").iter().map(assembled).collect();
+    let vectors = list("rejected_entries");
+    assert!(!vectors.is_empty());
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        let mut chain = ChainVerifier::default();
+        for raw in &good[..number(&vector["after"]) as usize] {
+            let entry = verify_entry(&AUTHOR.public, raw.clone()).unwrap();
+            chain.accept(&entry).unwrap();
+        }
+        let bytes = encode_raw(&assembled(vector));
+        let mut refused = || {
+            let raw = match decode_raw(&bytes) {
+                Ok((raw, _)) => raw,
+                Err(error) => return (1, wire_error(error)),
+            };
+            let entry = match verify_entry(&AUTHOR.public, raw) {
+                Ok(entry) => entry,
+                Err(error) => return (3, crypto_error(error)),
+            };
+            if let Err(error) = chain.accept(&entry) {
+                return (5, chain_error(error).into());
+            }
+            let error = open_entry(&key(vector), &entry).expect_err(name);
+            (7, crypto_error(error))
+        };
+        let expected = (number(&vector["step"]), text(&vector["error"]).to_owned());
+        assert_eq!(refused(), expected, "{name}");
+    }
+}
+
+/// So the entry is refused because of its author, not because of a broken signature.
+#[test]
+fn signatures_of_the_other_device_are_valid() {
+    let other = device("other_device");
+    let vector = &list("rejected_entries")[0];
+    assert_eq!(text(&vector["name"]), "signed by another device");
+    let signature = HybridSignature {
+        ed25519: array(&vector["ed25519"]),
+        mldsa65: array(&vector["mldsa65"]),
+    };
+    let context = "hikae 2026-12-23 v1-draft entry signature";
+    let hash = unhex(&vector["hash"]);
+    assert_eq!(verify(&other.public, context, &hash, &signature), Ok(()));
+}
+
+#[test]
+fn an_entry_has_one_encoding() {
+    let first = assembled(&list("entries")[0]);
+    let vectors = list("encodings");
+    let mut right = 0;
+    for vector in vectors {
+        let parts = vector["parts"].as_array().unwrap();
+        let bytes: Vec<u8> = parts
+            .iter()
+            .flat_map(|part| match text(part) {
+                "header" => first.header_bytes.clone(),
+                "nonce" => first.nonce.to_vec(),
+                "ciphertext" => first.ciphertext.clone(),
+                "ed25519" => first.ed25519.to_vec(),
+                "mldsa65" => first.mldsa65.to_vec(),
+                hex => from_hex(hex),
+            })
+            .collect();
+        let result = decode_raw(&bytes).map(|(raw, _)| raw);
+        let name = text(&vector["name"]);
+        if vector["error"].is_null() {
+            assert_eq!(result.as_ref(), Ok(&first), "{name}");
+            right += 1;
+        } else {
+            let error = wire_error(result.expect_err(name));
+            assert_eq!(error, text(&vector["error"]), "{name}");
+        }
+    }
+    assert_eq!(right, 1);
+    assert!(vectors.len() > 1);
+}
+
+#[test]
+fn rejected_headers_are_refused() {
+    let vectors = list("rejected_headers");
+    assert!(!vectors.is_empty());
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        let raw = RawEntry {
+            header_bytes: unhex(&vector["hex"]),
+            nonce: [0; 24],
+            ciphertext: vec![0],
+            ed25519: [0; 64],
+            mldsa65: [0; 3309],
+        };
+        let error = verify_entry(&AUTHOR.public, raw).expect_err(name);
+        assert_eq!(crypto_error(error), text(&vector["error"]), "{name}");
+    }
+}
+
+#[test]
+fn rejected_bodies_are_refused() {
+    let vectors = list("rejected_bodies");
+    assert!(!vectors.is_empty());
+    for vector in vectors {
+        let name = text(&vector["name"]);
+        let error = decode_body(&body_bytes(vector)).expect_err(name);
+        assert_eq!(wire_error(error), text(&vector["error"]), "{name}");
+    }
+}

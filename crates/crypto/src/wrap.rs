@@ -4,8 +4,8 @@
 //!
 //! 1. X-Wing gives `kem_ct` and a shared secret for the key of the recipient.
 //! 2. HKDF-SHA256 turns the shared secret into a 32-byte key. The salt is
-//!    `hikae 2026-12-22 v1 wrap key`. The info is the suite number as 2
-//!    big-endian bytes, `kem_ct` and the X-Wing public key of the recipient. All
+//!    the context string for the purpose `wrap key`. The info is the suite number as
+//!    2 big-endian bytes, `kem_ct` and the X-Wing public key of the recipient. All
 //!    three have a fixed length.
 //! 3. XChaCha20-Poly1305 seals the epoch secret with that key, a random nonce and
 //!    the associated data of the caller.
@@ -45,7 +45,7 @@ pub fn wrap_key(
     let key = wrapping_key(&shared, SUITE_V1, &kem_ct, &to.xwing);
     let mut nonce = [0; 24];
     rng.fill_bytes(&mut nonce);
-    let sealed = aead::seal_with(&key, &nonce, aad, &secret.0);
+    let sealed = aead::seal(&key, &nonce, aad, &secret.0);
     Ok(WrappedKey {
         suite: SUITE_V1,
         kem_ct,
@@ -65,7 +65,7 @@ impl DeviceSecret {
         let shared = decapsulate(&own, &w.kem_ct)?;
         let recipient = own.encapsulation_key().to_bytes().into();
         let key = wrapping_key(&shared, w.suite, &w.kem_ct, &recipient);
-        let plain = Zeroizing::new(aead::open_with(&key, &w.nonce, aad, &w.sealed)?);
+        let plain = Zeroizing::new(aead::open(&key, &w.nonce, aad, &w.sealed)?);
         let secret = plain.as_slice().try_into().expect("48 bytes without a tag");
         Ok(EpochSecret(secret))
     }
@@ -197,8 +197,8 @@ mod tests {
             kem_ct: field(vector, "ct"),
             nonce,
             sealed: unhex(
-                "9c1d181e74ddcae4bce7d0043a2e8ab47c6d9d4bf93f1c0c4a5cb6de4549cf66\
-                 9eaaaf24435cd766bd64e399f43192ce",
+                "5e849c57165d2c94b49fac3e7d45a893466fb6a3c80646ed9f8faca9b4942aa8\
+                 095bd913f6af76269a370f0c979dedf5",
             ),
         };
         assert_eq!(wrapped, expected);
@@ -266,7 +266,7 @@ mod tests {
             let shared = x_wing::DecapsulationKey::from(to.xwing).decapsulate(&bad.kem_ct.into());
             let shared = Zeroizing::new(shared.into());
             let key = wrapping_key(&shared, SUITE_V1, &bad.kem_ct, &pk);
-            let sealed = aead::seal_with(&key, &bad.nonce, AAD, &secret().0);
+            let sealed = aead::seal(&key, &bad.nonce, AAD, &secret().0);
             bad.sealed = sealed.try_into().unwrap();
             let result = to.unwrap_key(&bad, AAD).err();
             assert_eq!(result, Some(CryptoError::Open));

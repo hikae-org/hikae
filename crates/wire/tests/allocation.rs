@@ -3,7 +3,7 @@
 
 use std::alloc::System;
 
-use hikae_wire::limits::MAX_INLINE_MANIFEST_ROWS;
+use hikae_wire::limits::{MAX_INLINE_MANIFEST_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES};
 use hikae_wire::*;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -25,7 +25,6 @@ fn measure<T>(run: impl Fn() -> T) -> (T, usize) {
 
 fn body(ops: Vec<Op>) -> Vec<u8> {
     encode_body(&EntryBody {
-        lamport: 1,
         deps: vec![],
         wall_time_ms: 0,
         ops,
@@ -36,7 +35,6 @@ fn put(manifest: Manifest) -> Op {
     Op::Put {
         node: NodeId([1; 16]),
         base: vec![],
-        content_id: Hash32([2; 32]),
         manifest,
         mtime: Mtime { secs: 0, nanos: 0 },
         exec: false,
@@ -67,7 +65,7 @@ fn entry_of_size(size: usize) -> Vec<u8> {
         folder: FolderId([1; 16]),
         entry: EntryRef {
             device: DeviceId([2; 32]),
-            incarnation: 0,
+            incarnation: 1,
             seq: 1,
         },
         prev_hash: Hash32([0; 32]),
@@ -79,10 +77,12 @@ fn entry_of_size(size: usize) -> Vec<u8> {
     let mut raw = RawEntry {
         header_bytes: encode_header(&header),
         nonce: [5; 24],
-        ciphertext: vec![6; size - 200],
+        ciphertext: vec![6; size - 4000],
+        ed25519: [7; 64],
+        mldsa65: [8; 3309],
     };
     let missing = size - encode_raw(&raw).len();
-    raw.ciphertext.resize(size - 200 + missing, 6);
+    raw.ciphertext.resize(size - 4000 + missing, 6);
     let bytes = encode_raw(&raw);
     assert_eq!(bytes.len(), size);
     bytes
@@ -95,7 +95,7 @@ fn longest_header() -> Vec<u8> {
         folder: FolderId([0xff; 16]),
         entry: EntryRef {
             device: DeviceId([0xff; 32]),
-            incarnation: u32::MAX,
+            incarnation: u64::MAX,
             seq: u64::MAX,
         },
         prev_hash: Hash32([0xff; 32]),
@@ -146,8 +146,13 @@ fn limits_checked_before_allocation() {
         header_bytes: longest_header(),
         nonce: [0xff; 24],
         ciphertext: [&largest_body[..], &padding_marker, &tag].concat(),
+        ed25519: [0xff; 64],
+        mldsa65: [0xff; 3309],
     };
-    assert!(decode_raw(&encode_raw(&sealed)).is_ok());
+    let sealed = encode_raw(&sealed);
+    // 514 bytes are left for the zeros of the padding.
+    assert_eq!(sealed.len(), MAX_ENTRY_BYTES - 514);
+    assert!(decode_raw(&sealed).is_ok());
 
     let delete = Op::Delete {
         node: NodeId([1; 16]),
@@ -156,7 +161,7 @@ fn limits_checked_before_allocation() {
     assert!(decode_body(&body(vec![delete.clone(); MAX_OPS_PER_ENTRY])).is_ok());
     let too_many_ops = over("ops", MAX_OPS_PER_ENTRY);
     assert_rejected_for_free(&body(vec![delete; MAX_OPS_PER_ENTRY + 1]), too_many_ops);
-    // The smallest encoding of an operation is two bytes, so one body could hold 130560 of them.
+    // The smallest encoding of an operation is two bytes, so one body could hold 129024 of them.
     assert_rejected_for_free(&[0x22, 0].repeat(MAX_BODY_BYTES / 2), too_many_ops);
 
     let longest = put(Manifest::Inline(rows(MAX_INLINE_MANIFEST_ROWS)));
@@ -166,7 +171,16 @@ fn limits_checked_before_allocation() {
         &body(vec![too_long]),
         over("manifest rows", MAX_INLINE_MANIFEST_ROWS),
     );
-    let segmented = put(Manifest::Segmented(rows(MAX_INLINE_MANIFEST_ROWS + 1)));
+    // The limit is for rows inside the operation. There can be more segments.
+    let segment = ChunkRef {
+        id: Hash32([3; 32]),
+        len: (MIN_SEGMENT_ROWS * SEGMENT_ROW_BYTES) as u32,
+    };
+    let segments = vec![segment; MAX_INLINE_MANIFEST_ROWS + 1];
+    let segmented = put(Manifest::Segmented {
+        size: (segments.len() * MIN_SEGMENT_ROWS) as u64,
+        segments,
+    });
     assert!(decode_body(&body(vec![segmented])).is_ok());
 
     assert!(decode_body(&body(vec![create(MAX_NAME_BYTES)])).is_ok());
@@ -186,14 +200,16 @@ fn limits_checked_before_allocation() {
     let dep = |index: u32| {
         let mut device = [1; 32];
         device[..4].copy_from_slice(&index.to_le_bytes());
-        EntryRef {
-            device: DeviceId(device),
-            incarnation: 0,
-            seq: 1,
+        LogHead {
+            entry: EntryRef {
+                device: DeviceId(device),
+                incarnation: 1,
+                seq: 1,
+            },
+            hash: Hash32([2; 32]),
         }
     };
     let mut full = EntryBody {
-        lamport: 0,
         deps: vec![dep(0)],
         wall_time_ms: 0,
         ops: vec![],
@@ -213,6 +229,6 @@ fn limits_checked_before_allocation() {
 
     assert_rejected_for_free(
         &[0x12, 0].repeat(MAX_BODY_BYTES / 2),
-        WireError::MissingField("device"),
+        WireError::MissingField("entry"),
     );
 }

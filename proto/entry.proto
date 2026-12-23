@@ -1,61 +1,192 @@
 // Entries of a device log.
 //
-// Readers are stricter than protobuf requires, because devices that read one
-// entry differently would end up with different folders:
+// THE FORMAT IS A DRAFT. It will still change, and entries written now will not be
+// readable later.
 //
-// - An unknown field, operation or enum value is an error, never skipped.
-// - A singular field or a oneof that occurs twice is an error.
-// - A number that does not fit its field is an error, never truncated.
-// - IDs, hashes and nonces have exactly the stated length.
-// - A list of entries names each log at most once, whatever the sequence number.
-//   A log is a device with an incarnation. A list of versions names each version
-//   at most once. A repeat is an error.
+// Every device writes its own logs. A log belongs to one folder, one device and one
+// incarnation of that device. This file describes all that is needed to read an
+// entry: its bytes, its hash and signatures, its encryption and the order of checks.
 //
-// A field that is absent reads as zero unless it is marked "required".
+//
+// READING MESSAGES
+//
+// The bytes follow the protobuf encoding, but readers are stricter than protobuf
+// requires. Devices that read one entry differently would end up with different
+// folders, so all of the following are errors:
+//
+// - An unknown field, whatever its type, in any message. It is never skipped. An
+//   unknown field of Op is an unknown operation: the program has to be updated.
+// - A singular field or a oneof that occurs twice, even with the same value.
+// - A field with another wire type than its declaration has. The format uses types 0
+//   (varint), 1 (fixed64, 8 bytes, little-endian) and 2 (bytes with a length).
+// - Field number 0, a field key above 32 bits, a wire type 3, 4, 6 or 7, a length
+//   beyond the end of the message.
+// - A varint of more than 10 bytes or with a value above 64 bits.
+// - A number outside the range stated for the field. It is never cut to fit. A bool
+//   is 0 or 1, and an enum has one of the listed values.
+// - Bytes of another length than stated.
+// - A list that names an item twice, where the list says "at most once".
+//
+// These are allowed, except in Entry, whose encoding is unique:
+//
+// - Fields in any order. Only the order within one list matters.
+// - A varint, a key or a length that takes more bytes than it needs.
+//
+// A number that is absent reads as zero, and a zero that is written means the same as
+// an absent number. A list that is absent is empty. "Required" means:
+//
+// - for a number, that it is present and not zero;
+// - for bytes, a string or a message, that it is present. The value may be all zeros,
+//   and a message may be empty if none of its own fields is required.
+//
+// An int64 is a varint of the 64-bit two's complement, so a negative one takes 10
+// bytes. If an entry breaks several rules, any of the errors may be reported.
+//
+//
+// NOTATION
+//
+// - a || b is a followed by b. BE32(n) is n as 4 bytes, the highest byte first.
+// - context(p) is the ASCII text "hikae 2026-12-23 v1-draft " followed by the purpose
+//   p, without quotes and without a zero byte at the end.
+// - derive_key(c, m) is BLAKE3 in its derive_key mode with the context c and the key
+//   material m, 32 bytes of output.
+//
+//
+// ALGORITHMS OF SUITE 1
+//
+// Secret of an epoch: 32 random bytes shared by the devices of the group. Epochs are
+// numbered from 1.
+//
+//   epoch hash = derive_key(context("epoch hash"), BE32(epoch number) || epoch secret)
+//   folder key = derive_key(context("folder key"), epoch secret || folder ID)
+//
+// Hash of an entry. It covers the fields 1, 2 and 3 of Entry with their keys and
+// lengths, exactly as they lie at the beginning of the encoded entry. The signatures
+// are not part of it, because signing the same entry again gives other bytes.
+//
+//   entry hash = derive_key(context("entry hash"), encoded fields 1 to 3)
+//
+// Signatures of an entry. Both algorithms sign the same message:
+//
+//   c = context("entry signature")
+//   message = BE32(length of c in bytes) || c || entry hash
+//
+// - ed25519 is Ed25519 as in RFC 8032, without a prehash. The public key is the device
+//   ID in the header. RFC 8032 allows two ways to check a signature. Use the one
+//   without the cofactor: S has to be below the order of the group, and the encoding of
+//   [S]B - [k]A has to be equal to R byte for byte.
+// - mldsa65 is ML-DSA-65 as in FIPS 204, without a prehash and with an empty context
+//   parameter. The public key comes from the list of devices of the group.
+//
+// An entry is authentic only if both signatures are valid. A reader refuses a weak
+// key: an Ed25519 key whose y is not below 2^255 - 19 or that is one of the points of
+// small order, and an ML-DSA-65 key whose bytes after the first 32 are all zero.
+//
+// Encryption. The cipher is XChaCha20-Poly1305 with the folder key, the nonce of the
+// entry and the bytes of the header field, exactly as received, as associated data.
+// The ciphertext field is the encrypted plaintext followed by the 16-byte tag.
+//
+//   plaintext = encoded EntryBody || 0x80 || zero bytes
+//
+// There are as many zero bytes, possibly none, as it takes to make the whole encoded
+// Entry exactly 4096, 16384, 65536 or 262144 bytes long, with the signatures. The
+// author takes the smallest of these sizes that fits. A reader accepts a larger one,
+// but no other size. To find the body, drop the zero bytes at the end and then one
+// byte 0x80. A plaintext that has something else there is an error.
+//
+//
+// ORDER OF CHECKS
+//
+//  1. Read Entry and EntryHeader, and check that the suite is known.
+//  2. Find the public keys of the author, which is the device in the header. If the
+//     author is not known yet, keep the entry and wait.
+//  3. Check both signatures.
+//  4. Check that entries of this author still count. After a device is removed, its
+//     entries count only up to the last one named in the record about the removal.
+//  5. Check the size of the entry and its place in the log:
+//     - The number is one more than that of the last entry accepted in this log. The
+//       first entry has the number 1.
+//     - prev_hash is the hash of that last entry, or 32 zero bytes in the first entry.
+//     - The epoch is not lower than the one of that last entry. Epochs are compared by
+//       number and then by hash, byte by byte from the first.
+//     An entry with the number and the hash of an accepted one is a repeat and changes
+//     nothing. Another hash under the same number is a fork, which is an error. If
+//     entries in between are missing, keep the entry and wait for them.
+//  6. Find the epoch secret whose number and epoch hash are the ones in the header. If
+//     it is not known yet, keep the entry and wait.
+//  7. Decrypt, remove the padding, read EntryBody, and check that `deps` does not name
+//     the log of the entry itself.
+//
+// A blind node stores entries without keys, so it stops after step 5.
+//
+// The order matters. An error in steps 1 to 3 says nothing about the device in the
+// header, because anyone can write any bytes. Such an entry is dropped. After step 3
+// an error is the fault of the author. If its entries count, the folder has to stop
+// and tell the user: skipping the entry would make devices disagree. If they do not,
+// nothing in the body may stop the folder, not even an unknown operation.
 syntax = "proto3";
 
 package hikae.entry.v1;
 
 // An entry as it is stored and sent, at most 256 KiB.
 //
-// Its encoding is unique: all three fields are present, in this order, with
-// shortest-form lengths. The entry hash covers these bytes.
+// Its encoding is unique: all five fields are present, in this order, and every key
+// and length is as short as possible. An encoded header has its own bytes inside the
+// field `header`, and there the general rules apply.
 message Entry {
   // An encoded EntryHeader. It is kept as bytes because it is authenticated and
   // hashed exactly as received: protobuf does not promise a stable encoding.
   bytes header = 1;
-  bytes nonce = 2; // 24 bytes
-  bytes ciphertext = 3;
+  bytes nonce = 2; // 24 random bytes, new for every entry
+  bytes ciphertext = 3; // not empty
+  bytes ed25519 = 4; // 64 bytes
+  bytes mldsa65 = 5; // 3309 bytes
 }
 
 // Readable without keys, authenticated together with the ciphertext.
 message EntryHeader {
-  uint32 suite = 1; // algorithm suite, at most 65535, required
+  uint32 suite = 1; // algorithm suite, 1 to 65535, required
   bytes folder = 2; // 16 bytes, required
-  EntryRef entry = 3; // required
+  EntryRef entry = 3; // the number of this entry in its log, required
   bytes prev_hash = 4; // hash of the previous entry of this log, 32 bytes, required
-  Epoch epoch = 5; // required
+  Epoch epoch = 5; // the epoch of the folder key, required
 }
 
+// The place of an entry. The device and the incarnation name a log of the folder.
 message EntryRef {
-  bytes device = 1; // 32 bytes, required
-  uint32 incarnation = 2;
-  uint64 seq = 3; // starts at 1, required
+  bytes device = 1; // the Ed25519 public key of the author, 32 bytes, required
+  // A random number. A device takes a new one when it starts a new log, for example
+  // after it is restored from a backup. Required.
+  fixed64 incarnation = 2;
+  uint64 seq = 3; // counted from 1, required
 }
 
 message Epoch {
-  uint32 number = 1;
-  bytes hash = 2; // 32 bytes, required
+  uint32 number = 1; // counted from 1, required
+  bytes hash = 2; // epoch hash, 32 bytes, required
 }
 
-// The plaintext of an entry, at most 255 KiB.
+// The content of an entry before padding and encryption, at most 252 KiB.
 message EntryBody {
-  uint64 lamport = 1;
-  repeated EntryRef deps = 2; // each log at most once
+  // An earlier draft had a logical time here. Every device now computes it.
+  reserved 1;
+  // Entries of other logs that the author had seen: the last one of each log that has
+  // moved on since the previous entry of the author. Each log at most once, whatever
+  // the number and the hash. The log of this entry is not allowed.
+  repeated LogHead deps = 2;
   int64 wall_time_ms = 3; // milliseconds since the Unix epoch, for display only
-  repeated Op ops = 4; // at most 1000
+  repeated Op ops = 4; // at most 1000, applied in this order
 }
 
+// An entry of a log and, through the hashes, all entries before it.
+message LogHead {
+  EntryRef entry = 1; // required
+  bytes hash = 2; // hash of this entry, 32 bytes, required
+}
+
+// Every `node` is an ID of 16 random bytes. 16 zero bytes stand for the root of the
+// folder. The root can only be a `parent`: an operation whose `node` is the root is an
+// error.
 message Op {
   // Required.
   oneof kind {
@@ -67,14 +198,15 @@ message Op {
     PackRetired pack_retired = 6;
     Ack ack = 7;
     Pin pin = 8;
+    Unpin unpin = 9;
   }
 }
 
-// Names are 1 to 1024 bytes of UTF-8 without "/" and NUL. "." and ".." are not
-// allowed.
+// Names are 1 to 1024 bytes of UTF-8 without "/" and the zero byte. "." and ".." are
+// not allowed.
 message Create {
   bytes node = 1; // 16 bytes, required
-  bytes parent = 2; // 16 bytes, required
+  bytes parent = 2; // 16 bytes, not the same as `node`, required
   string name = 3; // required
   NodeKind kind = 4; // required
 }
@@ -86,10 +218,12 @@ enum NodeKind {
   NODE_KIND_SYMLINK = 3;
 }
 
+// New content of a file.
 message Put {
+  // An earlier draft had a content ID here. It is computed from the manifest.
+  reserved 3;
   bytes node = 1; // 16 bytes, required
   repeated VersionId base = 2; // versions this one replaces, each at most once
-  bytes content_id = 3; // 32 bytes, required
   // Required.
   oneof manifest {
     InlineManifest inline = 4;
@@ -102,7 +236,7 @@ message Put {
 
 message Move {
   bytes node = 1; // 16 bytes, required
-  bytes parent = 2; // 16 bytes, required
+  bytes parent = 2; // 16 bytes, not the same as `node`, required
   string name = 3; // required
 }
 
@@ -114,7 +248,7 @@ message Delete {
 message PackAdded {
   bytes storage_node = 1; // device ID, 32 bytes, required
   bytes pack_id = 2; // 32 bytes, required
-  repeated ChunkRef chunks = 3; // in the order they lie in the pack
+  repeated ChunkRef chunks = 3; // in the order they lie in the pack, each ID at most once
 }
 
 message PackRetired {
@@ -122,20 +256,40 @@ message PackRetired {
   bytes pack_id = 2; // 32 bytes, required
 }
 
+// The author has applied everything that its log and all `deps` in it cover.
 message Ack {
-  repeated EntryRef heads = 1; // last applied entry of each log, each log at most once
+  // Hash of the state of the group that the author knows, 32 bytes, required. How it is
+  // computed is not defined yet. Readers check only the length.
+  bytes group = 1;
 }
 
+// Keeps a version in the history.
 message Pin {
   bytes node = 1; // 16 bytes, required
   VersionId version = 2; // required
 }
 
-message VersionId {
-  EntryRef entry = 1; // required
-  uint32 op = 2; // position in EntryBody.ops, counted from 0
+// Cancels earlier Pin operations.
+message Unpin {
+  bytes node = 1; // 16 bytes, required
+  repeated VersionId pins = 2; // the Pin operations, not versions; at least one, each at most once
 }
 
+// An operation, named by its entry and its place there. The version of a file is named
+// by the Put that made it.
+message VersionId {
+  // Hash of the entry, exactly 32 bytes. Absent if the operation is in the same entry as
+  // this VersionId, because an entry cannot contain its own hash. Present but empty is
+  // an error.
+  optional bytes entry_hash = 1;
+  // Position in EntryBody.ops, 0 to 999, counted from 0. Without `entry_hash`, it is less
+  // than the position of the operation that holds this VersionId.
+  uint32 op = 2;
+}
+
+// Bytes stored on their own. The ID is BLAKE3 in its keyed mode over these bytes, with
+// the chunk ID key of the folder: 32 random bytes that stay the same in every epoch. How
+// devices share this key is not defined yet. Reading an entry does not take it.
 message ChunkRef {
   bytes id = 1; // 32 bytes, required
   uint32 len = 2; // 1 to 4194304, required
@@ -146,7 +300,20 @@ message InlineManifest {
   repeated ChunkRef chunks = 1; // at most 1024
 }
 
-// Chunks that hold the rows of a manifest too long for one operation.
+// Chunks that hold the rows of a manifest with more than 1024 rows.
+//
+// A row is one chunk of the file: the 32 bytes of its ID, then its length as 4 bytes,
+// the lowest byte first. A segment holds whole rows, so the `len` of its ChunkRef is a
+// multiple of 36. Readers check the following without loading the segments:
+//
+// - There are at least two segments.
+// - Every segment has 64 to 1024 rows. Only the last one may have fewer, down to one.
+// - All segments together have more than 1024 rows.
+//
+// The same segment may occur several times.
 message SegmentedManifest {
-  repeated ChunkRef segments = 1; // at least one
+  repeated ChunkRef segments = 1;
+  // Size of the file in bytes, from the number of rows to that number times 4194304,
+  // required. It has to match the rows once the segments are loaded.
+  uint64 size = 2;
 }

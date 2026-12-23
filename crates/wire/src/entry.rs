@@ -2,7 +2,7 @@
 
 use prost::Message;
 
-use crate::ids::{EntryRef, EpochId, FolderId, Hash32};
+use crate::ids::{EntryRef, EpochId, FolderId, Hash32, LogHead};
 use crate::limits::{MAX_BODY_BYTES, MAX_ENTRY_BYTES, MAX_OPS_PER_ENTRY};
 use crate::ops::Op;
 use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
@@ -18,21 +18,23 @@ pub struct EntryHeader {
     pub epoch: EpochId,
 }
 
-/// An entry as it is stored and sent.
+/// An entry as it is stored and sent. Nothing here shows who wrote it: that takes a
+/// check of both signatures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawEntry {
     /// The header exactly as received, because it is authenticated and hashed.
     pub header_bytes: Vec<u8>,
     pub nonce: [u8; 24],
     pub ciphertext: Vec<u8>,
+    pub ed25519: [u8; 64],
+    pub mldsa65: [u8; 3309],
 }
 
 /// The decrypted content of an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryBody {
-    pub lamport: u64,
-    /// Entries of other logs that the author had already seen.
-    pub deps: Vec<EntryRef>,
+    /// The last entries of other logs that the author had already seen.
+    pub deps: Vec<LogHead>,
     /// Clock of the author, for display only.
     pub wall_time_ms: i64,
     pub ops: Vec<Op>,
@@ -45,12 +47,16 @@ pub fn decode_raw(bytes: &[u8]) -> Result<(RawEntry, EntryHeader), WireError> {
     let mut header_bytes = Slot::new("header");
     let mut nonce = Slot::new("nonce");
     let mut ciphertext = Slot::new("ciphertext");
+    let mut ed25519 = Slot::new("ed25519");
+    let mut mldsa65 = Slot::new("mldsa65");
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
             1 => header_bytes.scalar(field, Field::bytes)?,
             2 => nonce.scalar(field, Field::array)?,
             3 => ciphertext.scalar(field, Field::bytes)?,
+            4 => ed25519.scalar(field, Field::array)?,
+            5 => mldsa65.scalar(field, Field::array)?,
             _ => return Err(field.unknown()),
         }
     }
@@ -60,6 +66,8 @@ pub fn decode_raw(bytes: &[u8]) -> Result<(RawEntry, EntryHeader), WireError> {
         header_bytes: header_bytes.to_vec(),
         nonce: nonce.required()?,
         ciphertext: ciphertext.required_nonzero()?.to_vec(),
+        ed25519: ed25519.required()?,
+        mldsa65: mldsa65.required()?,
     };
     if encode_raw(&raw) != bytes {
         return Err(WireError::NotCanonical);
@@ -69,11 +77,28 @@ pub fn decode_raw(bytes: &[u8]) -> Result<(RawEntry, EntryHeader), WireError> {
 
 pub fn encode_raw(entry: &RawEntry) -> Vec<u8> {
     proto::Entry {
+        ed25519: entry.ed25519.to_vec(),
+        mldsa65: entry.mldsa65.to_vec(),
+        ..unsigned(entry)
+    }
+    .encode_to_vec()
+}
+
+/// The beginning of [`encode_raw`], up to the signatures. The entry hash covers
+/// exactly these bytes.
+pub fn encode_unsigned(entry: &RawEntry) -> Vec<u8> {
+    unsigned(entry).encode_to_vec()
+}
+
+/// Empty fields are not written.
+fn unsigned(entry: &RawEntry) -> proto::Entry {
+    proto::Entry {
         header: entry.header_bytes.clone(),
         nonce: entry.nonce.to_vec(),
         ciphertext: entry.ciphertext.clone(),
+        ed25519: vec![],
+        mldsa65: vec![],
     }
-    .encode_to_vec()
 }
 
 /// Does not check whether the algorithm suite is supported.
@@ -114,26 +139,29 @@ pub fn encode_header(header: &EntryHeader) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Does not know the header, so the caller has to check that `deps` does not name the
+/// log of the entry itself.
 pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
     check_size(bytes, "body", MAX_BODY_BYTES)?;
     check_count(bytes, 4, "ops", MAX_OPS_PER_ENTRY)?;
-    let mut lamport = Slot::new("lamport");
     let mut deps = Vec::new();
     let mut wall_time_ms = Slot::new("wall_time_ms");
     let mut ops = Vec::new();
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
-            1 => lamport.scalar(field, Field::u64)?,
-            2 => deps.push(EntryRef::decode(field.element("deps")?)?),
+            2 => deps.push(LogHead::decode(field.element("deps")?)?),
             3 => wall_time_ms.scalar(field, Field::i64)?,
-            4 => ops.push(Op::decode(field.element("ops")?)?),
+            4 => {
+                let op = Op::decode(field.element("ops")?)?;
+                op.check_versions(ops.len())?;
+                ops.push(op);
+            }
             _ => return Err(field.unknown()),
         }
     }
-    check_distinct(&deps, "deps", EntryRef::log)?;
+    check_distinct(&deps, "deps", |dep| dep.entry.log())?;
     Ok(EntryBody {
-        lamport: lamport.or_zero(),
         deps,
         wall_time_ms: wall_time_ms.or_zero(),
         ops,
@@ -143,7 +171,6 @@ pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
 /// Does not check the limits. [`decode_body`] rejects a body that breaks them.
 pub fn encode_body(body: &EntryBody) -> Vec<u8> {
     proto::EntryBody {
-        lamport: body.lamport,
         deps: body.deps.iter().map(|dep| dep.to_proto()).collect(),
         wall_time_ms: body.wall_time_ms,
         ops: body.ops.iter().map(Op::to_proto).collect(),

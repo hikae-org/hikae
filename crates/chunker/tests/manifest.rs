@@ -37,12 +37,38 @@ fn parse(segment: &[u8]) -> Vec<ChunkRef> {
         .collect()
 }
 
+/// An entry with a file, to see whether readers accept the manifest.
+fn put(manifest: Manifest) -> EntryBody {
+    EntryBody {
+        deps: vec![],
+        wall_time_ms: i64::MAX,
+        ops: vec![Op::Put {
+            node: NodeId([1; 16]),
+            base: vec![],
+            manifest,
+            mtime: Mtime {
+                secs: i64::MAX,
+                nanos: 999_999_999,
+            },
+            exec: true,
+        }],
+    }
+}
+
 /// Builds a segmented manifest, checks it and returns the rows per segment.
 fn segment_rows(rows: &[ChunkRef]) -> Vec<usize> {
     let (manifest, segments) = build_manifest(rows.to_vec(), &key(1));
-    let Manifest::Segmented(refs) = manifest else {
+    let encoded = encode_body(&put(manifest.clone()));
+    assert_eq!(decode_body(&encoded), Ok(put(manifest.clone())));
+    let Manifest::Segmented {
+        segments: refs,
+        size,
+    } = manifest
+    else {
         panic!("{} rows are not segmented", rows.len());
     };
+    let bytes: u64 = rows.iter().map(|row| u64::from(row.len)).sum();
+    assert_eq!(size, bytes);
     assert_eq!(refs.len(), segments.len());
     for (segment, bytes) in refs.iter().zip(&segments) {
         assert_eq!(segment.id, crypto::chunk_id(&key(1), bytes));
@@ -91,7 +117,7 @@ fn segments_end_after_a_zero_byte_or_1024_rows() {
     assert_eq!(with_zeros(1025, &[1024]), [1024, 1]);
 
     // Only the first byte counts, and it has to be zero as a whole.
-    let mut other = row(0x80, 0);
+    let mut other = row(0x80, 7);
     other.id.0[1..].fill(0);
     assert_eq!(segment_rows(&vec![other; 1025]), [1024, 1]);
 }
@@ -123,22 +149,7 @@ fn manifest_of_a_repeated_chunk_fits_in_an_entry() {
     assert_eq!(bytes, 1 << 40);
     let (manifest, segments) = build_manifest(rows, &key(1));
     assert_eq!(segments.len(), 4096);
-    let body = EntryBody {
-        lamport: u64::MAX,
-        deps: vec![],
-        wall_time_ms: i64::MAX,
-        ops: vec![Op::Put {
-            node: NodeId([1; 16]),
-            base: vec![],
-            content_id: content_id(&manifest, &key(1)),
-            manifest,
-            mtime: Mtime {
-                secs: i64::MAX,
-                nanos: 999_999_999,
-            },
-            exec: true,
-        }],
-    };
+    let body = put(manifest);
     let encoded = encode_body(&body);
     assert!(encoded.len() <= MAX_BODY_BYTES, "{}", encoded.len());
     assert_eq!(decode_body(&encoded), Ok(body));
@@ -149,7 +160,7 @@ fn edit_changes_few_segments() {
     let before = random_rows(21, 20_000);
     let ids = |rows: Vec<ChunkRef>| {
         let (manifest, _) = build_manifest(rows, &key(1));
-        let Manifest::Segmented(segments) = manifest else {
+        let Manifest::Segmented { segments, .. } = manifest else {
             panic!("not segmented");
         };
         BTreeSet::from_iter(segments.iter().map(|segment| segment.id.0))
@@ -175,7 +186,8 @@ fn edit_changes_few_segments() {
     assert!(ids(repeated).difference(&old).count() <= 2);
 }
 
-/// The hashed bytes are written out by hand.
+/// The hashed bytes are written out by hand. The size is not among them, because the
+/// segments already fix it.
 #[test]
 fn content_id_hashes_the_root() {
     let id = |manifest| content_id(&manifest, &key(1));
@@ -192,15 +204,17 @@ fn content_id_hashes_the_root() {
     .concat();
 
     assert_eq!(id(Manifest::Inline(vec![])), hash(&[0]));
-    assert_eq!(id(Manifest::Segmented(vec![])), hash(&[1]));
+    let segmented = |segments, size| Manifest::Segmented { segments, size };
+    assert_eq!(id(segmented(vec![], 1)), hash(&[1]));
     assert_eq!(
         id(Manifest::Inline(rows.clone())),
         hash(&[&[0], &encoded[..]].concat())
     );
     assert_eq!(
-        id(Manifest::Segmented(rows)),
+        id(segmented(rows.clone(), 1)),
         hash(&[&[1], &encoded[..]].concat())
     );
+    assert_eq!(id(segmented(rows.clone(), 1)), id(segmented(rows, 2)));
 }
 
 #[test]
@@ -212,7 +226,10 @@ fn every_part_of_a_manifest_changes_the_content_id() {
         assert!(ids.insert(content_id(&manifest, &key(2)).0), "{manifest:?}");
     };
     add(Manifest::Inline(rows.clone()));
-    add(Manifest::Segmented(rows.clone()));
+    add(Manifest::Segmented {
+        segments: rows.clone(),
+        size: 1,
+    });
     add(Manifest::Inline(rows[..2].to_vec()));
     add(Manifest::Inline(vec![rows[1], rows[0], rows[2]]));
     for index in 0..3 {

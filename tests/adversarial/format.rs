@@ -1,24 +1,23 @@
 //! Attacks on the data format as a whole: several devices, folders and epochs.
 
 use chunker::{INLINE_MANIFEST_ROWS, content_id};
-use crypto::{ChainError, ChunkIdKey, CryptoError, Zeroizing, chunk_id, seal_entry};
+use crypto::{ChainError, ChunkIdKey, CryptoError, Zeroizing, chunk_id};
 use wire::{
-    ChunkRef, EntryBody, FolderId, Hash32, Manifest, Mtime, NodeId, Op, VersionId, decode_body,
-    encode_body,
+    ChunkRef, EntryBody, FolderId, Hash32, Manifest, Mtime, NodeId, Op, VersionId, WireError,
+    decode_body, encode_body, encode_header, encode_raw,
 };
 
-use crate::support::{Author, Epoch, FOLDER, NONCE, Reader, Refusal, body, rename};
+use crate::support::{
+    Author, DESKTOP, Epoch, FOLDER, LAPTOP, PHONE, REMOVED, Reader, Refusal, body, rename,
+    signed_by,
+};
 
 const NODE: NodeId = NodeId([1; 16]);
-const LAPTOP: u8 = 0xa1;
-const PHONE: u8 = 0xb2;
-const DESKTOP: u8 = 0xc3;
 
-fn put(base: Vec<VersionId>, content_id: Hash32, manifest: Manifest) -> Op {
+fn put(base: Vec<VersionId>, manifest: Manifest) -> Op {
     Op::Put {
         node: NODE,
         base,
-        content_id,
         manifest,
         mtime: Mtime { secs: 0, nanos: 0 },
         exec: false,
@@ -26,10 +25,8 @@ fn put(base: Vec<VersionId>, content_id: Hash32, manifest: Manifest) -> Op {
 }
 
 fn empty_file(base: Vec<VersionId>) -> Op {
-    put(base, Hash32([3; 32]), Manifest::Inline(vec![]))
+    put(base, Manifest::Inline(vec![]))
 }
-
-// Attacks that fail.
 
 /// SplitMix64.
 fn next_random(state: &mut u64) -> u64 {
@@ -48,7 +45,7 @@ fn any_order_of_delivery_gives_the_same_logs() {
     let mut sent = vec![];
     for folder in [FOLDER, FolderId([0xf1; 16])] {
         for device in [LAPTOP, PHONE, DESKTOP] {
-            let mut author = Author::in_folder(folder, device, 0);
+            let mut author = Author::in_folder(folder, device, 1);
             for i in 0..9 {
                 let name = format!("{device} {i}");
                 sent.push(author.write(&epochs[i / 3], &rename(&name)));
@@ -83,11 +80,12 @@ fn any_order_of_delivery_gives_the_same_logs() {
     }
 }
 
-/// A removed device has the secret of epoch 1 and a copy of every log.
+/// A removed device has the secret of epoch 1 and a copy of every log. Here it even has
+/// the keys of the phone, because it is the phone itself.
 #[test]
 fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
     let [old, new] = [1, 2].map(Epoch::new);
-    let mut phone = Author::new(PHONE, 0);
+    let mut phone = Author::new(PHONE, 1);
     let first = phone.write(&old, &rename("before"));
     let second = phone.write(&new, &rename("after"));
 
@@ -103,103 +101,117 @@ fn removed_device_is_shut_out_of_logs_in_a_newer_epoch() {
     assert_eq!(member.receive(&forged), Err(refusal));
 
     // The new epoch in the header does not help without its secret.
-    let forged = seal_entry(
-        &old.key(&FOLDER),
-        &phone.header(&new),
-        &rename("forged"),
-        NONCE,
-    );
+    let mut forged = phone
+        .seal(&old.key(&FOLDER), &old, &rename("forged"))
+        .unwrap();
+    forged.header_bytes = encode_header(&phone.header(&new));
     let refusal = Refusal::NotOpened(CryptoError::Open);
-    let forged = wire::encode_raw(&forged.unwrap());
+    let forged = encode_raw(&signed_by(PHONE, forged));
     assert_eq!(member.receive(&forged), Err(refusal));
 
     assert!(member.receive(&phone.write(&new, &rename("next"))).is_ok());
 }
 
-// Attacks that succeed.
-
 /// The phone is restored from a backup and writes entry 1 again. Now two readers
 /// hold different entries under one name, and an entry of a third device that
-/// depends on this name must not suit both of them.
+/// depends on one of them must not suit both readers. Nor may it replace a version that
+/// its author has never seen.
 #[test]
-#[ignore = "deps name an entry by its number only, so readers with different entries both go on"]
 fn dependency_names_exactly_one_entry() {
     let epoch = Epoch::new(1);
-    let mut phone = Author::new(PHONE, 0);
+    let mut phone = Author::new(PHONE, 1);
     let mut restored = phone.clone();
-    let name = phone.next();
     let versions = [
         phone.write(&epoch, &rename("before the backup was restored")),
         restored.write(&epoch, &rename("after the backup was restored")),
     ];
-    let dependent = Author::new(DESKTOP, 0).write(
+    let (seen, other) = (phone.head(), restored.head());
+    assert_eq!(seen.entry, other.entry, "a fork");
+    let version = |hash| VersionId::OtherEntry { hash, op: 0 };
+    assert_ne!(version(seen.hash), version(other.hash));
+
+    let dependent = Author::new(DESKTOP, 1).write(
         &epoch,
         &EntryBody {
-            deps: vec![name],
-            ..rename("dependent")
+            deps: vec![seen],
+            ..body(vec![empty_file(vec![version(seen.hash)])])
         },
     );
 
+    // The first reader has the entry that the desktop has seen, the second has the other.
     let ready = versions.map(|version| {
         let mut reader = Reader::new(&[epoch]);
         reader.receive(&version).unwrap();
-        let deps = reader.receive(&dependent).unwrap().deps;
-        deps.iter()
-            .all(|dep| reader.entries.contains_key(&(FOLDER, *dep)))
+        let body = reader.receive(&dependent).unwrap();
+        let replaced = body.ops.iter().all(|op| match op {
+            Op::Put { base, .. } => base.iter().all(|version| match version {
+                VersionId::OtherEntry { hash, .. } => reader.has_hash(*hash),
+                VersionId::SameEntry { .. } => false,
+            }),
+            _ => false,
+        });
+        (body.deps.iter().all(|dep| reader.has(dep)), replaced)
     });
-    assert_ne!(ready, [true, true], "nobody notices the fork");
+    assert_eq!(ready, [(true, true), (false, false)]);
 }
 
 #[test]
-#[ignore = "nothing proves the author of an entry, so an old epoch secret is enough for a new log"]
 fn removed_device_cannot_start_a_log_of_another_device() {
     let [old, new] = [1, 2].map(Epoch::new);
     let mut member = Reader::new(&[old, new]);
-    let mut phone = Author::new(PHONE, 0);
+    let mut phone = Author::new(PHONE, 1);
     member
         .receive(&phone.write(&new, &rename("genuine")))
         .unwrap();
 
-    let forged = Author::new(PHONE, 1).write(&old, &rename("forged"));
+    let new_log = Author::new(PHONE, 2);
+    let forged = new_log
+        .clone()
+        .faked_by(REMOVED)
+        .write(&old, &rename("forged"));
     let result = member.receive(&forged);
-    assert!(result.is_err(), "accepted {result:?}");
+    assert_eq!(result, Err(Refusal::NotVerified(CryptoError::Signature)));
+
+    // The signatures are the only thing wrong with it.
+    let genuine = new_log.clone().write(&old, &rename("forged"));
+    assert!(member.receive(&genuine).is_ok());
+    // The removed device can still write under its own name, but it is no member.
+    let own = Author::new(REMOVED, 1).write(&old, &rename("forged"));
+    assert_eq!(member.receive(&own), Err(Refusal::UnknownAuthor));
 }
 
-/// A stolen device can do this until it is removed. The removal does not undo it,
+/// A stolen device could do this until it is removed. The removal would not undo it,
 /// because the entry is not in the log of the stolen device.
 #[test]
-#[ignore = "nothing proves the author of an entry, so any member can block the log of another device"]
 fn member_cannot_write_in_the_log_of_another_device() {
     let epoch = Epoch::new(1);
     let mut member = Reader::new(&[epoch]);
-    let mut phone = Author::new(PHONE, 0);
+    let mut phone = Author::new(PHONE, 1);
     member
         .receive(&phone.write(&epoch, &rename("genuine")))
         .unwrap();
 
-    // The attacker needs only the entries that every member has.
-    let mut stolen = phone.clone();
+    // The attacker has the epoch secret, its own keys and the entries of all members.
+    let mut stolen = phone.clone().faked_by(LAPTOP);
     let _ = member.receive(&stolen.write(&epoch, &rename("forged")));
 
     let result = member.receive(&phone.write(&epoch, &rename("genuine too")));
     assert!(result.is_ok(), "the real entry is refused: {result:?}");
 }
 
-/// Everyone else fails to open such an entry with [`CryptoError::Open`], which
-/// looks like junk from a stranger. The author does not learn that its log has
-/// stopped.
+/// Everyone else would fail to open such an entry, and the author would not learn that
+/// its log has stopped.
 #[test]
-#[ignore = "a key does not know its folder and epoch, and the epoch hash is not tied to the secret"]
 fn entry_is_sealed_only_with_the_key_its_header_names() {
     let [old, new] = [1, 2].map(Epoch::new);
-    let header = Author::new(PHONE, 0).header(&new);
+    let phone = Author::new(PHONE, 1);
     let other_folder = FolderId([0xf1; 16]);
     let accepted: Vec<&str> = [
         ("another epoch", old.key(&FOLDER)),
         ("another folder", new.key(&other_folder)),
     ]
     .into_iter()
-    .filter(|(_, key)| seal_entry(key, &header, &rename("lost"), NONCE).is_ok())
+    .filter(|(_, key)| phone.seal(key, &new, &rename("lost")).is_ok())
     .map(|(name, _)| name)
     .collect();
     assert!(accepted.is_empty(), "sealed with the key of {accepted:?}");
@@ -207,40 +219,39 @@ fn entry_is_sealed_only_with_the_key_its_header_names() {
 
 /// A version that is named in a `base` is no longer active. If it does not exist
 /// yet, the edit disappears the moment it is made, without a conflict.
+///
+/// A version of a later entry cannot be named at all: that takes the hash of the entry,
+/// and nobody knows it before the entry is written.
 #[test]
-#[ignore = "base accepts the version itself and later versions of the same log"]
 fn version_is_not_replaced_before_it_exists() {
     let epoch = Epoch::new(1);
-    let phone = Author::new(PHONE, 0);
-    let version = |ahead: u64, op| {
-        let mut entry = phone.next();
-        entry.seq += ahead;
-        VersionId { entry, op }
-    };
+    let phone = Author::new(PHONE, 1);
     let accepted: Vec<&str> = [
-        ("itself", version(0, 1)),
-        ("a later operation", version(0, 2)),
-        ("a later entry", version(1, 0)),
+        ("an earlier operation", 0),
+        ("itself", 1),
+        ("a later operation", 2),
     ]
     .into_iter()
-    .filter(|(_, base)| {
+    .filter(|(_, op)| {
         let ops = vec![
             empty_file(vec![]),
-            empty_file(vec![*base]),
+            empty_file(vec![VersionId::SameEntry { op: *op }]),
             empty_file(vec![]),
         ];
-        let header = phone.header(&epoch);
-        seal_entry(&epoch.key(&FOLDER), &header, &body(ops), NONCE).is_ok()
+        let sealed = phone.seal(&epoch.key(&FOLDER), &epoch, &body(ops.clone()));
+        let read = decode_body(&encode_body(&body(ops)));
+        assert_eq!(sealed.is_ok(), read.is_ok(), "both ends agree");
+        read.is_ok()
     })
     .map(|(name, _)| name)
     .collect();
-    assert!(accepted.is_empty(), "an operation replaces {accepted:?}");
+    assert_eq!(accepted, ["an earlier operation"]);
 }
 
 /// Active versions with equal content IDs are not a conflict, and only one of
-/// them is shown. So an ID that belongs to other contents hides an edit.
+/// them is shown. So an ID that belongs to other contents would hide an edit. An entry
+/// has no place for such a claim: readers compute the ID from the manifest.
 #[test]
-#[ignore = "nothing compares content_id with the manifest next to it"]
 fn content_id_belongs_to_its_manifest() {
     let epoch = Epoch::new(1);
     let key = ChunkIdKey::from_bytes(Zeroizing::new([9; 32]));
@@ -251,41 +262,48 @@ fn content_id_belongs_to_its_manifest() {
         }])
     };
     let claimed = content_id(&file(b"old text"), &key);
-    let entry = body(vec![put(vec![], claimed, file(b"new text"))]);
-    let bytes = Author::new(PHONE, 0).write(&epoch, &entry);
+    let entry = body(vec![put(vec![], file(b"new text"))]);
+    let bytes = Author::new(PHONE, 1).write(&epoch, &entry);
 
     let received = Reader::new(&[epoch]).receive(&bytes).unwrap();
-    for op in &received.ops {
-        if let Op::Put {
-            content_id: claimed,
-            manifest,
-            ..
-        } = op
-        {
-            assert_eq!(content_id(manifest, &key), *claimed);
-        }
-    }
+    let [Op::Put { manifest, .. }] = &received.ops[..] else {
+        panic!("read as {received:?}");
+    };
+    assert_eq!(
+        content_id(manifest, &key),
+        content_id(&file(b"new text"), &key)
+    );
+    assert_ne!(content_id(manifest, &key), claimed);
+
+    // An earlier draft had the field 3 of Put for it. Both lengths take one byte.
+    let mut bytes = encode_body(&entry);
+    let field = [&[3 << 3 | 2, 32], &claimed.0[..]].concat();
+    bytes[1] += field.len() as u8;
+    bytes[3] += field.len() as u8;
+    bytes.extend(field);
+    assert_eq!(decode_body(&bytes), Err(WireError::UnknownField(3)));
 }
 
-/// A later entry needs a higher number, and there is none.
+/// An author who chooses the logical time of an entry could take the highest number, and
+/// no entry could follow it. So readers compute this time. The field 1 of the body, which
+/// had it in an earlier draft, is refused.
 #[test]
-#[ignore = "lamport has no upper limit, so one entry can use up all numbers of the folder"]
 fn logical_time_does_not_run_out() {
-    let last = EntryBody {
-        lamport: u64::MAX,
-        ..rename("last")
-    };
-    let epoch = Epoch::new(1);
-    let header = Author::new(PHONE, 0).header(&epoch);
-    let result = seal_entry(&epoch.key(&FOLDER), &header, &last, NONCE);
-    assert!(result.is_err(), "no entry can follow this one");
+    let body = encode_body(&rename("last"));
+    assert!(decode_body(&body).is_ok());
+    for lamport in [
+        &[1][..],
+        &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1],
+    ] {
+        let bytes = [&[1 << 3], lamport, &body].concat();
+        assert_eq!(decode_body(&bytes), Err(WireError::UnknownField(1)));
+    }
 }
 
 /// The same file must not have two manifests, or devices see a conflict between
 /// equal contents. The lengths alone show that these lists are not made by the
 /// cutting rule.
 #[test]
-#[ignore = "the reader accepts lists of segments that the cutting rule never makes"]
 fn impossible_segments_are_refused() {
     const ROW: u32 = 36;
     let most_rows = INLINE_MANIFEST_ROWS as u32;
@@ -294,8 +312,12 @@ fn impossible_segments_are_refused() {
             id: Hash32([4; 32]),
             len: *len,
         });
-        let op = put(vec![], Hash32([3; 32]), Manifest::Segmented(refs.collect()));
-        decode_body(&encode_body(&body(vec![op])))
+        let manifest = Manifest::Segmented {
+            segments: refs.collect(),
+            // One byte in every chunk, so the size is never the reason.
+            size: u64::from(lens.iter().sum::<u32>() / ROW),
+        };
+        decode_body(&encode_body(&body(vec![put(vec![], manifest)])))
     };
     assert!(segments(&[most_rows * ROW, ROW]).is_ok());
 
