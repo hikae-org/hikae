@@ -217,7 +217,7 @@ fn recoverable(state: &Snapshot) -> BTreeSet<LogHead> {
 #[test]
 fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), 106);
+    assert_eq!(names.len(), 109);
     let names: Vec<&str> = names.into_iter().collect();
     scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
 }
@@ -632,6 +632,96 @@ mod corners_without_a_scenario {
         s.write(B, None, &[], vec![settle(misplaced, 2)]);
         assert_eq!(rejected(&s.build()).len(), 1);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+    }
+
+    /// C:1 names X:3 only to settle it. X:3 cannot act without X:2, so X:1 stands in for it. If there
+    /// is no entry with this name, nothing does, unlike for a name in `deps`.
+    #[test]
+    fn settle_needs_the_whole_name_to_be_later() {
+        type Change = fn(&mut LogHead);
+        let changes: [(u64, Change); 6] = [
+            (3, |_| {}),
+            (2, |last| last.entry.device = Y.0),
+            (2, |last| last.entry.incarnation = 2),
+            (2, |last| last.entry.seq = 2),
+            (2, |last| last.entry.seq = 4),
+            (2, |last| last.hash = Hash32([7; 32])),
+        ];
+        for (i, (time, change)) in changes.into_iter().enumerate() {
+            let (mut s, a1) = start();
+            let x1 = s.write(X, None, &[a1], vec![]);
+            let x2 = s.write(X, Some(x1), &[], vec![]);
+            let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "x")]);
+            s.lose(x2);
+            let mut last = head(&s, x3);
+            change(&mut last);
+            let c1 = s.write(C, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+            assert_eq!(times(&state_of(&s))[&head(&s, c1)], time, "{i}");
+
+            s.lose(x3);
+            assert_eq!(times(&state_of(&s))[&head(&s, c1)], 2, "{i}");
+        }
+
+        // An entry in a wrong place does not exist.
+        let (mut s, [a1, _, x2]) = two_edits();
+        let misplaced = s.write(X, Some(x2), &[], vec![]);
+        s.set_number(misplaced, 4);
+        let c1 = s.write(C, None, &[a1], vec![settle(misplaced, 1)]);
+        assert_eq!(rejected(&s.build()).len(), 1);
+        assert_eq!(times(&state_of(&s))[&head(&s, c1)], 2);
+    }
+
+    /// C was removed, so nothing is settled. But C:1 still acts, and it is later than X:2.
+    #[test]
+    fn settle_of_a_removed_device_is_later_too() {
+        let (mut s, [a1, _, x2]) = two_edits();
+        let c1 = s.write(C, None, &[a1], vec![settle(x2, 1)]);
+        s.cut_device(C.0, &[c1]);
+        assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
+    }
+
+    #[test]
+    fn every_settle_of_an_entry_makes_it_later() {
+        let (s, [a1, x1, x2]) = two_edits();
+        for both in [[x1, x2], [x2, x1]] {
+            let mut s = s.clone();
+            let c1 = s.write(C, None, &[a1], both.map(|last| settle(last, 1)).to_vec());
+            assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
+        }
+    }
+
+    /// An `Ack` in C:1 would say nothing about X:2, although C:1 is later.
+    #[test]
+    fn settled_entry_is_not_covered() {
+        let (mut s, [a1, _, x2]) = two_edits();
+        let c1 = s.write(C, None, &[a1], vec![settle(x2, 2)]);
+        let head = head(&s, c1);
+        assert_eq!(times(&state_of(&s))[&head], 4);
+        assert_eq!(covered(&s.build(), head.hash), hashes(&s, &[a1, c1]));
+    }
+
+    /// X has a fork. X:3a cannot act, and all entries of X with smaller numbers would stand in for
+    /// it. But X:1b follows B:1, and so does X:2b. That leaves only X:1a.
+    #[test]
+    fn settle_cannot_make_a_circle() {
+        let mut s = Story::default();
+        let x1a = s.write(X, None, &[], vec![]);
+        let x2a = s.unreadable(X, Some(x1a), Content::Damaged);
+        let x3a = s.write(X, Some(x2a), &[], vec![rename(F, ROOT, "x")]);
+        let b1 = s.write(B, None, &[], vec![settle(x3a, 1)]);
+        let x1b = s.write(X, None, &[b1], vec![]);
+        let x2b = s.write(X, Some(x1b), &[], vec![]);
+        let expected = [(x1a, 1), (b1, 2), (x2b, 4)].map(|(step, time)| (head(&s, step), time));
+        assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
+
+        // Here the entry with the `Settle` has such a number itself.
+        let mut s = Story::default();
+        let x1a = s.write(X, None, &[], vec![]);
+        let x2a = s.unreadable(X, Some(x1a), Content::Damaged);
+        let x3a = s.write(X, Some(x2a), &[], vec![rename(F, ROOT, "x")]);
+        let x1b = s.write(X, None, &[], vec![settle(x3a, 1)]);
+        let expected = [(x1a, 1), (x1b, 2)].map(|(step, time)| (head(&s, step), time));
+        assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
     }
 
     /// X:2 acts after the end of the log, so the user sees that X:3 is damaged. That X:4 is settled

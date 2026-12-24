@@ -355,8 +355,10 @@
 // that is not removed counts, so not one in an entry that waits. If the device that wrote it is
 // removed later, the entry is not settled any more.
 //
-// This is only about the message that the entry is lost. If the entry is applied after all, the
-// user is asked about its Delete and Unpin operations as usual, see "Ends of logs".
+// This ends only the message that the entry is lost. If the entry is applied after all, the user
+// is asked about its Delete and Unpin operations as usual, see "Ends of logs". But its names and
+// places do not win over newer ones: the entry with the Settle comes later in the order, see
+// the message Settle below.
 //
 // To find what to tell the user, first leave out the settled entries, and those without a
 // Create, Put, Move, Delete, Pin or Unpin. The other lost entries of one branch that have no
@@ -370,12 +372,13 @@
 //
 // The message ends on all devices in one of these ways:
 //
-// - The author of the lost entries writes all their changes again from its disk, in a new
-//   incarnation, and a Settle after them. It does this at once and does not wait until the log
-//   is closed, so there may never be a message. But a Settle does not end the stop of the log:
-//   the user sees the error until the log is closed. The author settles only entries that it
-//   wrote itself and still knows. If it was restored from an old backup, it leaves the others to
-//   the user.
+// - The author of the lost entries first asks the devices that it can reach for the bad entry.
+//   If none of them has it, the author writes all changes again from its disk, and a Settle after
+//   them. This comes first in a new incarnation, before any other change. The author does not
+//   wait until the log is closed, so there may never be a message. But a Settle does not end the
+//   stop of the log: the user sees the error until the log is closed. The author settles only
+//   entries that it wrote itself and still knows. If it was restored from an old backup, it
+//   leaves the others to the user.
 // - The user restores the changes of a chain, all of them or those up to an entry. If nothing
 //   before that entry on its branch is damaged or missing, a device vouches for it. Otherwise
 //   it writes the changes again, and a Settle after them. There is still a message about the
@@ -386,8 +389,23 @@
 //
 // Whoever writes changes again writes all of them: contents, names, directories, deletions,
 // pins and unpins. The IDs of the nodes stay the same. `base` names the versions that the lost
-// entries had replaced and that are still there, and also the lost versions. Then they do not
-// come back if the entries are applied after all.
+// entries had replaced and that are still there. The changes are written so that the lost ones do
+// not come back if the entries are applied after all:
+//
+// - The `base` of a Put names the lost versions too.
+// - For a node that the lost entries create, there is a Create and a Move with the parent and
+//   name that it has now. For a directory, there is also a Delete of the lost Create operations.
+// - For a node that the lost entries move, there is a Move, even if its place stays the same.
+// - After a new Pin, there is an Unpin of the lost ones.
+//
+// All these Move operations are in the same entry as the Settle. In an entry before it, they could
+// still lose against the old ones. If they do not fit, the chain is settled in parts, beginning at
+// its end: each entry has the Move operations for the nodes of the last lost entries that are left,
+// and a Settle of these. Only if a single lost entry has nearly 1000 Move operations itself, some
+// have to be in an entry before the Settle.
+//
+// If the user does not need the changes, nothing is written again. So an old name can come back if
+// the entry is applied after all.
 //
 // A new entry on the same branch is not settled, so there is a new message.
 syntax = "proto3";
@@ -567,10 +585,18 @@ message Unpin {
 }
 
 // The author or the user has decided about these entries. So there is no message about their loss,
-// see "Lost entries" above. This does nothing else: it does not vouch for the entries, it does not
-// take back what others vouch for, it replaces no versions, cancels no pins, does not end the stop
-// of a log, and does not keep the entries from being applied. It also is no answer to the question
-// about a Delete or an Unpin of a removed device, see "Ends of logs".
+// see "Lost entries" above.
+//
+// The entry with the Settle and those after it on its branch also come later in the order of
+// operations than the named entries. For this, `last` is like an item of `deps`, even if it is not
+// applied. So if the named entries are applied after all, their names and places do not win. Unlike
+// for the message, this is so even if the device that wrote the Settle has been removed, as long as
+// its entry is applied.
+//
+// A Settle does nothing else: it does not wait for the entries or vouch for them, an Ack does not
+// include them, it does not take back what others vouch for, it replaces no versions, cancels no
+// pins, does not end the stop of a log, and does not keep the entries from being applied. It also
+// is no answer to the question about a Delete or an Unpin of a removed device, see "Ends of logs".
 //
 // If the changes were written again, this comes after all of them: later in the same entry, or
 // in a later entry of the same branch. Otherwise it could be applied without them.
@@ -590,8 +616,9 @@ message Unpin {
 // it cannot read: the device that wrote the Settle may know an epoch secret that is missing here.
 message Settle {
   // The last of the entries, in any log, also in the one of this entry. Required. If the log,
-  // the number and the hash do not belong together, or the entry has not arrived, nothing is
-  // settled yet. This is not an error, and nothing waits for the entry.
+  // the number and the hash do not belong together, or the entry has not arrived, the Settle
+  // means nothing yet, not even for the order. This is not an error, and nothing waits for the
+  // entry.
   LogHead last = 1;
   // How many entries are named: `last` and those before it on its branch. 1 or more, required.
   // The count ends early at the first entry of the log or before a missing one.

@@ -626,7 +626,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 106] = [
+const NAMES: [&str; 109] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -733,9 +733,12 @@ const NAMES: [&str; 106] = [
     "question_stays_until_every_pin_is_gone",
     "renamed_folder_lives_again",
     "rename_before_a_confirmed_deletion_is_reported",
+    "settled_rename_does_not_come_back",
+    "settled_folder_and_pin_do_not_come_back",
+    "settle_orders_after_what_acts",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 23] = [
+const TWICE: [&str; 26] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -759,6 +762,9 @@ const TWICE: [&str; 23] = [
     "kept_folder_stays",
     "circle_can_hide_who_was_later",
     "renamed_folder_lives_again",
+    "settled_rename_does_not_come_back",
+    "settled_folder_and_pin_do_not_come_back",
+    "settle_orders_after_what_acts",
 ];
 /// Each of these stands for three.
 const THRICE: [&str; 3] = [
@@ -773,7 +779,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 106);
+    assert_eq!(BTreeSet::from(NAMES).len(), 109);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,

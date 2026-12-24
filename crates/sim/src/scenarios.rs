@@ -169,6 +169,12 @@ pub fn all() -> Vec<Scenario> {
         renamed_folder_disappears_when_empty(),
         renamed_folder_lives_again(),
         rename_before_a_confirmed_deletion_is_reported(),
+        settled_rename_waits_for_the_entry_before_it(),
+        settled_rename_does_not_come_back(),
+        settled_folder_and_pin_wait_for_the_entry_before_them(),
+        settled_folder_and_pin_do_not_come_back(),
+        settle_orders_after_what_acts(),
+        settle_of_a_removed_device_orders_too(),
     ]
 }
 
@@ -2183,11 +2189,11 @@ fn settled_entry_waits_for_the_one_before_it() -> Scenario {
     e.done("settled_entry_may_act_later")
 }
 
-/// B:1 has named the version of X:2, so it does not come back.
+/// B:1 has named the version of X:2, so it does not come back. B:1 is now later than X:2.
 fn settled_entry_may_act_later() -> Scenario {
     let (s, [a1, x1, x2, b1]) = edit_after_a_missing_one();
 
-    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 2)]);
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4)]);
     e.log(A, &[a1]);
     e.log(B, &[b1]);
     e.closed(X, &[x2]);
@@ -2527,7 +2533,7 @@ fn settle_does_not_stop_an_entry() -> Scenario {
     let b1 = s.write(B, None, &[a1], vec![settle(x2, 1)]);
     let c1 = s.write(C, None, &[a1, x2], vec![]);
 
-    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 2), (c1, 4)]);
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4), (c1, 4)]);
     e.log(A, &[a1]);
     e.log(B, &[b1]);
     e.log(C, &[c1]);
@@ -2599,12 +2605,12 @@ fn settle_leaves_the_stop() -> Scenario {
     e.done("settle_leaves_the_stop")
 }
 
-/// Now X:3 acts and is later than the new log, but the new log has named its version.
+/// Now X:3 acts. The new log has settled it, so the new log is still later.
 fn settled_entry_acts_in_an_open_log() -> Scenario {
     let (s, [a1, x1, x2, x3, new1]) =
         settled_in_an_open_log(|s, x1| s.write(X, Some(x1), &[], vec![]));
 
-    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, 3)]);
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, 5)]);
     e.log(A, &[a1]);
     e.log(X, &[x3]);
     e.log(X_NEW, &[new1]);
@@ -3013,4 +3019,138 @@ fn rename_before_a_confirmed_deletion_is_reported() -> Scenario {
     e.hidden(F);
     e.notice(Notice::RenamedAndDeleted(F));
     e.done("rename_before_a_confirmed_deletion_is_reported")
+}
+
+/// X:2 comes after the empty X:1. X does not know whether others have X:1, so it writes the changes
+/// of X:2 again in a new log and settles X:2. The old log is closed, but X was not removed.
+///
+/// `again` gets A:1 and X:2.
+fn written_again(
+    ops: impl Fn(StepNo) -> Vec<Op>,
+    again: impl Fn(StepNo, StepNo) -> Vec<Op>,
+) -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.write(X, Some(x1), &[], ops(a1));
+    s.cut_log(X, None);
+    let mut again = again(a1, x2);
+    again.push(settle(x2, 1));
+    let new1 = s.write(X_NEW, None, &[a1], again);
+    (s, [a1, x1, x2, new1])
+}
+
+fn rename_written_again() -> (Story, [StepNo; 4]) {
+    written_again(
+        |_| vec![rename(F, ROOT, "b.txt")],
+        |_, _| vec![rename(F, ROOT, "c.txt")],
+    )
+}
+
+fn settled_rename_waits_for_the_entry_before_it() -> Scenario {
+    let (mut s, [a1, x1, _, new1]) = rename_written_again();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
+    e.log(A, &[a1]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    e.done("settled_rename_does_not_come_back")
+}
+
+/// X:2 acts now, but the new log has settled it. So its name is not the last one.
+fn settled_rename_does_not_come_back() -> Scenario {
+    let (s, [a1, x1, x2, new1]) = rename_written_again();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (new1, 4)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x2]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    e.done("settled_rename_does_not_come_back")
+}
+
+/// The new log also names the old folder and the old pin, and later it gives up both new ones.
+fn folder_and_pin_written_again() -> (Story, [StepNo; 5]) {
+    let (mut s, [a1, x1, x2, new1]) = written_again(
+        |a1| vec![create(D, ROOT, "d"), pin(F, version(a1, 1))],
+        |a1, x2| {
+            vec![
+                create(D, ROOT, "d"),
+                delete(D, &[version(x2, 0)]),
+                rename(D, ROOT, "d"),
+                pin(F, version(a1, 1)),
+                unpin(F, version(x2, 1)),
+            ]
+        },
+    );
+    let ops = vec![delete(D, &[version(new1, 0)]), unpin(F, version(new1, 3))];
+    let new2 = s.write(X_NEW, Some(new1), &[], ops);
+    (s, [a1, x1, x2, new1, new2])
+}
+
+fn settled_folder_and_pin_wait_for_the_entry_before_them() -> Scenario {
+    let (mut s, [a1, x1, _, new1, new2]) = folder_and_pin_written_again();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2), (new2, 3)]);
+    e.log(A, &[a1]);
+    e.log(X_NEW, &[new2]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.folder(D, (new1, 0), (ROOT, "d"));
+    e.hidden(D);
+    e.done("settled_folder_and_pin_do_not_come_back")
+}
+
+/// X:2 acts, but its folder and its pin are closed already. Its `Create` is the first one now.
+fn settled_folder_and_pin_do_not_come_back() -> Scenario {
+    let (s, [a1, x1, x2, new1, new2]) = folder_and_pin_written_again();
+
+    let times = [(a1, 1), (x1, 2), (x2, 3), (new1, 4), (new2, 5)];
+    let mut e = Expected::new(&s, &times);
+    e.log(A, &[a1]);
+    e.closed(X, &[x2]);
+    e.log(X_NEW, &[new2]);
+    e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
+    e.folder(D, (x2, 0), (ROOT, "d"));
+    e.hidden(D);
+    e.done("settled_folder_and_pin_do_not_come_back")
+}
+
+/// X:3 never acts. C had not seen X:1, but it has settled X:3.
+fn rename_past_a_damaged_entry() -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.unreadable(X, Some(x1), Content::Damaged);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "y.txt")]);
+    s.cut_log(X, Some(x1));
+    let again = vec![rename(F, ROOT, "c.txt"), settle(x3, 1)];
+    let c1 = s.write(C, None, &[a1], again);
+    (s, [a1, x1, x3, c1])
+}
+
+/// X:1 stands in for X:3, so C:1 is later than X:1.
+fn settle_orders_after_what_acts() -> Scenario {
+    let (s, [a1, x1, _, c1]) = rename_past_a_damaged_entry();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (c1, 3)]);
+    e.log(A, &[a1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    e.done("settle_orders_after_what_acts")
+}
+
+/// C was removed at C:1. So X:3 is not settled any more, but C:1 still acts and is as late as before.
+fn settle_of_a_removed_device_orders_too() -> Scenario {
+    let (mut s, [a1, x1, x3, c1]) = rename_past_a_damaged_entry();
+    s.cut_device(C.0, &[c1]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (c1, 3)]);
+    e.log(A, &[a1]);
+    e.closed(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    let offered = e.head(x3);
+    e.notice(Notice::Recoverable(offered));
+    e.done("settle_orders_after_what_acts")
 }

@@ -16,7 +16,7 @@
 //!   early at the first entry of the log or before a missing one. If the log, the number and the
 //!   hash of `last` do not belong together, or the entry is missing, nothing is settled yet, and
 //!   nothing waits for it. This only ends [`Notice::Recoverable`] for the settled entries.
-//!   They act, or do not act, as before.
+//!   They act, or do not act, as before. The `Settle` also counts for [`Order::time`].
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
@@ -51,8 +51,10 @@ impl From<OpId> for VersionId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Order {
     /// The logical time of the entry: one more than the largest time among the entries it
-    /// follows, and 1 if there are none. For an entry in `deps` that does not act, the acting
-    /// entries of its log with smaller numbers stand in.
+    /// follows, and 1 if there are none. It follows the entry before it, those in its `deps`, and
+    /// the `last` entry of each [`Settle`](wire::Op::Settle) in it, whether its device was removed
+    /// or not. If a named entry does not act, the acting entries of its log with smaller numbers
+    /// stand in. But if there is no entry with the name that a `Settle` has, this name is ignored.
     ///
     /// So an acting entry has a larger time than all acting entries that its author had seen. There
     /// is one exception: a log has a fork, some entries do not act here, because they are missing,
