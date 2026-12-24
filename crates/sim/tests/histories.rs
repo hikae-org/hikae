@@ -1,187 +1,700 @@
-//! Checks the model with the random histories of a few devices. The devices see what the model says,
-//! so they vouch for entries and answer messages about lost ones as real devices do.
-
-#![cfg(feature = "reference")]
+//! Checks the model with the random histories of a few devices, and the check itself with models that
+//! make a mistake on purpose.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use hikae_sim::cases::{Vouching, vouching};
-use hikae_sim::deliver::received;
-use hikae_sim::generate::{Event, Knobs, Run, Seen, generate};
-use hikae_sim::oracle::{imposed, lost_versions};
-use hikae_sim::reference;
-use model::input::{Content, Entry, Input, LogId};
-use model::snapshot::{Notice, OpId, Snapshot};
+use hikae_sim::compare::{
+    Answer, End, Failure, Rules, check, check_ends, check_with, describe, look, replay, shorten,
+};
+use hikae_sim::generate::{Knobs, Run, generate};
+use hikae_sim::shrink::as_code;
+use model::input::{Content, Cut, End as LastEntry, Entry, Input, LogId};
+use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use model::{Changed, FolderState};
-use wire::{DeviceId, LogHead, NodeId, Op};
+use wire::{DeviceId, Hash32, LogHead, NodeId, Op, VersionId};
 
-/// More of them take longer than all other tests of the model.
-const HISTORIES: u64 = 400;
+/// About a minute on the slowest machine that runs the tests. `hikae-sim` checks many more.
+const HISTORIES: u64 = 3000;
 
-fn give(state: &mut FolderState, input: Input) -> Changed {
-    match input {
-        Input::Entry(entry) => state.insert([entry]),
-        Input::Cut(cut) => state.cut(cut),
-    }
-}
-
-fn look(inputs: &[Input], device: DeviceId) -> Seen {
-    let mut state = FolderState::new(device, BTreeSet::new(), []);
-    for input in inputs {
-        give(&mut state, input.clone());
-    }
-    let snapshot = state.snapshot();
-    let tips = snapshot.logs.values().flat_map(|log| log.tips.keys());
-    let lost = snapshot.notices.iter().filter_map(|notice| match notice {
-        Notice::Recoverable(end) => Some(*end),
-        _ => None,
-    });
-    Seen {
-        tips: tips.copied().collect(),
-        vouch: state.to_vouch(),
-        lost: lost.collect(),
-    }
-}
-
-/// Everything that looks different now has to be named.
-fn check_changed(before: &Snapshot, after: &Snapshot, changed: &Changed, run: &Run) {
-    let logs = before.logs.keys().chain(after.logs.keys());
-    let logs = logs.filter(|id| before.logs.get(id) != after.logs.get(id));
-    let mut logs: BTreeSet<LogId> = logs.copied().collect();
-    let nodes = before.nodes.keys().chain(after.nodes.keys());
-    let nodes = nodes.filter(|id| {
-        before.nodes.get(id) != after.nodes.get(id) || before.pins.get(id) != after.pins.get(id)
-    });
-    let mut nodes: BTreeSet<NodeId> = nodes.copied().collect();
-    for notice in before.notices.symmetric_difference(&after.notices) {
-        match notice {
-            Notice::NoCreate(id)
-            | Notice::NoParent(id)
-            | Notice::RenamedAndDeleted(id)
-            | Notice::ExecDiffers(id) => {
-                nodes.insert(*id);
-            }
-            Notice::MoveSkipped(id)
-            | Notice::UnconfirmedDelete(id)
-            | Notice::UnconfirmedUnpin(id) => {
-                nodes.insert(node_of(run, *id));
-            }
-            Notice::Forked(id) => {
-                logs.insert(*id);
-            }
-            Notice::Recoverable(end) => {
-                logs.insert(end.entry.log());
-            }
-        }
-    }
-    assert!(changed.logs.is_superset(&logs), "{logs:?}, {changed:?}");
-    assert!(changed.nodes.is_superset(&nodes), "{nodes:?}, {changed:?}");
-}
-
-fn node_of(run: &Run, id: OpId) -> NodeId {
-    let inputs = run.story.numbered().into_values();
-    let mut ops = inputs.filter_map(|input| match input {
-        Input::Entry(Entry {
-            hash,
-            content: Content::Opened(mut body),
-            ..
-        }) if hash == id.entry => Some(body.ops.swap_remove(id.op.into())),
-        _ => None,
-    });
-    match ops.next() {
-        Some(Op::Move { node, .. } | Op::Delete { node, .. } | Op::Unpin { node, .. }) => node,
-        other => panic!("there is no message about {other:?}"),
-    }
-}
-
-/// What a device has at the end of a history. Every step on the way is compared with the reference.
-fn replay(run: &Run, device: DeviceId) -> FolderState {
-    let inputs = run.story.numbered();
-    let events = run.events_of(device);
-    let mut states = vec![FolderState::new(device, BTreeSet::new(), [])];
-    let mut snapshots = vec![Snapshot::default()];
-    for (at, event) in events.iter().enumerate() {
-        let mut state = states[at].clone();
-        if let Event::Restored(count) = event {
-            states.push(states[*count].clone());
-            snapshots.push(snapshots[*count].clone());
-            continue;
-        }
-        let [input] = &received(&inputs, &[*event])[..] else {
-            panic!("this is one entry or cut: {event:?}")
-        };
-        let changed = give(&mut state, input.clone());
-        let is_entry = matches!(input, Input::Entry(_));
-        assert!(!is_entry || changed.dropped.is_empty(), "{changed:?}");
-        let received = received(&inputs, &events[..=at]);
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot, reference::run(&received), "{at}");
-        check_changed(&snapshots[at], &snapshot, &changed, run);
-        snapshots.push(snapshot);
-        let vouch = reference::to_vouch(&received, device);
-        assert_eq!(state.to_vouch(), vouch, "{at}");
-        assert_eq!(*state.rejected(), reference::rejected(&received), "{at}");
-        states.push(state);
-    }
-    let state = states.pop().expect("the first one is always there");
-    let received = received(&inputs, &events);
-    for input in &received {
-        if let Input::Entry(entry) = input {
-            let covered = reference::covered(&received, entry.hash);
-            assert_eq!(state.covered(entry.hash), covered);
-        }
-    }
-    state
-}
-
-/// All devices that are left have the same state in the end, with nothing to vouch for. No change is
-/// gone without a message, and no thief could change anything.
-fn check(run: &Run) {
-    let removed = run.story.removed();
-    let mut ends: BTreeMap<DeviceId, Snapshot> = BTreeMap::new();
-    for device in run.devices() {
-        let state = replay(run, device);
-        if !removed.contains(&device) {
-            let vouch: BTreeSet<LogHead> = state.to_vouch();
-            assert_eq!(vouch, BTreeSet::new());
-            ends.insert(device, state.snapshot());
-        }
-    }
-    let mut ends = ends.into_values();
-    let Some(end) = ends.next() else {
-        return;
-    };
-    assert!(ends.all(|other| other == end));
-    assert_eq!(lost_versions(run, &end), []);
-    assert_eq!(imposed(run, &end), []);
-}
-
-#[test]
-fn random_histories() {
+/// Calls `check` with the seeds from 0 on, until one of them gives something. Returns that and how
+/// many seeds had to be tried.
+fn first<T: Send>(count: u64, check: impl Fn(u64) -> Option<T> + Sync) -> Option<(u64, T)> {
     let next = AtomicU64::new(0);
+    let end = AtomicU64::new(count);
     let work = || {
-        let mut found = BTreeSet::new();
         loop {
             let seed = next.fetch_add(1, Ordering::Relaxed);
-            if seed >= HISTORIES {
-                return found;
+            if seed >= end.load(Ordering::Relaxed) {
+                return None;
             }
-            let run = generate(seed, &Knobs::ALL, &look);
-            let result = std::panic::catch_unwind(|| check(&run));
-            assert!(result.is_ok(), "the history of seed {seed} fails");
-            found.extend(vouching(&run, &look));
+            if let Some(found) = check(seed) {
+                end.fetch_min(seed, Ordering::Relaxed);
+                return Some((seed + 1, found));
+            }
         }
     };
     let threads = thread::available_parallelism().map_or(1, usize::from);
-    let found: Vec<BTreeSet<Vouching>> = thread::scope(|scope| {
+    thread::scope(|scope| {
         let threads: Vec<_> = (0..threads.min(4)).map(|_| scope.spawn(work)).collect();
-        let results = threads.into_iter();
-        results
-            .map(|thread| thread.join().expect("no history fails"))
-            .collect()
+        let found = threads.into_iter().map(|thread| thread.join());
+        let found = found.filter_map(|found| found.expect("the check does not panic"));
+        found.min_by_key(|(tries, _)| *tries)
+    })
+}
+
+fn random_run(seed: u64) -> Run {
+    generate(seed, &Knobs::ALL, &look)
+}
+
+#[test]
+fn fixed_histories() {
+    let found = first(HISTORIES, |seed| {
+        let run = random_run(seed);
+        check(&run).err().map(|failure| (run, failure))
     });
-    let found: BTreeSet<Vouching> = found.into_iter().flatten().collect();
-    assert_eq!(found, Vouching::ALL.into());
+    if let Some((tries, (run, _))) = found {
+        let (run, failure) = shorten(run, &start(Mistake::None));
+        let seed = tries - 1;
+        panic!(
+            "the history of seed {seed} fails\n{}",
+            describe(&run, &failure)
+        );
+    }
+}
+
+#[test]
+fn every_vouching_case_is_reached() {
+    const COUNT: u64 = 1000;
+    let counts: BTreeMap<Vouching, AtomicU64> =
+        Vouching::ALL.map(|case| (case, AtomicU64::new(0))).into();
+    first(COUNT, |seed| {
+        for case in vouching(&random_run(seed), &look) {
+            counts[&case].fetch_add(1, Ordering::Relaxed);
+        }
+        None::<()>
+    });
+    println!("of {COUNT}: {counts:#?}");
+    for (case, count) in counts {
+        assert!(count.into_inner() >= COUNT / 100, "{case:?} is rare");
+    }
+}
+
+/// What a model does wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mistake {
+    None,
+    // In the rules.
+    /// A `Put` closes all versions of the node that are here, whether it names them or not.
+    ClosesWhatNobodyNamed,
+    /// An entry of a removed device vouches for others.
+    RemovedCanVouch,
+    /// Of several removals, only the one with the smallest number counts.
+    SmallestRemoval,
+    /// If the end that a removal names is missing, the entries with smaller numbers count.
+    MissingEndByNumber,
+
+    // In what the model says about them.
+    HidesLoss,
+    HidesRefused,
+    CoversNothing,
+    NamesNothing,
+    ForgetsApplied,
+    /// The program does not tell the model at the start what it had applied, or tells the cuts only
+    /// after the entries.
+    StartsWithoutApplied,
+    LearnsOfCutsTooLate,
+    LeavesOutApplied,
+    LeavesOutDropped,
+    LeavesOutRejected,
+    LeavesOutNodes,
+    LeavesOutLogs,
+    ClosingDropsEntries,
+    Panics,
+}
+
+/// The model with a mistake. A mistake in the rules changes what the model gets.
+#[derive(Clone)]
+struct Taught {
+    mistake: Mistake,
+    own: DeviceId,
+    received: Vec<Input>,
+    late: Vec<Cut>,
+    state: FolderState,
+}
+
+fn start(mistake: Mistake) -> impl Fn(DeviceId, BTreeSet<LogHead>, Vec<Cut>) -> Taught + Copy {
+    move |own, mut applied, mut cuts| {
+        if mistake == Mistake::StartsWithoutApplied {
+            applied.clear();
+        }
+        let mut late = vec![];
+        if mistake == Mistake::LearnsOfCutsTooLate {
+            late.append(&mut cuts);
+        }
+        let mut taught = Taught {
+            mistake,
+            own,
+            received: cuts.into_iter().map(Input::Cut).collect(),
+            late,
+            state: FolderState::new(own, applied, []),
+        };
+        taught.build_again();
+        taught
+    }
+}
+
+fn entry_of(input: &Input) -> Option<&Entry> {
+    match input {
+        Input::Entry(entry) => Some(entry),
+        Input::Cut(_) => None,
+    }
+}
+
+fn ops(entry: &Entry) -> &[Op] {
+    match &entry.content {
+        Content::Opened(body) => &body.ops,
+        _ => &[],
+    }
+}
+
+impl Taught {
+    fn has_wrong_rules(&self) -> bool {
+        matches!(
+            self.mistake,
+            Mistake::ClosesWhatNobodyNamed
+                | Mistake::RemovedCanVouch
+                | Mistake::SmallestRemoval
+                | Mistake::MissingEndByNumber
+        )
+    }
+
+    fn take(&mut self, inputs: Vec<Input>) -> Changed {
+        if self.has_wrong_rules() {
+            let before = self.state.clone();
+            self.received.extend(inputs);
+            self.build_again();
+            return self.changed_since(&before);
+        }
+        let mut entries = vec![];
+        let mut changed = Changed::default();
+        for input in inputs {
+            match input {
+                Input::Entry(entry) => entries.push(entry),
+                Input::Cut(cut) => changed = self.state.cut(cut),
+            }
+        }
+        if !entries.is_empty() {
+            changed = self.state.insert(entries);
+        }
+        for cut in std::mem::take(&mut self.late) {
+            self.state.cut(cut);
+        }
+        changed
+    }
+
+    fn build_again(&mut self) {
+        let mut inputs = self.received.clone();
+        match self.mistake {
+            Mistake::ClosesWhatNobodyNamed => close_everything(&mut inputs),
+            Mistake::RemovedCanVouch => let_removed_vouch(&mut inputs),
+            Mistake::SmallestRemoval => keep_smallest_removal(&mut inputs),
+            Mistake::MissingEndByNumber => take_ends_by_number(&mut inputs),
+            _ => {}
+        }
+        let cuts = inputs.iter().filter_map(|input| match input {
+            Input::Cut(cut) => Some(cut.clone()),
+            Input::Entry(_) => None,
+        });
+        let applied = self.state.applied().clone();
+        self.state = FolderState::new(self.own, applied, cuts);
+        let entries = inputs.iter().filter_map(entry_of);
+        self.state.insert(entries.cloned());
+    }
+
+    /// Names too much, which is allowed.
+    fn changed_since(&self, before: &FolderState) -> Changed {
+        let [old, new] = [before, &self.state].map(|state| state.snapshot());
+        let entries = self.received.iter().filter_map(entry_of);
+        let entries: BTreeMap<Hash32, &Entry> = entries.map(|entry| (entry.hash, entry)).collect();
+        let acting = |snapshot: &Snapshot| {
+            let tips = snapshot.logs.values().flat_map(|log| log.tips.keys());
+            let mut acting = BTreeSet::new();
+            for tip in tips {
+                let mut next = entries.get(&tip.hash);
+                while let Some(entry) = next
+                    && acting.insert(entry.head())
+                {
+                    next = entries.get(&entry.prev_hash);
+                }
+            }
+            acting
+        };
+        let (was, is) = (acting(&old), acting(&new));
+        let refused = self.state.rejected().keys();
+        let known = before.rejected();
+        let nodes = [&old, &new].map(|snapshot| snapshot.nodes.keys().chain(snapshot.pins.keys()));
+        let nodes = nodes.into_iter().flatten().copied();
+        let all_ops = entries.values().flat_map(|entry| ops(entry));
+        let named = all_ops.filter_map(|op| match op {
+            Op::Move { node, .. } | Op::Delete { node, .. } | Op::Unpin { node, .. } => Some(*node),
+            _ => None,
+        });
+        let logs = [&old, &new].map(|snapshot| snapshot.logs.keys());
+        let logs = logs.into_iter().flatten().copied();
+        Changed {
+            applied: is.difference(&was).copied().collect(),
+            dropped: was.difference(&is).copied().collect(),
+            rejected: refused
+                .filter(|e| !known.contains_key(e))
+                .copied()
+                .collect(),
+            nodes: nodes.chain(named).collect(),
+            logs: logs
+                .chain(entries.values().map(|entry| entry.at.log()))
+                .collect(),
+        }
+    }
+}
+
+fn close_everything(inputs: &mut [Input]) {
+    let mut versions: BTreeMap<NodeId, BTreeSet<OpId>> = BTreeMap::new();
+    for input in inputs {
+        let Input::Entry(Entry {
+            hash,
+            content: Content::Opened(body),
+            ..
+        }) = input
+        else {
+            continue;
+        };
+        for (op, change) in body.ops.iter_mut().enumerate() {
+            if let Op::Put { node, base, .. } = change {
+                let known = versions.entry(*node).or_default();
+                base.extend(known.iter().map(|id| VersionId::from(*id)));
+                known.insert(OpId {
+                    entry: *hash,
+                    op: op as u16,
+                });
+            }
+        }
+    }
+}
+
+type Removal<'a> = (DeviceId, &'a mut BTreeMap<u64, BTreeSet<LastEntry>>);
+
+fn removals(inputs: &mut [Input]) -> impl Iterator<Item = Removal<'_>> {
+    inputs.iter_mut().filter_map(|input| match input {
+        Input::Cut(Cut::Device { device, logs }) => Some((*device, logs)),
+        _ => None,
+    })
+}
+
+fn let_removed_vouch(inputs: &mut [Input]) {
+    let removed: BTreeSet<DeviceId> = removals(inputs).map(|(device, _)| device).collect();
+    let entries: Vec<Entry> = inputs.iter().filter_map(entry_of).cloned().collect();
+    let heads: BTreeSet<LogHead> = entries.iter().map(Entry::head).collect();
+    let named = entries
+        .iter()
+        .filter(|entry| removed.contains(&entry.at.device));
+    let named = named.flat_map(|entry| match &entry.content {
+        Content::Opened(body) => &body.deps[..],
+        _ => &[],
+    });
+    let named: Vec<&LogHead> = named.filter(|name| heads.contains(name)).collect();
+    for (device, logs) in removals(inputs) {
+        for name in named.iter().filter(|name| name.entry.device == device) {
+            logs.entry(name.entry.incarnation)
+                .or_default()
+                .insert(LastEntry {
+                    seq: name.entry.seq,
+                    hash: name.hash,
+                });
+        }
+    }
+}
+
+fn keep_smallest_removal(inputs: &mut [Input]) {
+    let number = |ends: Option<&BTreeSet<LastEntry>>| {
+        let ends = ends.into_iter().flatten();
+        ends.map(|end| end.seq).max().unwrap_or(0)
+    };
+    let mut smallest: BTreeMap<DeviceId, BTreeMap<u64, BTreeSet<LastEntry>>> = BTreeMap::new();
+    for (device, logs) in removals(inputs) {
+        let kept = smallest.entry(device).or_insert_with(|| logs.clone());
+        kept.retain(|log, ends| {
+            if number(logs.get(log)) < number(Some(ends)) {
+                *ends = logs.get(log).cloned().unwrap_or_default();
+            }
+            !ends.is_empty()
+        });
+    }
+    for (device, logs) in removals(inputs) {
+        logs.clone_from(&smallest[&device]);
+    }
+}
+
+fn take_ends_by_number(inputs: &mut [Input]) {
+    let entries: Vec<Entry> = inputs.iter().filter_map(entry_of).cloned().collect();
+    for (device, logs) in removals(inputs) {
+        for (incarnation, ends) in logs {
+            let of_log = |entry: &&Entry| entry.at.log() == (device, *incarnation);
+            for end in ends.clone() {
+                if entries.iter().any(|entry| entry.hash == end.hash) {
+                    continue;
+                }
+                let before = entries.iter().filter(of_log);
+                let before = before.filter(|entry| entry.at.seq < end.seq);
+                let last = before.max_by_key(|entry| entry.at.seq);
+                ends.extend(last.map(|entry| LastEntry {
+                    seq: entry.at.seq,
+                    hash: entry.hash,
+                }));
+            }
+        }
+    }
+}
+
+impl Rules for Taught {
+    fn insert(&mut self, entries: Vec<Entry>) -> Changed {
+        let unpins = |entry: &Entry| ops(entry).iter().any(|op| matches!(op, Op::Unpin { .. }));
+        if self.mistake == Mistake::Panics && entries.iter().any(unpins) {
+            panic!("nobody has thought of an `Unpin`");
+        }
+        let mut changed = self.take(entries.into_iter().map(Input::Entry).collect());
+        match self.mistake {
+            Mistake::LeavesOutApplied => changed.applied.clear(),
+            Mistake::LeavesOutRejected => changed.rejected.clear(),
+            Mistake::LeavesOutNodes => changed.nodes.clear(),
+            Mistake::LeavesOutLogs => changed.logs.clear(),
+            _ => {}
+        }
+        changed
+    }
+
+    fn cut(&mut self, cut: Cut) -> Changed {
+        let cut = match (self.mistake, cut) {
+            (Mistake::ClosingDropsEntries, Cut::Log { log, .. }) => Cut::Device {
+                device: log.0,
+                logs: BTreeMap::new(),
+            },
+            (_, cut) => cut,
+        };
+        let mut changed = self.take(vec![Input::Cut(cut)]);
+        if self.mistake == Mistake::LeavesOutDropped {
+            changed.dropped.clear();
+        }
+        changed
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut snapshot = self.state.snapshot();
+        if self.mistake == Mistake::HidesLoss {
+            let is_loss = |notice: &Notice| matches!(notice, Notice::Recoverable(_));
+            snapshot.notices.retain(|notice| !is_loss(notice));
+        }
+        snapshot
+    }
+
+    fn rejected(&self) -> BTreeMap<LogHead, Misplaced> {
+        match self.mistake {
+            Mistake::HidesRefused => BTreeMap::new(),
+            _ => self.state.rejected().clone(),
+        }
+    }
+
+    fn to_vouch(&self) -> BTreeSet<LogHead> {
+        self.state.to_vouch()
+    }
+
+    fn applied(&self) -> BTreeSet<LogHead> {
+        match self.mistake {
+            Mistake::ForgetsApplied => BTreeSet::new(),
+            _ => self.state.applied().clone(),
+        }
+    }
+
+    fn covered(&self, entry: Hash32) -> BTreeSet<Hash32> {
+        match self.mistake {
+            Mistake::CoversNothing => BTreeSet::new(),
+            _ => self.state.covered(entry),
+        }
+    }
+
+    fn deps_for(&self, log: LogId) -> Vec<LogHead> {
+        match self.mistake {
+            Mistake::NamesNothing => vec![],
+            _ => self.state.deps_for(log),
+        }
+    }
+}
+
+/// The first history that shows the mistake.
+fn find(mistake: Mistake) -> (Run, Failure) {
+    let found = first(HISTORIES, |seed| {
+        let run = random_run(seed);
+        let failure = check_with(&run, &start(mistake)).err()?;
+        Some((run, failure))
+    });
+    let (tries, found) = found.unwrap_or_else(|| panic!("nobody finds {mistake:?}"));
+    println!("{mistake:?} is found in history {tries}");
+    found
+}
+
+fn count_ops(run: &Run) -> usize {
+    let inputs = run.story.numbered();
+    let entries = inputs.values().filter_map(entry_of);
+    entries.map(|entry| ops(entry).len()).sum()
+}
+
+/// Without a mistake, the models of these tests are right. Otherwise something else could be found.
+#[test]
+fn right_model_passes() {
+    let found = first(200, |seed| {
+        check_with(&random_run(seed), &start(Mistake::None)).err()
+    });
+    assert_eq!(found, None);
+}
+
+fn assert_found_and_shrunk(mistake: Mistake) {
+    let (run, _) = find(mistake);
+    let (short, failure) = shorten(run, &start(mistake));
+    let text = describe(&short, &failure);
+    let is_difference = matches!(
+        failure,
+        Failure::DiffersFromReference {
+            answer: Answer::Snapshot,
+            ..
+        }
+    );
+    assert!(is_difference, "{text}");
+    assert!(count_ops(&short) <= 10, "{text}");
+    assert_eq!(check(&short), Ok(()), "{text}");
+}
+
+#[test]
+fn taught_mistake_is_found_and_shrunk() {
+    assert_found_and_shrunk(Mistake::ClosesWhatNobodyNamed);
+}
+
+#[test]
+fn taught_cut_mistakes_are_found() {
+    for mistake in [
+        Mistake::RemovedCanVouch,
+        Mistake::SmallestRemoval,
+        Mistake::MissingEndByNumber,
+    ] {
+        assert_found_and_shrunk(mistake);
+    }
+}
+
+#[test]
+fn every_wrong_answer_is_found() {
+    type Expected = fn(&Failure) -> bool;
+    fn is_about(failure: &Failure, expected: Answer) -> bool {
+        matches!(failure, Failure::DiffersFromReference { answer, .. } if *answer == expected)
+    }
+    let after_start = |failure: &Failure| {
+        matches!(
+            failure,
+            Failure::DiffersFromReference {
+                restarted: true,
+                answer: Answer::ToVouch | Answer::Applied,
+                ..
+            }
+        )
+    };
+    let mistakes: [(Mistake, Expected); 14] = [
+        (Mistake::HidesLoss, |f| is_about(f, Answer::Snapshot)),
+        (Mistake::HidesRefused, |f| is_about(f, Answer::Rejected)),
+        (Mistake::CoversNothing, |f| {
+            matches!(
+                f,
+                Failure::DiffersFromReference {
+                    answer: Answer::Covered(_),
+                    ..
+                }
+            )
+        }),
+        (Mistake::NamesNothing, |f| is_about(f, Answer::Deps)),
+        (Mistake::ForgetsApplied, |f| is_about(f, Answer::Applied)),
+        (Mistake::StartsWithoutApplied, after_start),
+        (Mistake::LearnsOfCutsTooLate, after_start),
+        (Mistake::LeavesOutApplied, |f| {
+            is_about(f, Answer::NewlyApplied)
+        }),
+        (Mistake::LeavesOutDropped, |f| is_about(f, Answer::Dropped)),
+        (Mistake::LeavesOutRejected, |f| {
+            is_about(f, Answer::NewlyRejected)
+        }),
+        (
+            Mistake::LeavesOutNodes,
+            |f| matches!(f, Failure::ChangeNotNamed { nodes, .. } if !nodes.is_empty()),
+        ),
+        (
+            Mistake::LeavesOutLogs,
+            |f| matches!(f, Failure::ChangeNotNamed { logs, .. } if !logs.is_empty()),
+        ),
+        (Mistake::ClosingDropsEntries, |f| {
+            matches!(f, Failure::Cancelled { .. })
+        }),
+        (Mistake::Panics, |f| {
+            matches!(f, Failure::Panicked { place, message }
+                if place.contains("histories.rs") && message.contains("nobody has thought"))
+        }),
+    ];
+    for (mistake, is_expected) in mistakes {
+        let (_, failure) = find(mistake);
+        assert!(is_expected(&failure), "{mistake:?}: {failure:?}");
+    }
+}
+
+/// The state of every device at the end of a history.
+fn ends(run: &Run) -> BTreeMap<DeviceId, End> {
+    let ends = run.devices().into_iter().map(|device| {
+        let state = replay(run, device, &start(Mistake::None)).expect("the model is right");
+        let end = End {
+            snapshot: state.snapshot(),
+            to_vouch: state.to_vouch(),
+        };
+        (device, end)
+    });
+    ends.collect()
+}
+
+/// If both implementations make the same mistake, only these checks are left. So both are wrong
+/// here: the state that `change` makes is what all devices end with.
+#[test]
+fn every_wrong_end_is_found() {
+    fn of_all(ends: &mut BTreeMap<DeviceId, End>, mut change: impl FnMut(&mut End)) {
+        ends.values_mut().for_each(&mut change);
+    }
+    type Change = fn(&Run, &mut BTreeMap<DeviceId, End>);
+    type Expected = fn(&Failure) -> bool;
+    let changes: [(&str, Change, Expected); 7] = [
+        (
+            "one device has another state",
+            |run, ends| {
+                let removed = run.story.removed();
+                let mut left = ends.iter_mut().filter(|(id, _)| !removed.contains(id));
+                if let Some((_, end)) = left.next_back() {
+                    end.snapshot.notices.insert(Notice::NoCreate(NodeId::ROOT));
+                }
+            },
+            |failure| matches!(failure, Failure::Diverged { .. }),
+        ),
+        (
+            "something is left to vouch for",
+            |_, ends| {
+                of_all(ends, |end| {
+                    let mut logs = end.snapshot.logs.values();
+                    let tip = logs.find_map(|log| log.tips.keys().next().copied());
+                    end.to_vouch.extend(tip);
+                });
+            },
+            |failure| matches!(failure, Failure::NotVouched { .. }),
+        ),
+        (
+            "an entry waits for a closed log",
+            |_, ends| {
+                of_all(ends, |end| {
+                    let logs = &mut end.snapshot.logs;
+                    let mut closed = logs.values().filter(|log| log.end == LogEnd::Closed);
+                    let name = closed.find_map(|log| log.tips.keys().next().copied());
+                    let mut open = logs.values_mut().filter(|log| log.end == LogEnd::Open);
+                    if let Some((name, log)) = name.zip(open.next())
+                        && let Some(tip) = log.tips.keys().next()
+                    {
+                        let wait = Stop::Dependencies(BTreeSet::from([name]));
+                        log.stops.insert(*tip, wait);
+                    }
+                });
+            },
+            |failure| matches!(failure, Failure::WaitsForever { .. }),
+        ),
+        (
+            "a cut that is here does not close its log",
+            |_, ends| {
+                of_all(ends, |end| {
+                    for log in end.snapshot.logs.values_mut() {
+                        if log.end == LogEnd::Closed {
+                            log.end = LogEnd::Waiting;
+                        }
+                    }
+                });
+            },
+            |failure| matches!(failure, Failure::NotClosed { .. }),
+        ),
+        (
+            "nobody hears of a loss",
+            |_, ends| {
+                of_all(ends, |end| {
+                    let is_loss = |notice: &Notice| matches!(notice, Notice::Recoverable(_));
+                    end.snapshot.notices.retain(|notice| !is_loss(notice));
+                });
+            },
+            |failure| matches!(failure, Failure::Lost(_)),
+        ),
+        (
+            "a version is gone",
+            |_, ends| {
+                of_all(ends, |end| {
+                    for node in end.snapshot.nodes.values_mut() {
+                        node.versions.clear();
+                    }
+                });
+            },
+            |failure| matches!(failure, Failure::Lost(_)),
+        ),
+        (
+            "entries of a thief act that nobody has applied",
+            |run, ends| {
+                let inputs = run.story.build();
+                let entries = inputs.iter().filter_map(entry_of);
+                let stolen = entries.filter(|entry| run.stolen.contains(&entry.at.device));
+                let stolen: Vec<&Entry> = stolen.collect();
+                of_all(ends, |end| {
+                    for entry in &stolen {
+                        if let Some(log) = end.snapshot.logs.get_mut(&entry.at.log()) {
+                            log.tips.insert(entry.head(), 1);
+                        }
+                    }
+                });
+            },
+            |failure| matches!(failure, Failure::Imposed(_)),
+        ),
+    ];
+    for (name, change, is_expected) in changes {
+        let found = first(300, |seed| {
+            let run = random_run(seed);
+            let mut ends = ends(&run);
+            assert_eq!(check_ends(&run, &ends), Ok(()), "seed {seed}");
+            change(&run, &mut ends);
+            // Another check can find it first.
+            check_ends(&run, &ends).err().filter(is_expected)
+        });
+        let (tries, _) = found.unwrap_or_else(|| panic!("nobody finds that {name}"));
+        println!("history {tries} shows that {name}");
+    }
+}
+
+/// Whoever reads this has neither the hashes of the entries nor the seed.
+#[test]
+fn failure_is_printed_with_the_names_of_the_history() {
+    let (run, _) = find(Mistake::HidesLoss);
+    let (short, failure) = shorten(run, &start(Mistake::HidesLoss));
+    let text = describe(&short, &failure);
+    assert!(text.contains(&as_code(&short)), "{text}");
+    let difference: Vec<&str> = text.lines().filter(|line| line.starts_with('-')).collect();
+    let [line] = difference[..] else {
+        panic!("only one line is missing in the model:\n{text}");
+    };
+    assert!(line.contains("Recoverable(s"), "{line}");
+    for input in short.story.numbered().values() {
+        if let Input::Entry(entry) = input {
+            assert!(!text.contains(&format!("{:?}", entry.hash)), "{text}");
+        }
+    }
 }

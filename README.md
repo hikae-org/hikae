@@ -71,7 +71,7 @@ So far the workspace contains the crate structure and these libraries:
 - content-defined chunking of file contents;
 - the model, which computes the state of a folder from log entries in any delivery order: files and folders, their versions, conflicts, renames, deletions, pinned versions, and logs that have forked or contain damaged entries. If a rename would put a folder into itself, it is skipped. The model also works out what to call every file on a disk, so that the file system cannot take two files for one. When a device is removed, its entries after those that the removal names count only if another device has vouched for them. The model reports the changes that are lost this way. If the user gives up on them, or has to confirm a deletion of a removed device, it says what a device has to write. It does not yet say how to get lost changes back;
 - a second implementation of the synchronization rules, to check the model with. It is simple and slow;
-- histories to test synchronization with, some short and written by hand, and some random.
+- histories to test synchronization with, some short and written by hand, and some random, and a [simulator](#simulator) that checks the model with them.
 
 The records about the members of the group, in `proto/membership.proto`, are only a draft that no code reads. The `hikae` and `hikaed` programs do nothing yet.
 
@@ -90,6 +90,24 @@ cargo clippy --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 ```
+
+### Simulator
+
+The simulator makes random histories of a few devices that share a folder: edits, renames and deletions, entries that arrive late, twice or never, wrong clocks, devices restored from old backups, forked logs, removed and stolen devices. Each device gets its entries one by one. After every one, the simulator compares the model with the second implementation. It also checks that all devices end with the same state, that no change is lost without a message, and that a stolen device gets nothing in after its removal unless another device had already applied it.
+
+This is still about the model alone. There is no disk and no network in a history.
+
+`cargo test` checks a fixed set of histories. To check more, run:
+
+```sh
+cargo run --profile sim -p hikae-sim -- --histories 1000000 --first-seed 0
+```
+
+It uses all cores unless you give `--threads`. While it runs, it prints its speed, the time left and the seed from which an interrupted run can go on. At the end it prints how many histories had each kind of situation. `--minutes` ends it after some time. A history that takes more than 60 seconds or 256 MB counts as a failure. `--history-seconds` and `--history-megabytes` change these limits.
+
+A seed always gives the same history, as long as the simulator itself does not change. If a history fails, the program stops, prints its seed, makes the history shorter, and prints it as Rust code together with what is wrong. To keep it as a test, put the code into a file in `crates/sim/tests/regressions/` and add its name to `main.rs` there.
+
+Every night, the simulator checks new histories for 20 minutes.
 
 ### Fuzzing
 

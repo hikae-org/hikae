@@ -5,9 +5,11 @@
 //! can check from the history alone that [no change was lost](oracle).
 //!
 //! With the feature `reference`, which is on by default, it also has a second implementation of
-//! the synchronization rules, to compare the first one with.
+//! the synchronization rules, and [compares](compare) the first one with it.
 
 pub mod cases;
+#[cfg(feature = "reference")]
+pub mod compare;
 pub mod deliver;
 pub mod generate;
 pub mod oracle;

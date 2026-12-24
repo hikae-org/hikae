@@ -287,7 +287,7 @@ impl<'a> Known<'a> {
     }
 
     /// The entries that a device vouches for which was not removed.
-    fn vouched(&self) -> BTreeSet<Hash32> {
+    pub(crate) fn vouched(&self) -> BTreeSet<Hash32> {
         let members = self.entries.values().copied();
         let members = members.filter(|entry| !self.is_removed(entry.at.device));
         members
@@ -498,7 +498,7 @@ impl<'a> Known<'a> {
     }
 
     /// Whether nothing waits for the entries of this log, because one of its ends is here.
-    fn has_an_end(&self, at: &EntryRef) -> bool {
+    pub(crate) fn has_an_end(&self, at: &EntryRef) -> bool {
         let mut closings = self.closings.iter().filter(|(log, _)| *log == at.log());
         self.removals_of(at).any(|ends| is_here(&ends))
             || closings.any(|(_, end)| {

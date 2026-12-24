@@ -10,17 +10,36 @@ publish.workspace = true
 
 [features]
 default = ["reference"]
-# A second implementation of the synchronization rules, to compare the first one with.
-reference = []
+# A second implementation of the synchronization rules, and `hikae-sim`, which compares the first one
+# with it.
+reference = ["dep:stats_alloc"]
 
 [dependencies]
 crypto.workspace = true
 model.workspace = true
+stats_alloc = { workspace = true, optional = true }
 wire.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
+
+[[bin]]
+name = "hikae-sim"
+path = "src/main.rs"
+required-features = ["reference"]
+
+[[test]]
+name = "histories"
+required-features = ["reference"]
+
+[[test]]
+name = "program"
+required-features = ["reference"]
+
+[[test]]
+name = "regressions"
+required-features = ["reference"]
 
 [[test]]
 name = "reference"

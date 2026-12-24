@@ -1,0 +1,35 @@
+//! Histories that a wrong model has failed once.
+//!
+//! The history itself is kept, not its seed: after a change of the generator, a seed stands for another
+//! one. `hikae-sim` prints a failing history as a function. To keep it, put the function into a new file
+//! here, make it `pub`, say at the top what was wrong, and add the name of the file below in both places.
+
+use hikae_sim::compare::{check, describe};
+
+mod every_settle_counts_for_the_time;
+mod folder_placed_again;
+mod order_of_two_branches;
+mod removal_takes_back_a_rename;
+mod vouching_after_a_backup;
+
+macro_rules! check_histories {
+    ($($name:ident,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                let run = $name::history();
+                if let Err(failure) = check(&run) {
+                    panic!("{}", describe(&run, &failure));
+                }
+            }
+        )*
+    };
+}
+
+check_histories! {
+    every_settle_counts_for_the_time,
+    folder_placed_again,
+    order_of_two_branches,
+    removal_takes_back_a_rename,
+    vouching_after_a_backup,
+}
