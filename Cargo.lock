@@ -498,6 +498,7 @@ version = "0.0.0"
 dependencies = [
  "hikae-chunker",
  "hikae-crypto",
+ "hikae-model",
  "hikae-wire",
 ]
 

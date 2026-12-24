@@ -11,6 +11,7 @@ publish.workspace = true
 [dev-dependencies]
 chunker.workspace = true
 crypto.workspace = true
+model.workspace = true
 wire.workspace = true
 
 [[test]]
