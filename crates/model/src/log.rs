@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wire::{EntryBody, EntryRef, Hash32, LogHead, MAX_BODY_BYTES, Op};
 
 use crate::input::{Content, Entry, LogId};
+use crate::seen::{LogNo, Seen, SeenNumbers};
 use crate::snapshot::{LogEnd, LogView, Misplaced, OpId, Order, Stop};
 
 /// The `prev_hash` of the first entry of a log.
@@ -29,6 +30,14 @@ pub(crate) struct OpNo {
     pub(crate) op: u16,
 }
 
+impl OpNo {
+    pub(crate) const FIRST: Self = Self { entry: 0, op: 0 };
+    pub(crate) const LAST: Self = Self {
+        entry: EntryNo::MAX,
+        op: u16::MAX,
+    };
+}
+
 /// All logs of a folder.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Logs {
@@ -46,11 +55,19 @@ pub(crate) struct Logs {
     /// Accepted entries, each after a name in its `deps` that does not act. An entry with
     /// another log or number than the name does not end the waiting.
     waiting: BTreeSet<(LogHead, EntryNo)>,
+    /// What [`Accepted::seen`] stands for.
+    seen: SeenNumbers,
+    /// The log and the number of each entry that acting entries name, and the log of these.
+    names: BTreeSet<(LogNo, u64, LogNo)>,
+    /// How often something was looked up in `seen` or `names`.
+    #[cfg(test)]
+    pub(crate) steps: std::cell::Cell<usize>,
 }
 
 #[derive(Debug, Clone)]
 struct Accepted {
     entry: Entry,
+    log: LogNo,
     before: Option<EntryNo>,
     /// The accepted entries right after this one. More than one is a fork.
     next: Vec<EntryNo>,
@@ -58,10 +75,14 @@ struct Accepted {
     waits_for: usize,
     /// The logical time. `None` until the entry acts.
     time: Option<u64>,
+    /// The largest number of every log in `deps` of this entry and of those before it. Nothing
+    /// until the entry acts.
+    seen: Seen,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Log {
+    no: LogNo,
     /// How many entries are accepted, and the largest number among them.
     accepted: u64,
     last_seq: u64,
@@ -169,6 +190,7 @@ impl Logs {
             is_free = before.time.is_some();
         }
         let log = self.log_mut(entry.at.log());
+        let log_no = log.no;
         log.accepted += 1;
         log.last_seq = log.last_seq.max(entry.at.seq);
         if is_free {
@@ -178,10 +200,12 @@ impl Logs {
         self.numbers.insert(entry.hash, no);
         self.entries.push(Accepted {
             entry,
+            log: log_no,
             before,
             next: vec![],
             waits_for: 0,
             time: None,
+            seen: Seen::default(),
         });
         no
     }
@@ -214,8 +238,9 @@ impl Logs {
             let head = accepted.entry.head();
             let before = accepted.before;
             let next = accepted.next.clone();
-            let deps = deps(&self.accepted(no).entry).iter();
-            let named: Vec<EntryNo> = deps.filter_map(|name| self.acting(name)).collect();
+            let deps = deps(&self.accepted(no).entry).to_vec();
+            let named: Vec<EntryNo> = deps.iter().filter_map(|name| self.acting(name)).collect();
+            self.see(no, &deps);
 
             let log = self.log_mut(head.entry.log());
             log.stopped.remove(&no);
@@ -239,6 +264,20 @@ impl Logs {
                 queue.push(no);
             }
         }
+    }
+
+    /// Notes the numbers that this entry names, and those that are known from the one before it.
+    fn see(&mut self, no: EntryNo, deps: &[LogHead]) {
+        let Accepted {
+            before, log: own, ..
+        } = *self.accepted(no);
+        let mut seen = before.map_or_else(Seen::default, |before| self.accepted(before).seen);
+        for name in deps {
+            let log = self.log_mut(name.entry.log()).no;
+            self.names.insert((log, name.entry.seq, own));
+            seen = self.seen.raise(seen, log, name.entry.seq);
+        }
+        self.accepted_mut(no).seen = seen;
     }
 
     /// The logical time of an entry that is about to act. `None` if something is still missing,
@@ -283,7 +322,11 @@ impl Logs {
     }
 
     fn log_mut(&mut self, id: LogId) -> &mut Log {
-        self.logs.entry(id).or_default()
+        let next = self.logs.len();
+        self.logs.entry(id).or_insert_with(|| Log {
+            no: LogNo::try_from(next).expect("fewer logs than fit into memory"),
+            ..Log::default()
+        })
     }
 
     pub(crate) fn rejected(&self) -> &BTreeMap<LogHead, Misplaced> {
@@ -412,6 +455,41 @@ impl Logs {
     fn branch(&self, no: EntryNo) -> impl Iterator<Item = &Entry> {
         let branch = std::iter::successors(Some(no), |no| self.accepted(*no).before);
         branch.map(|no| &self.accepted(no).entry)
+    }
+
+    /// The largest number of this log that an acting entry has seen: its own one or that of an
+    /// entry before it, if they are in this log, or one that they name in `deps`. 0 if there is
+    /// none.
+    ///
+    /// Only numbers count here, so the branches of the log are not told apart.
+    pub(crate) fn last_seen(&self, by: EntryNo, log: LogNo) -> u64 {
+        self.count_step();
+        match self.number(by) {
+            // An entry never names its own log.
+            (own, seq) if own == log => seq,
+            _ => self.seen.get(self.accepted(by).seen, log),
+        }
+    }
+
+    /// The logs with an acting entry that names this number of a log or a larger one. A log can be
+    /// there several times.
+    pub(crate) fn naming(&self, log: LogNo, seq: u64) -> impl Iterator<Item = LogNo> {
+        let names = (log, seq, LogNo::MIN)..=(log, u64::MAX, LogNo::MAX);
+        self.names.range(names).map(|(.., by)| {
+            self.count_step();
+            *by
+        })
+    }
+
+    fn count_step(&self) {
+        #[cfg(test)]
+        self.steps.update(|steps| steps + 1);
+    }
+
+    /// The log and the number of an entry.
+    pub(crate) fn number(&self, no: EntryNo) -> (LogNo, u64) {
+        let Accepted { entry, log, .. } = self.accepted(no);
+        (*log, entry.at.seq)
     }
 
     pub(crate) fn acts(&self, no: EntryNo) -> bool {

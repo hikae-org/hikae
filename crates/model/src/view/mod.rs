@@ -352,7 +352,7 @@ mod tests {
         let names = prop::sample::select(&["a.txt", "A.txt", "a", ".hikae"][..]);
         let any = any::<prop::sample::Index>;
         let some = || prop::collection::vec(any(), 0..3);
-        let op = (0..10u8, nodes, parents, names, 0..3u8, some());
+        let op = (0..12u8, nodes, parents, names, 0..3u8, some());
         let ops = prop::collection::vec(op, 1..6);
         let written = (1..4u8, (0..6u8, any()), some(), 0..12u8, ops);
         let entries = prop::collection::vec(written, 1..12);
@@ -384,7 +384,7 @@ mod tests {
                             made.push((node, id));
                             put_over(node, base, content)
                         }
-                        7 => Op::Move {
+                        7..10 => Op::Move {
                             node,
                             parent,
                             name: name.to_owned(),
@@ -448,15 +448,49 @@ mod tests {
         nodes.map(|node| node.id).collect()
     }
 
+    /// The same as [`FolderState::list`], but every node is looked at.
+    fn slow_list(
+        snapshot: &Snapshot,
+        entries: &[Entry],
+        dir: &[NodeId],
+        rules: &NameRules,
+    ) -> Vec<Shown> {
+        let in_root = dir.contains(&ROOT);
+        let homeless = without_parent(snapshot);
+        let nodes = snapshot.nodes.values().filter_map(|node| {
+            let mut node = node.clone();
+            if homeless.contains(&node.id) {
+                // The first `Create` still has the name.
+                if let (None, Some(created)) = (&node.place, node.created) {
+                    let mut bodies = entries.iter().filter_map(|entry| match &entry.content {
+                        Content::Opened(body) if entry.hash == created.entry => Some(body),
+                        _ => None,
+                    });
+                    let op = &bodies.next().unwrap().ops[usize::from(created.op)];
+                    let Op::Create { parent, name, .. } = op else {
+                        panic!("{op:?} creates nothing")
+                    };
+                    node.place = Some((*parent, name.clone()));
+                }
+                return in_root.then_some(node);
+            }
+            let is_here = matches!(&node.place, Some((parent, _)) if dir.contains(parent));
+            is_here.then_some(node)
+        });
+        arrange(&nodes.collect::<Vec<_>>(), in_root, rules, &device)
+    }
+
     struct Tree {
         paths: BTreeSet<Vec<String>>,
         shown: Vec<Shown>,
+        dirs: Vec<Vec<NodeId>>,
     }
 
     fn walk(state: &FolderState, rules: &NameRules) -> Tree {
         let mut tree = Tree {
             paths: BTreeSet::new(),
             shown: vec![],
+            dirs: vec![],
         };
         let mut queue = vec![(vec![], vec![ROOT])];
         while let Some((path, dir)) = queue.pop() {
@@ -469,6 +503,7 @@ mod tests {
                 assert!(tree.paths.insert(path), "{shown:?}");
                 tree.shown.push(shown);
             }
+            tree.dirs.push(dir);
         }
         tree
     }
@@ -487,6 +522,7 @@ mod tests {
 
         #[test]
         fn every_active_version_is_visible_once(entries in any_entries(), size in 1..5usize) {
+            let all = &entries;
             let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
             for entries in entries.chunks(size) {
                 state.insert(entries.to_vec());
@@ -497,6 +533,10 @@ mod tests {
                 let shown_nodes: Vec<&NodeView> = shown_nodes.collect();
                 for rules in [NameRules::LINUX, NameRules::MACOS] {
                     let tree = walk(&state, &rules);
+                    for dir in &tree.dirs {
+                        let expected = slow_list(&snapshot, all, dir, &rules);
+                        prop_assert_eq!(state.list(dir, &rules, &device), expected);
+                    }
                     let main = tree.shown.iter().filter(|shown| !shown.is_conflict_copy);
                     let mut nodes: Vec<_> = main.flat_map(|shown| &shown.nodes).collect();
                     nodes.sort_unstable();
