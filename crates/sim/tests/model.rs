@@ -5258,3 +5258,415 @@ fn large_vouch_fits_into_entries() {
     assert_eq!(vouch(&mut state, B), 2);
     assert!(node(&state, F).shown);
 }
+
+// Answers
+
+/// Writes entries into a log, as a device does after an answer of its user. Every one names what
+/// `deps_for` says.
+fn publish(state: &mut FolderState, log: LogId, lists: Vec<Vec<Op>>) -> Vec<Entry> {
+    let mut written = Vec::new();
+    for ops in lists {
+        let tips = state.log(log).map(|log| log.tips).unwrap_or_default();
+        assert!(tips.len() < 2, "the log has a fork");
+        let last = tips.into_keys().next();
+        let seq = last.map_or(1, |last| last.entry.seq + 1);
+        let mut hash = [0xab; 32];
+        hash[0] = log.0.0[0];
+        hash[1..9].copy_from_slice(&log.1.to_be_bytes());
+        hash[9..17].copy_from_slice(&seq.to_be_bytes());
+        let body = EntryBody {
+            deps: state.deps_for(log),
+            wall_time_ms: 0,
+            ops,
+        };
+        assert_eq!(decode_body(&encode_body(&body)).as_ref(), Ok(&body));
+        let entry = Entry {
+            at: EntryRef {
+                device: log.0,
+                incarnation: log.1,
+                seq,
+            },
+            hash: Hash32(hash),
+            prev_hash: last.map_or(Hash32([0; 32]), |last| last.hash),
+            epoch: epoch(1),
+            content: Content::Opened(body),
+        };
+        let changed = state.insert([entry.clone()]);
+        assert_eq!(changed.applied.last(), Some(&entry.head()));
+        written.push(entry);
+    }
+    written
+}
+
+/// The contents of a file, the largest order first.
+fn contents(state: &FolderState, id: NodeId) -> Vec<Manifest> {
+    let versions = node(state, id).versions.into_iter();
+    let files = versions.map(|version| version.file.expect("this is not a folder"));
+    files.map(|file| file.manifest).collect()
+}
+
+fn inline(contents: &[u8]) -> Vec<Manifest> {
+    let manifests = contents
+        .iter()
+        .map(|id| Manifest::Inline(vec![chunk(*id, 1)]));
+    manifests.collect()
+}
+
+/// A:1 makes F with the contents 1, 2 and 2, and a folder, and pins the versions of F. X:1 deletes
+/// everything but the first version, and unpins. B vouches for it, but the removal of X does not cover
+/// it. All of this is in the state of C.
+fn unconfirmed() -> (Story, FolderState, [StepNo; 2]) {
+    let mut story = Story::default();
+    let ops = vec![
+        create(F, ROOT),
+        put(F, &[], 1),
+        put(F, &[], 2),
+        put(F, &[], 2),
+        create(D, ROOT),
+        create(D, ROOT),
+    ];
+    let a1 = story.write(A, None, &[], ops);
+    let pin = |op| Op::Pin {
+        node: F,
+        version: version(a1, op),
+    };
+    let a2 = story.write(A, Some(a1), &[], vec![pin(1), pin(2), pin(1)]);
+    let unpin = Op::Unpin {
+        node: F,
+        pins: (0..3).map(|op| version(a2, op)).collect(),
+    };
+    let ops = vec![
+        delete(F, &[version(a1, 2), version(a1, 3)]),
+        delete(D, &[version(a1, 4), version(a1, 5)]),
+        unpin,
+    ];
+    let x1 = story.write(X, None, &[a2], ops);
+    story.write(B, None, &[x1], vec![]);
+    story.cut_device(X.0, &[]);
+    let mut state = FolderState::new(C.0, BTreeSet::new(), []);
+    for input in story.build() {
+        give(&mut state, input);
+    }
+    let asked = [
+        Notice::UnconfirmedDelete(op_id(&story, x1, 0)),
+        Notice::UnconfirmedDelete(op_id(&story, x1, 1)),
+        Notice::UnconfirmedUnpin(op_id(&story, x1, 2)),
+    ];
+    assert_eq!(notices(&state), asked);
+    (story, state, [a1, x1])
+}
+
+/// What is closed or cancelled already is not named, and there is no answer if nothing is left.
+#[test]
+fn confirm_names_only_active_versions() {
+    let (story, mut state, [a1, x1]) = unconfirmed();
+    let [of_file, of_dir, of_pins] = [0, 1, 2].map(|op| op_id(&story, x1, op));
+    let named = |step, op| VersionId::from(op_id(&story, step, op));
+    let a2 = StepNo(1);
+    let expected = delete(F, &[named(a1, 2), named(a1, 3)]);
+    assert_eq!(state.confirm_delete(of_file), Some(expected));
+    let unpin = |pins: &[VersionId]| Op::Unpin {
+        node: F,
+        pins: pins.to_vec(),
+    };
+    let pins = [0, 1, 2].map(|op| named(a2, op));
+    assert_eq!(state.confirm_unpin(of_pins), Some(unpin(&pins)));
+
+    // Another device has done a part of it.
+    let ops = vec![put(F, &[named(a1, 2)], 3), unpin(&[pins[0], pins[1]])];
+    publish(&mut state, A, vec![ops]);
+    let expected = delete(F, &[named(a1, 3)]);
+    assert_eq!(state.confirm_delete(of_file), Some(expected.clone()));
+    assert_eq!(state.confirm_unpin(of_pins), Some(unpin(&pins[2..])));
+    let expected_dir = delete(D, &[named(a1, 4), named(a1, 5)]);
+    assert_eq!(state.confirm_delete(of_dir), Some(expected_dir.clone()));
+
+    // These are not the operations that somebody asked about.
+    for other in [of_pins, op_id(&story, a1, 1), op_id(&story, x1, 9)] {
+        assert_eq!(state.confirm_delete(other), None);
+        assert_eq!(state.keep_deleted(other), []);
+    }
+    for other in [of_file, op_id(&story, a2, 0), op_id(&story, x1, 9)] {
+        assert_eq!(state.confirm_unpin(other), None);
+        assert_eq!(state.keep_pinned(other), []);
+    }
+
+    publish(
+        &mut state,
+        C,
+        vec![vec![expected, expected_dir, unpin(&pins[2..])]],
+    );
+    assert_eq!(notices(&state), []);
+    assert_eq!(contents(&state, F), inline(&[3, 1]));
+    assert!(!node(&state, D).shown);
+    assert_eq!(state.snapshot().pins, BTreeMap::new());
+    for op in [of_file, of_dir, of_pins] {
+        assert_eq!(state.confirm_delete(op), None);
+        assert_eq!(state.confirm_unpin(op), None);
+        assert_eq!(state.keep_deleted(op), []);
+        assert_eq!(state.keep_pinned(op), []);
+    }
+    // A deletion that has an effect is not asked about.
+    let last = *state.log(C).unwrap().tips.keys().next().unwrap();
+    let last = OpId {
+        entry: last.hash,
+        op: 0,
+    };
+    assert_eq!(state.confirm_delete(last), None);
+}
+
+/// What the user keeps does not depend on the deletion any more, so a later removal that confirms it
+/// changes nothing.
+#[test]
+fn what_is_kept_stays() {
+    let (mut story, mut state, [a1, x1]) = unconfirmed();
+    let [of_file, of_dir, of_pins] = [0, 1, 2].map(|op| op_id(&story, x1, op));
+    publish(
+        &mut state,
+        A,
+        vec![vec![create(E, ROOT), rename(D, E, "d")]],
+    );
+    let before = state.snapshot();
+
+    let file = state.keep_deleted(of_file);
+    let dir = state.keep_deleted(of_dir);
+    let pins = state.keep_pinned(of_pins);
+    // Equal contents need only one version.
+    let named = |step, op| VersionId::from(op_id(&story, step, op));
+    assert_eq!(file, [put(F, &[named(a1, 2), named(a1, 3)], 2)]);
+    let created = Op::Create {
+        node: D,
+        parent: E,
+        name: "d".to_owned(),
+    };
+    assert_eq!(dir, [created, delete(D, &[named(a1, 4), named(a1, 5)])]);
+    let a2 = StepNo(1);
+    let pin = |op| Op::Pin {
+        node: F,
+        version: named(a1, op),
+    };
+    let unpin = Op::Unpin {
+        node: F,
+        pins: [0, 1, 2].map(|op| named(a2, op)).to_vec(),
+    };
+    assert_eq!(pins, [pin(1), pin(2), unpin]);
+
+    // First the pins: the version that one of them keeps is replaced after that.
+    publish(&mut state, C, vec![pins, file, dir]);
+    let kept = state.snapshot();
+    assert_eq!(kept.notices, BTreeSet::new());
+    assert_eq!(contents(&state, F), inline(&[2, 1]));
+    assert_eq!(kept.nodes[&D].place, before.nodes[&D].place);
+    assert!(kept.nodes[&D].shown);
+    assert_eq!(kept.nodes[&D].versions.len(), 1);
+    let versions = |pins: &BTreeSet<(OpId, OpId)>| {
+        let versions = pins.iter().map(|(_, version)| *version);
+        versions.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(kept.pins[&F].len(), 2);
+    assert_eq!(versions(&kept.pins[&F]), versions(&before.pins[&F]));
+
+    let confirmed = story.cut_device(X.0, &[x1]);
+    give(&mut state, input(&story, confirmed));
+    let after = state.snapshot();
+    assert_eq!((after.nodes, after.pins), (kept.nodes, kept.pins));
+    assert_eq!(after.notices, BTreeSet::new());
+}
+
+/// Several versions with different contents stay different, and the last one stays the last one.
+#[test]
+fn different_contents_are_kept_apart() {
+    // The versions arrive in their order, or the last one comes first.
+    for (is_reversed, equal) in [(false, 2), (true, 3)] {
+        let mut story = Story::default();
+        let a1 = story.write(A, None, &[], vec![create(F, ROOT)]);
+        let mut versions = Vec::new();
+        for (no, content) in [3, 1, 2, 1].into_iter().enumerate() {
+            let ops = vec![Op::Put {
+                node: F,
+                base: vec![],
+                manifest: Manifest::Inline(vec![chunk(content, 1)]),
+                mtime: Mtime {
+                    secs: no as i64,
+                    nanos: 0,
+                },
+                exec: no == 3,
+            }];
+            let log = device(if is_reversed { 4 - no } else { no });
+            versions.push(version(story.write(log, None, &[a1], ops), 0));
+        }
+        let x1 = story.write(X, None, &[StepNo(4)], vec![delete(F, &versions)]);
+        story.write(B, None, &[x1], vec![]);
+        story.cut_device(X.0, &[]);
+        let mut state = state_of(&story);
+        let before = node(&state, F);
+        let ops = state.keep_deleted(op_id(&story, x1, 0));
+        assert_eq!(ops.len(), 3);
+        publish(&mut state, C, vec![ops]);
+        let files = |view: &NodeView| {
+            let files = view.versions.iter().map(|version| version.file.clone());
+            files.collect::<Vec<_>>()
+        };
+        // The earlier one of the equal versions is gone.
+        let mut expected = files(&before);
+        expected.remove(equal);
+        assert_eq!(files(&node(&state, F)), expected);
+        assert_eq!(notices(&state), []);
+    }
+}
+
+/// X:1 deletes F and cancels its pin, but it waits, or is lost, or all of it has an effect.
+#[test]
+fn answers_need_a_message() {
+    let mut story = Story::default();
+    let keep = Op::Pin {
+        node: F,
+        version: VersionId::SameEntry { op: 1 },
+    };
+    let a1 = story.write(A, None, &[], [file(F), vec![keep]].concat());
+    let a2 = story.write(A, Some(a1), &[], vec![]);
+    let cancel = Op::Unpin {
+        node: F,
+        pins: vec![version(a1, 2)],
+    };
+    let x1 = story.write(X, None, &[a2], vec![delete(F, &[version(a1, 1)]), cancel]);
+    let removal = story.cut_device(X.0, &[]);
+    for steps in [&[a1, x1][..], &[a1, x1, removal], &[a1, x1, a2]] {
+        let mut state = new_state();
+        for step in steps {
+            give(&mut state, input(&story, *step));
+        }
+        let [deleted, cancelled] = [0, 1].map(|op| op_id(&story, x1, op));
+        assert_eq!(state.confirm_delete(deleted), None);
+        assert_eq!(state.keep_deleted(deleted), []);
+        assert_eq!(state.confirm_unpin(cancelled), None);
+        assert_eq!(state.keep_pinned(cancelled), []);
+    }
+}
+
+proptest! {
+    /// Whatever is lost, the user can give up on it. The answer is an entry that the format allows, and
+    /// it ends exactly the message that the user has answered.
+    #[test]
+    fn every_message_can_be_dismissed(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+    ) {
+        let (story, _) = story_with_cuts(&choices, &cuts);
+        let (cuts, entries): (Vec<Input>, Vec<Input>) = random_order(&story, seed)
+            .into_iter()
+            .partition(|input| matches!(input, Input::Cut(_)));
+        let inputs: Vec<Input> = cuts.into_iter().chain(with_unreadable(entries, seed)).collect();
+        let mut state = new_state();
+        for input in &inputs {
+            give(&mut state, input.clone());
+        }
+        prop_assert_eq!(state.to_vouch(), BTreeSet::new());
+        let before = state.snapshot();
+        for end in lost(&state) {
+            let mut left = lost(&state);
+            left.remove(&end);
+            let mut answered = state.clone();
+            let ops = answered.dismiss(end);
+            let _written = publish(&mut answered, C, vec![ops]);
+            prop_assert_eq!(lost(&answered), left);
+            let after = answered.snapshot();
+            prop_assert_eq!((&after.nodes, &after.pins), (&before.nodes, &before.pins));
+            #[cfg(feature = "reference")]
+            {
+                let written = _written.into_iter().map(Input::Entry);
+                let inputs: Vec<Input> = inputs.iter().cloned().chain(written).collect();
+                prop_assert_eq!(after, hikae_sim::reference::run(&inputs));
+            }
+        }
+    }
+}
+
+/// X:1 to X:5 are lost, and B has settled X:2 already. The answers name only the others. An entry
+/// without operations on files does not divide them.
+#[test]
+fn answer_names_only_what_was_asked() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let x1 = story.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], 2)]);
+    let x2 = story.write(X, Some(x1), &[], vec![create(D, ROOT)]);
+    let x3 = story.write(X, Some(x2), &[], vec![rename(F, ROOT, "x")]);
+    let x4 = story.write(X, Some(x3), &[], vec![]);
+    let x5 = story.write(X, Some(x4), &[], vec![rename(F, ROOT, "y")]);
+    let x6 = story.write(X, Some(x5), &[], vec![]);
+    let b1 = story.write(B, None, &[a1], vec![settle(x2, 1)]);
+    let removal = story.cut_device(X.0, &[]);
+    let removal_of_b = story.cut_device(B.0, &[b1]);
+
+    let mut state = FolderState::new(C.0, BTreeSet::new(), []);
+    for step in [removal, a1, x1, x2, x3, x4, x5, x6, b1] {
+        give(&mut state, input(&story, step));
+    }
+    let settle = |step, count| Op::Settle {
+        last: head(&story, step),
+        count,
+    };
+    assert_eq!(lost(&state), heads(&story, &[x5]));
+    let all = state.dismiss(head(&story, x5));
+    assert_eq!(all, [settle(x5, 3), settle(x1, 1)]);
+    assert_eq!(
+        state.dismiss(head(&story, x3)),
+        [settle(x3, 1), settle(x1, 1)]
+    );
+    assert_eq!(state.dismiss(head(&story, x1)), [settle(x1, 1)]);
+    for step in [a1, x2, x4, x6, b1] {
+        assert_eq!(state.dismiss(head(&story, step)), []);
+    }
+
+    publish(&mut state, C, vec![all]);
+    assert_eq!(notices(&state), []);
+    give(&mut state, input(&story, removal_of_b));
+    assert_eq!(lost(&state), heads(&story, &[x2]));
+    assert_eq!(state.dismiss(head(&story, x2)), [settle(x2, 1)]);
+}
+
+/// B has settled X:3, which is empty, and X:5. So the answer does not count them.
+#[test]
+fn answer_leaves_out_what_is_settled() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], [file(F), file(G)].concat());
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![put(F, &[version(a1, 1)], 2)]);
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let x4 = story.write(X, Some(x3), &[], vec![put(F, &[version(x2, 0)], 3)]);
+    let x5 = story.write(X, Some(x4), &[], vec![rename(G, ROOT, "g")]);
+    let x6 = story.write(X, Some(x5), &[], vec![rename(F, ROOT, "f")]);
+    let b1 = story.write(B, None, &[a1], vec![settle(x3, 1), settle(x5, 1)]);
+    let closing = story.cut_log(X, None);
+    let mut state = new_state();
+    for step in [a1, x2, x3, x4, x5, x6, b1, closing] {
+        give(&mut state, input(&story, step));
+    }
+    let settles = [x6, x4, x2].map(|step| Op::Settle {
+        last: head(&story, step),
+        count: 1,
+    });
+    assert_eq!(state.dismiss(head(&story, x6)), settles);
+}
+
+/// Somebody may still read X:2. The user can give up on X:3 all the same.
+#[test]
+fn chain_with_an_unreadable_entry_can_be_dismissed() {
+    for content in [Content::Locked, Content::NewerFormat] {
+        let mut story = Story::default();
+        let x1 = story.write(X, None, &[], file(F));
+        let x2 = story.unreadable(X, Some(x1), content);
+        let x3 = story.write(X, Some(x2), &[], file(G));
+        story.cut_device(X.0, &[]);
+        let mut state = state_of(&story);
+        assert_eq!(lost(&state), heads(&story, &[x3]));
+        let settles = [x3, x1].map(|step| Op::Settle {
+            last: head(&story, step),
+            count: 1,
+        });
+        assert_eq!(state.dismiss(head(&story, x3)), settles);
+        publish(&mut state, B, vec![settles.to_vec()]);
+        assert_eq!(notices(&state), []);
+    }
+}

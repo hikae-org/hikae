@@ -1,5 +1,7 @@
 //! The state of a folder, kept up to date as entries arrive.
 
+mod answers;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 

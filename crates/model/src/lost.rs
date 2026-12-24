@@ -26,6 +26,15 @@ impl Inactive<'_> {
     pub(crate) fn is_reported(&self) -> bool {
         self.is_lost && !self.is_settled && has_changes(self.entry)
     }
+
+    fn is_readable(&self) -> bool {
+        matches!(self.entry.content, Content::Opened(_))
+    }
+
+    /// Whether the entry can be read, does nothing with files, and nobody has settled it.
+    pub(crate) fn is_without_changes(&self) -> bool {
+        self.is_readable() && !self.is_settled && !has_changes(self.entry)
+    }
 }
 
 /// Whether the entry can be read and does anything with files. What these operations are is the same
