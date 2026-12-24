@@ -338,8 +338,8 @@
 //
 // LOST ENTRIES
 //
-// This part is a draft too. So far, only the reference model applies it, and only the generator of
-// test histories writes changes again.
+// This part is a draft too. So far, only the reference model applies it, and only test code writes
+// changes again.
 //
 // An entry is lost if it can be read, but is not applied and will not be applied by itself any
 // more:
@@ -402,7 +402,8 @@
 //   name that it has now. For a directory, there is also a Delete of the lost Create operations.
 //   If the lost entries do not create the node, there is no Create.
 // - For a directory that the lost entries create and delete, there is also a Create with a Move.
-//   After the Create, there is a Delete of the new and of the lost Create operations.
+//   After the Create, there is a Delete of the new and of the lost Create operations. The Move has
+//   the last parent and name of the directory.
 // - For a node that the lost entries move, there is a Move, even if its place stays the same.
 // - If a node has no place because of a circle, the root counts as the parent that it has now.
 // - If a Pin keeps a version of the lost entries, there is a new Pin of the new version, and after
@@ -635,7 +636,8 @@ message Ack {
 // device still applies, see "Ends of logs" above.
 //
 // Until the entry of the version is applied, such a Pin is not in force in the state of the folder.
-// It only holds back cleaning up. This is a draft too: nothing is cleaned up yet.
+// But it already holds back cleaning up, and the history has to show the version, marked as lost.
+// This is a draft too: there is no history and no cleaning up yet.
 message Pin {
   bytes node = 1; // 16 bytes, required
   VersionId version = 2; // required
