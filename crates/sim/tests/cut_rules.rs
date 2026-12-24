@@ -4522,10 +4522,12 @@ impl Again {
                         *contents = each_once(contents.drain(..));
                     }
                 }
-                // See [`part_of_a_chain_can_undo_a_move_of_somebody_else`].
+                // See [`part_of_a_chain_can_undo_a_move_of_somebody_else`]. What X has moved again
+                // has to be where X has put it, so this is only for the other nodes.
                 let acting = state.acting & self.chain;
                 if acting != 0 && acting != self.chain {
-                    for node in self.left_out(history, &state, false) {
+                    let left_out = self.left_out(history, &state, false);
+                    for node in &left_out - &self.moved_again(history) {
                         if let Some((place, _)) = files.shown.get_mut(&node) {
                             place.clone_from(&expected.shown[&node].0);
                         }
@@ -4534,6 +4536,17 @@ impl Again {
                 assert_eq!(files, expected, "arrived: {arrived:b}, {}", text());
             }
         }
+    }
+
+    /// The nodes with a `Move` in the entries after the old log.
+    fn moved_again(&self, history: &History) -> BTreeSet<NodeId> {
+        let new = members(history.all() & !(self.good | self.chain));
+        let ops = new.flat_map(|entry| history.ops(entry));
+        let nodes = ops.filter_map(|(_, op)| match op {
+            Op::Move { node, .. } => Some(*node),
+            _ => None,
+        });
+        nodes.collect()
     }
 
     /// The nodes for which a `Move` was left out because of a circle, with a message. Either only
@@ -4591,12 +4604,10 @@ impl Again {
         assert_eq!(pins(&before.snapshot), pins(&state.snapshot), "{}", what());
 
         let skipped = self.left_out(history, state, true);
-        for (_, op) in members(history.all() & !old).flat_map(|entry| history.ops(entry)) {
-            if let Op::Move { node, .. } = op {
-                let place = |state: &State| state.snapshot.nodes[node].place.clone();
-                let is_same = place(&before) == place(state);
-                assert!(is_same || skipped.contains(node), "{}", what());
-            }
+        for node in self.moved_again(history) {
+            let place = |state: &State| state.snapshot.nodes[&node].place.clone();
+            let is_same = place(&before) == place(state);
+            assert!(is_same || skipped.contains(&node), "{}", what());
         }
     }
 
@@ -4916,6 +4927,39 @@ fn part_of_a_chain_can_undo_a_move_of_somebody_else() {
         assert_eq!(parent(&state, E), Some(above_e), "missing: {missing:b}");
         assert_eq!(state.notices, BTreeSet::from_iter(notices));
     }
+}
+
+/// The exception for [`part_of_a_chain_can_undo_a_move_of_somebody_else`] is not for what X has
+/// moved again. X:1 moves d into e. After it, one branch moves e into g and then into d, which would
+/// make a circle. The other branch moves e to the root, so X does this again in its new log.
+///
+/// With only the first branch, this new `Move` has to win. Without the `Settle` it would not, and
+/// the check has to find this, although there is also an old `Move` of e that was left out.
+#[test]
+fn new_move_that_loses_is_found() {
+    let g = node_id(0xd3, 2);
+    let folders = [(D, "d"), (E, "e"), (g, "g")];
+    let mut ops = before_x(folders.map(|(id, name)| create(id, ROOT, name)).to_vec());
+    ops.extend([
+        vec![rename(D, E, "d")],
+        vec![rename(E, g, "e"), rename(E, D, "e")],
+        vec![],
+        vec![rename(E, ROOT, "e")],
+    ]);
+    let old = old_log(&ops, &[None, Some(0), Some(0), Some(2)]);
+    let fates = [Fate::Read, Fate::Damaged, Fate::Damaged, Fate::Damaged];
+    let mut again = Again::new(&old, &fates, AUTHORS[0]).expect("it is broken");
+    again.check_arrivals();
+
+    let right = again.whole;
+    again.whole = History::new(AGAIN, &right.items, |entry| {
+        let ops = right.ops(entry).map(|(_, op)| op.clone());
+        ops.filter(|op| !matches!(op, Op::Settle { .. })).collect()
+    });
+    let check = std::panic::AssertUnwindSafe(|| again.check_arrivals());
+    let found = std::panic::catch_unwind(check).expect_err("the new `Move` has lost");
+    let found = found.downcast::<String>().expect("it has a text");
+    assert!(found.contains("arrived: 10000,"), "{found}");
 }
 
 /// X has gone back to an old copy and does not know yet that there was another branch. So its new
