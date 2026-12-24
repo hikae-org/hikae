@@ -702,6 +702,63 @@ mod tests {
         assert!(count > 0);
     }
 
+    /// The user wants only a part of a chain back. The rest is not settled, and the user is still
+    /// told about it.
+    #[test]
+    fn only_what_is_restored_is_settled() {
+        let mut story = Story::default();
+        let x1 = story.unreadable(X, None, Content::Damaged);
+        let x2 = story.write(X, Some(x1), &[], vec![put(1, &[])]);
+        let v2 = version(x2, 0);
+        let x3 = story.write(X, Some(x2), &[], vec![put(2, &[v2])]);
+        let v3 = version(x3, 0);
+        let x4 = story.write(X, Some(x3), &[], vec![rename("b")]);
+        story.cut_log(X, None);
+        let chain = [x4, x3, x2];
+        // What comes back up to each of these entries.
+        let again = [
+            vec![rename("b"), put(2, &[v2, v3])],
+            vec![put(2, &[v2, v3])],
+            vec![put(1, &[v2])],
+        ];
+        let mut found = BTreeSet::new();
+        for seed in 0..100 {
+            let mut world = world(seed, &story, &everything_received);
+            let left = |world: &World| -> Vec<Vec<StepNo>> {
+                let offers = world.sight(0).lost.offers.into_iter();
+                let steps = |chain: Vec<_>| {
+                    chain
+                        .iter()
+                        .map(|offer: &super::Offer| offer.step)
+                        .collect()
+                };
+                offers.map(steps).collect()
+            };
+            assert_eq!(left(&world), [chain]);
+            let sight = world.sight(0);
+            let answer = world.answer_message(0, &sight, &sight.lost.offers[0]);
+            let changes = answer.ops.iter().filter(|op| is_change(op));
+            let changes: Vec<Op> = changes.cloned().collect();
+            if changes.is_empty() {
+                // The user needs nothing of it.
+                assert_eq!(settles(&answer), [settle(x4, 3)]);
+                continue;
+            }
+            let chosen = again.iter().position(|again| *again == changes);
+            let chosen = chosen.expect("a part of the chain up to one of its entries");
+            let count = (chain.len() - chosen) as u32;
+            assert_eq!(settles(&answer), [settle(chain[chosen], count)]);
+            world.write_answer(0, &sight, answer);
+            let rest: Vec<&[StepNo]> = match chosen {
+                0 => vec![],
+                _ => vec![&chain[..chosen]],
+            };
+            assert_eq!(left(&world), rest);
+            found.insert(chosen);
+        }
+        assert_eq!(found, BTreeSet::from([0, 1, 2]));
+    }
+
     /// The first entry of the second log names one of the first log as the one before it. Behind it,
     /// another branch begins.
     #[test]

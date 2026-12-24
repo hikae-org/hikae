@@ -945,7 +945,9 @@ mod with_the_rules {
         };
         let short = shrink(run.clone(), &rules, |run| is_restored(run).then_some(()));
         assert_eq!(all_ops(&short), [rename()], "{}", as_code(&short));
-        assert_eq!(short.story.numbers().len(), 3, "{}", as_code(&short));
+        // Otherwise the pair has old numbers, and nobody can use the new ones.
+        let numbers = [0, 1, 2].map(StepNo);
+        assert_eq!(short.story.numbers(), numbers, "{}", as_code(&short));
         let inputs = short.story.numbered();
         let heads = |step| entry_of(&inputs[step]).expect("an entry");
         for (voucher, wanted) in &short.wanted {
