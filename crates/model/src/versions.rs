@@ -139,6 +139,11 @@ impl Nodes {
         &self.tree
     }
 
+    #[cfg(test)]
+    pub(crate) fn renames(&self) -> &Renames {
+        &self.renames
+    }
+
     fn node(&mut self, id: NodeId) -> &mut Node {
         self.nodes.entry(id).or_default()
     }

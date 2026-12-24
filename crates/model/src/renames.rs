@@ -1,4 +1,13 @@
 //! Renames that nobody had seen who deleted the node.
+//!
+//! In the worst case, a rename is compared with every deletion of the node, but only once: what is
+//! known about a rename stays while the rename is skipped. So small entries that skip many renames
+//! and bring them back again and again do not repeat this work.
+//!
+//! The one time can be long. 100 to 190 MB of entries that are written for this purpose can take 10
+//! to 20 seconds. This is accepted: hundreds of logs would have to rename the same thousand
+//! folders, and a thousand entries that do not know of each other would have to delete all of
+//! them. Devices that follow the rules do not come near this.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,15 +16,12 @@ use wire::{NodeId, NodeKind};
 use crate::log::{EntryNo, Logs, OpNo};
 use crate::seen::LogNo;
 
-/// The last rename of a node in one log.
-#[derive(Debug, Clone, Copy, Default)]
-struct Rename {
+/// Of the first `compared` deletions of a node, one had seen the number `seq` of a log, and none had
+/// seen a larger one.
+#[derive(Debug, Clone, Copy)]
+struct LastSeen {
     seq: u64,
-    /// It has been compared with so many deletions of the node, in the order of arrival.
     compared: usize,
-    /// The largest number of the log that one of these deletions had seen. It can be too small,
-    /// but only if none of them had seen the rename.
-    seen: u64,
 }
 
 /// The renames and deletions of all nodes. A *deletion* is an entry with a `Delete` that closes a
@@ -26,18 +32,26 @@ struct Rename {
 ///
 /// Thousands of logs can rename a file that thousands of entries delete. To compare each with
 /// each would take too long. But for the message, one rename that nobody had seen is enough. So
-/// only the first of [`unseen`](Self::unseen) is compared with all deletions. The next one has its
-/// turn when it turns out that somebody had seen the first.
+/// only the last rename in the first log is compared with all deletions. The next log has its turn
+/// when it turns out that somebody had seen this rename.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Renames {
-    /// The last renames without those in `seen`.
-    unseen: BTreeMap<(NodeId, LogNo), Rename>,
-    /// The last renames that a deletion had seen, together with all earlier ones of the same log.
-    /// It does not matter if they are skipped later.
-    seen: BTreeMap<(NodeId, LogNo), Rename>,
-    /// All renames of folders, each with the log and the number of its entry. If the last one is
-    /// skipped, the one before it matters. Moves of files are never skipped.
-    moves: BTreeSet<(NodeId, LogNo, u64, OpNo)>,
+    /// The renames that are not skipped, each with the log and the number of its entry. Those that
+    /// a deletion is known to have seen are not here. If the last rename of a folder is skipped,
+    /// the one before it matters. A rename of a file is never skipped, so only the last one in
+    /// each log is here.
+    unseen: BTreeSet<(NodeId, LogNo, u64, OpNo)>,
+    /// So many of the first deletions of the node had not seen this number of the log, and so no
+    /// larger one. Only numbers of renames that were compared are here, and a larger number is here
+    /// only if more is known about it.
+    ///
+    /// They stay when the rename of a folder is skipped, because an older move can make it work
+    /// again at any time. They go when a deletion is found that had seen them. So there is at most
+    /// one for each `Move` of a folder, and one for all renames of a file in a log.
+    compared: BTreeMap<(NodeId, LogNo, u64), usize>,
+    /// The largest number of each log that a deletion is known to have seen. The renames up to it
+    /// do not matter any more, skipped or not.
+    seen: BTreeMap<(NodeId, LogNo), LastSeen>,
     deletions: Deletions,
     /// Nodes with new renames or deletions.
     changed: BTreeSet<NodeId>,
@@ -57,33 +71,67 @@ impl Renames {
     /// Adds a `Move` that is not skipped, or not skipped any more.
     pub(crate) fn add(&mut self, logs: &Logs, id: NodeId, no: OpNo) {
         let (log, seq) = logs.number(no.entry);
-        if id.kind() == Some(NodeKind::Dir) {
-            self.moves.insert((id, log, seq, no));
+        if self
+            .seen
+            .get(&(id, log))
+            .is_some_and(|last| seq <= last.seq)
+        {
+            return;
         }
+        if id.kind() != Some(NodeKind::Dir)
+            && let Some(last) = self.last_unseen(id, log)
+        {
+            if seq <= last.2 {
+                return;
+            }
+            self.unseen.remove(&last);
+        }
+        self.unseen.insert((id, log, seq, no));
         self.changed.insert(id);
-        let known = self.seen.remove(&(id, log)).unwrap_or_default();
-        let rename = self.unseen.entry((id, log)).or_insert(known);
-        rename.seq = rename.seq.max(seq);
     }
 
     /// Takes back the `Move` of a folder that is skipped now.
     pub(crate) fn remove(&mut self, logs: &Logs, id: NodeId, no: OpNo) {
         let (log, seq) = logs.number(no.entry);
-        self.moves.remove(&(id, log, seq, no));
-        if self.unseen.remove(&(id, log)).is_none() {
-            // A deletion had seen the last one, and so all before it.
-            return;
+        if self.unseen.remove(&(id, log, seq, no)) {
+            self.changed.insert(id);
         }
-        self.changed.insert(id);
-        let others = (id, log, 0, OpNo::FIRST)..=(id, log, u64::MAX, OpNo::LAST);
-        if let Some(&(.., seq, _)) = self.moves.range(others).next_back() {
-            // What is known about a later one does not help here.
-            let rename = Rename {
-                seq,
-                ..Rename::default()
-            };
-            self.unseen.insert((id, log), rename);
+    }
+
+    /// The last rename of a node in this log.
+    fn last_unseen(&self, id: NodeId, log: LogNo) -> Option<(NodeId, LogNo, u64, OpNo)> {
+        let all = (id, log, 0, OpNo::FIRST)..=(id, log, u64::MAX, OpNo::LAST);
+        self.unseen.range(all).next_back().copied()
+    }
+
+    /// The first log with a rename of a node, and the number of the last one there.
+    fn first_unseen(&self, id: NodeId) -> Option<(LogNo, u64)> {
+        let all = (id, LogNo::MIN, 0, OpNo::FIRST)..=(id, LogNo::MAX, u64::MAX, OpNo::LAST);
+        let (_, log, ..) = *self.unseen.range(all).next()?;
+        let (.., seq, _) = self.last_unseen(id, log)?;
+        Some((log, seq))
+    }
+
+    /// So many of the first deletions are known not to have seen this number, which is larger than
+    /// the one in `seen`.
+    fn known(&self, id: NodeId, log: LogNo, seq: u64) -> usize {
+        let last = self.seen.get(&(id, log)).map_or(0, |last| last.compared);
+        let mut compared = self.compared.range((id, log, 0)..=(id, log, seq));
+        compared
+            .next_back()
+            .map_or(last, |(_, known)| last.max(*known))
+    }
+
+    fn set_known(&mut self, id: NodeId, log: LogNo, seq: u64, known: usize) {
+        // For a file, a smaller number does not matter any more.
+        let is_dir = id.kind() == Some(NodeKind::Dir);
+        let others = (id, log, if is_dir { seq } else { 0 })..=(id, log, u64::MAX);
+        while let Some((&other, less)) = self.compared.range(others.clone()).next()
+            && *less <= known
+        {
+            self.compared.remove(&other);
         }
+        self.compared.insert((id, log, seq), known);
     }
 
     pub(crate) fn add_deletion(&mut self, logs: &Logs, id: NodeId, by: EntryNo) {
@@ -114,21 +162,43 @@ impl Renames {
         if self.deletions.of(id).is_empty() {
             return false;
         }
-        let logs_of_node = (id, LogNo::MIN)..=(id, LogNo::MAX);
-        while let Some((&key, rename)) = self.unseen.range_mut(logs_of_node.clone()).next() {
-            self.deletions.compare(logs, key, rename);
-            if rename.seen < rename.seq {
+        while let Some((log, seq)) = self.first_unseen(id) {
+            let known = self.known(id, log, seq);
+            let last = self.deletions.last_seen(logs, (id, log), seq, known);
+            if last.seq < seq {
+                if last.compared > known {
+                    self.set_known(id, log, seq, last.compared);
+                }
                 return true;
             }
-            self.seen.insert(key, *rename);
-            self.unseen.remove(&key);
+            self.forget(id, log, last.seq);
+            self.seen.insert((id, log), last);
         }
         false
+    }
+
+    /// Forgets the renames up to this number, because a deletion had seen them.
+    fn forget(&mut self, id: NodeId, log: LogNo, seq: u64) {
+        let renames = (id, log, 0, OpNo::FIRST)..=(id, log, seq, OpNo::LAST);
+        while let Some(rename) = self.unseen.range(renames.clone()).next().copied() {
+            self.unseen.remove(&rename);
+        }
+        let numbers = (id, log, 0)..=(id, log, seq);
+        while let Some((&number, _)) = self.compared.range(numbers.clone()).next() {
+            self.compared.remove(&number);
+        }
     }
 
     /// The nodes with a deletion and a rename that nobody had seen who deleted the node.
     pub(crate) fn unseen(&self) -> impl Iterator<Item = NodeId> {
         self.renamed.iter().copied()
+    }
+
+    /// How many renames are kept, how many of them were compared, and for how many logs of a node
+    /// it is known what a deletion had seen.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> [usize; 3] {
+        [self.unseen.len(), self.compared.len(), self.seen.len()]
     }
 }
 
@@ -137,27 +207,36 @@ impl Deletions {
         self.of_node.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    /// Compares a rename with the deletions that are new to it, until one of them had seen it.
+    /// Compares the rename with this number and the deletions after the first `compared`, until one
+    /// of them had seen it. If none had, the number in the answer is smaller, but it can be wrong.
     ///
     /// Goes through the new deletions or through the logs that can have seen the rename, whichever
     /// is shorter. Both ways are long only if many logs name the rename after their deletions, or
     /// if the deletions are on many branches of one log.
-    fn compare(&self, logs: &Logs, (id, log): (NodeId, LogNo), rename: &mut Rename) {
+    fn last_seen(
+        &self,
+        logs: &Logs,
+        (id, log): (NodeId, LogNo),
+        seq: u64,
+        compared: usize,
+    ) -> LastSeen {
         let all = self.of(id);
+        let mut known = LastSeen { seq: 0, compared };
         let mut few = 4;
-        while rename.seen < rename.seq && rename.compared < all.len() {
-            let new = &all[rename.compared..];
+        while known.seq < seq && known.compared < all.len() {
+            let new = &all[known.compared..];
             let new = &new[..few.min(new.len())];
-            let last = self.in_few_logs(logs, (id, log), rename.seq, new.len());
-            rename.compared = match last {
+            let last = self.in_few_logs(logs, (id, log), seq, new.len());
+            known.compared = match last {
                 Some(_) => all.len(),
-                None => rename.compared + new.len(),
+                None => known.compared + new.len(),
             };
             let deletions = last.as_deref().unwrap_or(new).iter();
             let last_seen = deletions.map(|by| logs.last_seen(*by, log)).max();
-            rename.seen = last_seen.unwrap_or(0);
+            known.seq = last_seen.unwrap_or(0);
             few *= 4;
         }
+        known
     }
 
     /// Only deletions in this log or in those that name it can have seen the rename with this

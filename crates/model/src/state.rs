@@ -880,6 +880,211 @@ mod tests {
         }
     }
 
+    fn dir(no: usize) -> NodeId {
+        let mut id = [2; 16];
+        id[..8].copy_from_slice(&no.to_be_bytes());
+        NodeId(id)
+    }
+
+    fn into(no: usize, parent: NodeId) -> Op {
+        Op::Move {
+            node: dir(no),
+            parent,
+            name: "moved".to_owned(),
+        }
+    }
+
+    /// Delivers the entries one by one, and gives the steps of each.
+    fn steps_of_each(state: &mut FolderState, entries: &[Entry]) -> Vec<usize> {
+        let steps = entries.iter().map(|entry| {
+            state.logs.steps.set(0);
+            assert_eq!(state.insert([entry.clone()]).applied.len(), 1);
+            state.logs.steps.get()
+        });
+        steps.collect()
+    }
+
+    /// Folders 1 to `DIRS` lie in each other, with folder 0 at the bottom. Many logs rename them, and
+    /// then move all into folder 0. This is a circle until folder 0 leaves. One small move after
+    /// another takes it out and puts it back, so the last renames work and are skipped in turns.
+    ///
+    /// Only the last deletion had seen the first renames, so all deletions have to be looked at.
+    /// Once is enough.
+    #[test]
+    fn skipped_renames_are_not_compared_again() {
+        const DIRS: usize = 10;
+        const LOGS: usize = 10;
+        const DELETIONS: usize = 50;
+        const TURNS: usize = 11;
+        const RENAMES: usize = DIRS * LOGS;
+        let mut history = History::default();
+        let parent = |no| if no == 1 { NodeId::ROOT } else { dir(no - 1) };
+        let create = |no| Op::Create {
+            node: dir(no),
+            parent: parent(no),
+            name: "name".to_owned(),
+        };
+        let creates = history.write(0, None, &[], (1..=DIRS).map(create).collect());
+        let hash = history.0[creates].hash;
+        let delete = |no: usize| Op::Delete {
+            node: dir(no),
+            base: vec![VersionId::OtherEntry {
+                hash,
+                op: no as u16 - 1,
+            }],
+        };
+        let deletes: Vec<Op> = (1..=DIRS).map(delete).collect();
+
+        let to_bottom = history.write(1, None, &[creates], vec![into(0, dir(DIRS))]);
+        // The last renames come after all turns.
+        let late = (0..=TURNS).fold(to_bottom, |last, _| {
+            history.write(1, Some(last), &[], vec![])
+        });
+        let renames: Vec<Op> = (1..=DIRS).map(|no| into(no, parent(no))).collect();
+        let first: Vec<usize> = (0..LOGS)
+            .map(|log| history.write(log + 2, None, &[creates], renames.clone()))
+            .collect();
+        let circles: Vec<Op> = (1..=DIRS).map(|no| into(no, dir(0))).collect();
+        let last: Vec<usize> = (0..LOGS)
+            .map(|log| history.write(log + 2, Some(first[log]), &[late], circles.clone()))
+            .collect();
+        let fork = history.write(LOGS + 2, None, &[creates], vec![]);
+        for no in 1..=DELETIONS {
+            let deps = if no == DELETIONS { &first[..] } else { &[] };
+            history.write(LOGS + 2, Some(fork), deps, deletes.clone());
+        }
+        let turns = history.0.len();
+        let out = history.write(LOGS + 3, None, &[to_bottom], vec![into(0, NodeId::ROOT)]);
+        (1..TURNS).fold(out, |last, turn| {
+            let parent = if turn % 2 == 0 {
+                NodeId::ROOT
+            } else {
+                dir(DIRS)
+            };
+            history.write(LOGS + 3, Some(last), &[], vec![into(0, parent)])
+        });
+        let end = history.0.len();
+        history.write(LOGS + 4, None, &last, deletes);
+
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let reported = |state: &FolderState| {
+            let notices = state.snapshot().notices.into_iter();
+            let is_unseen = |notice: &Notice| matches!(notice, Notice::RenamedAndDeleted(_));
+            notices.filter(is_unseen).count()
+        };
+        // Folder 0 has one more rename with each turn, but no deletion.
+        state.insert(history.0[..turns].iter().cloned());
+        assert_eq!(state.nodes.renames().sizes(), [1, 0, RENAMES]);
+        for (turn, entry) in (0..).zip(&history.0[turns..end]) {
+            let steps = steps_of_each(&mut state, std::slice::from_ref(entry));
+            assert!(steps[0] < DELETIONS, "turn {turn}: {steps:?} steps");
+            let work = turn % 2 == 0;
+            assert_eq!(reported(&state), if work { DIRS } else { 0 });
+            let unseen = turn + 2 + if work { RENAMES } else { 0 };
+            assert_eq!(state.nodes.renames().sizes(), [unseen, 0, RENAMES]);
+        }
+        // Now the last renames work. This deletion had seen them, so they are not needed any more.
+        state.insert(history.0[end..].iter().cloned());
+        assert_eq!(state.nodes.renames().sizes(), [TURNS + 1, 0, RENAMES]);
+        assert_eq!(reported(&state), 0);
+    }
+
+    /// Folder 1 is renamed in two logs, each time into another folder. Both of these go into folder 1
+    /// and out again, so the renames of the two logs are skipped in turns. While the rename in the
+    /// first log works, nothing else is compared. The second log has a new rename in every round,
+    /// and what is known about the ones before it holds for the new one, though they are skipped.
+    #[test]
+    fn new_renames_are_compared_only_with_new_deletions() {
+        const DELETIONS: usize = 100;
+        const ROUNDS: usize = 5;
+        let mut history = History::default();
+        let create = Op::Create {
+            node: dir(1),
+            parent: NodeId::ROOT,
+            name: "name".to_owned(),
+        };
+        let created = history.write(0, None, &[], vec![create]);
+        let hash = history.0[created].hash;
+        let delete = || Op::Delete {
+            node: dir(1),
+            base: vec![VersionId::OtherEntry { hash, op: 0 }],
+        };
+        // All renames come after all turns.
+        let late =
+            (0..5 * ROUNDS).fold(created, |last, _| history.write(0, Some(last), &[], vec![]));
+        let first = history.write(1, None, &[late], vec![into(1, dir(2))]);
+        let mut second = history.write(2, None, &[first], vec![]);
+        let fork = history.write(3, None, &[created], vec![]);
+        for _ in 0..DELETIONS {
+            history.write(3, Some(fork), &[], vec![delete()]);
+        }
+        let mut turn = history.write(4, None, &[created], vec![into(3, dir(1))]);
+        let before = history.0.len();
+        for _ in 0..ROUNDS {
+            second = history.write(2, Some(second), &[], vec![into(1, dir(3))]);
+            // The log of the deletions names the rename, but on another branch. So each deletion
+            // has to be looked at.
+            history.write(3, Some(fork), &[second], vec![]);
+            for (no, parent) in [
+                (3, NodeId::ROOT),
+                (2, dir(1)),
+                (2, NodeId::ROOT),
+                (3, dir(1)),
+            ] {
+                turn = history.write(4, Some(turn), &[], vec![into(no, parent)]);
+            }
+        }
+        let end = history.0.len();
+        history.write(5, None, &[first, second], vec![delete()]);
+
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        state.insert(history.0[..before].iter().cloned());
+        let steps = steps_of_each(&mut state, &history.0[before..end]);
+        let (first, others) = steps.split_at(steps.len() / ROUNDS);
+        assert!(first.iter().sum::<usize>() >= DELETIONS, "{steps:?}");
+        assert!(others.iter().all(|steps| *steps < 10), "{steps:?}");
+        let is_reported = |state: &FolderState| {
+            let notices = state.snapshot().notices;
+            notices.contains(&Notice::RenamedAndDeleted(dir(1)))
+        };
+        assert!(is_reported(&state));
+        // One number in each log is enough.
+        assert_eq!(state.nodes.renames().sizes()[1..], [2, 0]);
+
+        // The last deletion had seen everything. Only the rename in the first log works now, so
+        // nothing is known yet about the others.
+        state.insert(history.0[end..].iter().cloned());
+        assert!(!is_reported(&state));
+        assert_eq!(state.nodes.renames().sizes()[1..], [1, 1]);
+        // They work again.
+        history.write(4, Some(turn), &[], vec![into(3, NodeId::ROOT)]);
+        state.insert(history.0[end + 1..].iter().cloned());
+        assert!(!is_reported(&state));
+        assert_eq!(state.nodes.renames().sizes()[1..], [0, 2]);
+    }
+
+    /// Moves of files are never skipped, so only the last one in each log is needed.
+    #[test]
+    fn only_the_last_rename_of_a_file_is_kept() {
+        let mut history = History::default();
+        let puts = history.write(0, None, &[], vec![put(1)]);
+        let hash = history.0[puts].hash;
+        let version = VersionId::OtherEntry { hash, op: 0 };
+        let (mut renamed, mut deleted) = (None, None);
+        for _ in 0..10 {
+            let ops = vec![delete(1, std::iter::once(version))];
+            deleted = Some(history.write(1, deleted, &[puts], ops));
+            renamed = Some(history.write(2, renamed, &[], vec![rename(1)]));
+        }
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        for entry in &history.0 {
+            state.insert([entry.clone()]);
+        }
+        assert_eq!(state.nodes.renames().sizes(), [1, 1, 0]);
+        let notices = state.snapshot().notices;
+        assert_eq!(notices, [Notice::RenamedAndDeleted(node(1))].into());
+    }
+
     /// If the bytes of one node were the beginning of the bytes of another one, two different
     /// folders could have the same bytes.
     #[test]
