@@ -626,7 +626,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 111] = [
+const NAMES: [&str; 118] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -738,9 +738,16 @@ const NAMES: [&str; 111] = [
     "settle_orders_after_what_acts",
     "settle_orders_without_its_last_entry",
     "made_up_name_does_not_undo_later_order",
+    "moves_are_written_again_from_the_top",
+    "pin_of_a_replaced_version_is_written_again",
+    "made_up_name_wins_until_a_real_one_acts",
+    "name_written_again_may_win",
+    "declined_move_may_block_a_later_one",
+    "order_passes_through_the_settling_entry",
+    "settling_is_not_seeing_a_rename",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 27] = [
+const TWICE: [&str; 33] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -768,13 +775,20 @@ const TWICE: [&str; 27] = [
     "settled_folder_and_pin_do_not_come_back",
     "settle_orders_after_what_acts",
     "settle_orders_without_its_last_entry",
+    "pin_of_a_replaced_version_is_written_again",
+    "made_up_name_wins_until_a_real_one_acts",
+    "name_written_again_may_win",
+    "declined_move_may_block_a_later_one",
+    "order_passes_through_the_settling_entry",
+    "settling_is_not_seeing_a_rename",
 ];
 /// Each of these stands for three.
-const THRICE: [&str; 4] = [
+const THRICE: [&str; 5] = [
     "every_kind_of_lost_change_is_reported",
     "unread_entry_of_a_removed_device_stops_nothing",
     "removed_voucher_is_replaced_by_another",
     "made_up_name_does_not_undo_later_order",
+    "moves_are_written_again_from_the_top",
 ];
 
 #[test]
@@ -783,7 +797,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 111);
+    assert_eq!(BTreeSet::from(NAMES).len(), 118);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,

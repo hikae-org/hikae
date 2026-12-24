@@ -399,13 +399,29 @@
 // - After a new Pin, there is an Unpin of the lost ones.
 //
 // All these Move operations are in the same entry as the Settle. In an entry before it, they could
-// still lose against the old ones. If they do not fit, the chain is settled in parts, beginning at
-// its end: each entry has the Move operations for the nodes of the last lost entries that are left,
-// and a Settle of these. Only if a single lost entry has nearly 1000 Move operations itself, some
-// have to be in an entry before the Settle.
+// still lose against the old ones. They follow the tree that the author has now from the top down:
+// first a directory, then what is in it. Otherwise a Move could be skipped because of a place that
+// a later one changes. There is also a Move for each node that is in another place on the disk of
+// the author than for the others, because the missing entry may have moved it.
 //
-// If the user does not need the changes, nothing is written again. So an old name can come back if
-// the entry is applied after all.
+// If they do not fit, the chain is settled in parts, beginning at its end: each entry has the Move
+// operations for the nodes of the last lost entries that are left, and a Settle of these. It also
+// has the ones for all directories above these nodes that are written again, unless they were in
+// an earlier part. If a single lost entry needs more than fits, some have to be in an entry before
+// the Settle.
+//
+// A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
+// contents comes first, and the new Pin names this Put. The Put or Delete for the present state
+// comes after that and has the first Put in its `base`. If the contents are gone, the author does
+// not settle this entry and leaves it to the user.
+//
+// A name or place that is written again counts as concurrent with what others have done without
+// knowing of it. So an old name can win over a newer one, even if the author of the newer one had
+// seen the lost entry. Only another Move changes this.
+//
+// If the user does not need the changes, nothing is written again. So an old name or place can come
+// back if the entry is applied after all. A later Move that would close a circle with it is then
+// skipped.
 //
 // A new entry on the same branch is not settled, so there is a new message.
 syntax = "proto3";

@@ -63,7 +63,8 @@ pub struct Order {
     /// names. Those are left out, and an older name or place can win. For this, some entries must not
     /// act here, because they are missing, cannot be read or do not count, and there has to be a fork
     /// or a made-up name. Without a fork, a made-up name does this only if another entry of the
-    /// circle needs one to stand in, and its author had not seen the entry with the made-up name.
+    /// circle needs one to stand in and does not follow the entry with the made-up name by real
+    /// names.
     ///
     /// The order is right once the entries that were really named act. A new name for the node helps
     /// too. None of this changes which versions are closed.
