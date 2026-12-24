@@ -641,7 +641,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 123] = [
+const NAMES: [&str; 128] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -765,9 +765,14 @@ const NAMES: [&str; 123] = [
     "places_continue_in_the_next_entry",
     "answer_is_written_again",
     "restoring_does_not_answer_for_others",
+    "pin_of_others_moves_to_the_new_version",
+    "replaced_version_with_a_pin_of_others",
+    "later_pin_names_a_settled_version",
+    "waiting_pin_moves_too",
+    "new_log_comes_after_an_entry_that_waits",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 38] = [
+const TWICE: [&str; 42] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -806,14 +811,19 @@ const TWICE: [&str; 38] = [
     "places_continue_in_the_next_entry",
     "answer_is_written_again",
     "restoring_does_not_answer_for_others",
+    "replaced_version_with_a_pin_of_others",
+    "later_pin_names_a_settled_version",
+    "waiting_pin_moves_too",
+    "new_log_comes_after_an_entry_that_waits",
 ];
 /// Each of these stands for three.
-const THRICE: [&str; 5] = [
+const THRICE: [&str; 6] = [
     "every_kind_of_lost_change_is_reported",
     "unread_entry_of_a_removed_device_stops_nothing",
     "removed_voucher_is_replaced_by_another",
     "made_up_name_does_not_undo_later_order",
     "moves_are_written_again_from_the_top",
+    "pin_of_others_moves_to_the_new_version",
 ];
 
 #[test]
@@ -822,7 +832,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 123);
+    assert_eq!(BTreeSet::from(NAMES).len(), 128);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,
