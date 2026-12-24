@@ -207,6 +207,17 @@ pub fn all() -> Vec<Scenario> {
         answer_written_again_keeps_the_order(),
         restoring_does_not_answer_for_others(),
         restoring_keeps_the_order(),
+        pin_of_others_moves_to_the_new_version(),
+        moved_pin_outlives_the_old_log(),
+        moved_pin_stays_after_a_late_unpin(),
+        replaced_version_with_a_pin_of_others(),
+        replaced_version_with_a_pin_of_others_does_not_come_back(),
+        later_pin_names_a_missing_version(),
+        later_pin_names_a_settled_version(),
+        waiting_pin_moves_too(),
+        waiting_pin_does_not_come_back(),
+        new_log_starts_while_the_old_one_waits(),
+        new_log_comes_after_an_entry_that_waits(),
     ]
 }
 
@@ -3405,11 +3416,12 @@ fn replaced_version_pinned_again() -> (Story, [StepNo; 5]) {
     (s, [a1, x1, x2, x3, new1])
 }
 
-/// The file and the pin come from the new log.
-fn after_pinned_again(e: &mut Expected, a1: StepNo, new1: StepNo) {
+/// The file and the pin come from the new log. `last_put` is the operation with the present
+/// contents, and the pinned ones are in the first operation.
+fn after_pinned_again(e: &mut Expected, a1: StepNo, new1: StepNo, last_put: u16) {
     e.log(A, &[a1]);
     e.log(X_NEW, &[new1]);
-    e.file(F, (a1, 0), "a.txt", &[(new1, 3)]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, last_put)]);
     let pinned = (e.id(new1, 1), e.id(new1, 0));
     e.state.pins.insert(F, BTreeSet::from([pinned]));
 }
@@ -3419,7 +3431,7 @@ fn pin_of_a_replaced_version_is_written_again() -> Scenario {
     s.lose(x1);
 
     let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
-    after_pinned_again(&mut e, a1, new1);
+    after_pinned_again(&mut e, a1, new1, 3);
     e.done("pin_of_a_replaced_version_is_written_again")
 }
 
@@ -3429,7 +3441,7 @@ fn pin_of_a_replaced_version_does_not_come_back() -> Scenario {
 
     let times = [(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, 5)];
     let mut e = Expected::new(&s, &times);
-    after_pinned_again(&mut e, a1, new1);
+    after_pinned_again(&mut e, a1, new1, 3);
     e.closed(X, &[x3]);
     e.done("pin_of_a_replaced_version_is_written_again")
 }
@@ -3826,4 +3838,213 @@ fn restoring_keeps_the_order() -> Scenario {
     let (mut s, steps) = answer_in_a_lost_entry(C, 0);
     let e = after_an_answer_and_b1(&mut s, C, steps);
     e.done("restoring_does_not_answer_for_others")
+}
+
+// Pins of others
+
+/// X:2 replaces v1 with v2, and B pins v2.
+fn version_pinned_by_b() -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let edit = vec![put(F, &[version(a1, 1)], "v2")];
+    let x2 = s.write(X, Some(x1), &[], edit);
+    let b1 = s.write(B, None, &[a1, x2], vec![pin(F, version(x2, 0))]);
+    (s, [a1, x1, x2, b1])
+}
+
+/// Writes v2 again and moves the pin of B to it.
+fn pinned_again([a1, _, x2, b1]: [StepNo; 4]) -> Vec<Op> {
+    vec![
+        put(F, &[version(a1, 1), version(x2, 0)], "v2"),
+        pin(F, VersionId::SameEntry { op: 0 }),
+        unpin(F, version(b1, 0)),
+    ]
+}
+
+/// X does this in a new log. The old one is open.
+fn pin_moved() -> (Story, [StepNo; 5]) {
+    let (mut s, steps) = version_pinned_by_b();
+    let [a1, x1, x2, b1] = steps;
+    let mut again = pinned_again(steps);
+    again.push(settle(x2, 1));
+    let new1 = s.write(X_NEW, None, &[a1], again);
+    (s, [a1, x1, x2, b1, new1])
+}
+
+/// B:1 names X:2, but does not wait for it, because the log of X is closed.
+fn pin_of_others_moves_to_the_new_version() -> Scenario {
+    let (mut s, [a1, x1, _, b1, new1]) = pin_moved();
+    s.cut_log(X, None);
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (new1, 2)]);
+    e.log(B, &[b1]);
+    after_pinned_again(&mut e, a1, new1, 0);
+    e.done("pin_of_others_moves_to_the_new_version")
+}
+
+fn moved_pin_outlives_the_old_log() -> Scenario {
+    let (mut s, [a1, x1, x2, b1, new1]) = pin_moved();
+    s.cut_log(X, None);
+
+    let times = [(a1, 1), (x1, 2), (x2, 3), (b1, 4), (new1, 4)];
+    let mut e = Expected::new(&s, &times);
+    e.log(B, &[b1]);
+    e.closed(X, &[x2]);
+    after_pinned_again(&mut e, a1, new1, 0);
+    e.done("pin_of_others_moves_to_the_new_version")
+}
+
+/// B cancels its own pin and has not seen the new one. So the new one stays until somebody cancels
+/// it too.
+fn moved_pin_stays_after_a_late_unpin() -> Scenario {
+    let (mut s, [a1, x1, _, b1, new1]) = pin_moved();
+    s.cut_log(X, None);
+    s.lose(x1);
+    let b2 = s.write(B, Some(b1), &[], vec![unpin(F, version(b1, 0))]);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (b2, 3), (new1, 2)]);
+    e.log(B, &[b2]);
+    after_pinned_again(&mut e, a1, new1, 0);
+    e.done("pin_of_others_moves_to_the_new_version")
+}
+
+/// X:3 replaces v2, which B has pinned. So X first writes v2 again for the pin, and then v3.
+fn replaced_version_pinned_by_b() -> (Story, [StepNo; 6]) {
+    let (mut s, steps) = version_pinned_by_b();
+    let [a1, x1, x2, b1] = steps;
+    let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(x2, 0)], "v3")]);
+    s.cut_log(X, None);
+    let mut again = pinned_again(steps);
+    let old = [VersionId::SameEntry { op: 0 }, version(x3, 0)];
+    again.extend([put(F, &old, "v3"), settle(x3, 2)]);
+    let new1 = s.write(X_NEW, None, &[a1], again);
+    (s, [a1, x1, x2, x3, b1, new1])
+}
+
+fn replaced_version_with_a_pin_of_others() -> Scenario {
+    let (mut s, [a1, x1, _, _, b1, new1]) = replaced_version_pinned_by_b();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (new1, 2)]);
+    e.log(B, &[b1]);
+    after_pinned_again(&mut e, a1, new1, 3);
+    e.done("replaced_version_with_a_pin_of_others")
+}
+
+fn replaced_version_with_a_pin_of_others_does_not_come_back() -> Scenario {
+    let (s, [a1, x1, x2, x3, b1, new1]) = replaced_version_pinned_by_b();
+
+    let times = [(a1, 1), (x1, 2), (x2, 3), (x3, 4), (b1, 4), (new1, 5)];
+    let mut e = Expected::new(&s, &times);
+    e.log(B, &[b1]);
+    e.closed(X, &[x3]);
+    after_pinned_again(&mut e, a1, new1, 3);
+    e.done("replaced_version_with_a_pin_of_others")
+}
+
+/// X writes v2 again before it learns of the pin of B, and does not write anything about it later.
+fn pin_that_x_does_not_know() -> (Story, [StepNo; 5]) {
+    let (mut s, [a1, x1, x2, b1]) = version_pinned_by_b();
+    s.cut_log(X, None);
+    let again = vec![
+        put(F, &[version(a1, 1), version(x2, 0)], "v2"),
+        settle(x2, 1),
+    ];
+    let new1 = s.write(X_NEW, None, &[a1], again);
+    (s, [a1, x1, x2, b1, new1])
+}
+
+/// The pin names a version that does not act, so it is not in force. But the version has to be
+/// kept: X:2 may still act, as in the next history.
+fn later_pin_names_a_missing_version() -> Scenario {
+    let (mut s, [a1, x1, _, b1, new1]) = pin_that_x_does_not_know();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (new1, 2)]);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    e.done("later_pin_names_a_settled_version")
+}
+
+fn later_pin_names_a_settled_version() -> Scenario {
+    let (s, [a1, x1, x2, b1, new1]) = pin_that_x_does_not_know();
+
+    let times = [(a1, 1), (x1, 2), (x2, 3), (b1, 4), (new1, 4)];
+    let mut e = Expected::new(&s, &times);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(X, &[x2]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "a.txt", &[(new1, 0)]);
+    let pinned = (e.id(b1, 0), e.id(x2, 0));
+    e.state.pins.insert(F, BTreeSet::from([pinned]));
+    e.done("later_pin_names_a_settled_version")
+}
+
+/// The log of X is open, so B:1 waits for X:2. X has read B:1 and moves its pin anyway.
+fn waiting_pin_moves_too() -> Scenario {
+    let (mut s, [a1, x1, x2, b1, new1]) = pin_moved();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
+    let waits_for = BTreeSet::from([e.head(x2)]);
+    e.log(B, &[]);
+    e.stop(b1, Stop::Dependencies(waits_for));
+    let missing = e.head(x1);
+    e.log(X, &[]);
+    e.stop(x2, Stop::Previous(missing));
+    after_pinned_again(&mut e, a1, new1, 0);
+    e.done("waiting_pin_moves_too")
+}
+
+fn waiting_pin_does_not_come_back() -> Scenario {
+    let (s, [a1, x1, x2, b1, new1]) = pin_moved();
+
+    let times = [(a1, 1), (x1, 2), (x2, 3), (b1, 4), (new1, 4)];
+    let mut e = Expected::new(&s, &times);
+    e.log(B, &[b1]);
+    e.log(X, &[x2]);
+    after_pinned_again(&mut e, a1, new1, 0);
+    e.done("waiting_pin_moves_too")
+}
+
+/// X:1 names A:2, which is gone. So X goes on in a new log, which names X:1 only for the order.
+/// Both logs rename f.
+fn new_log_after_one_that_waits() -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let a2 = s.write(A, Some(a1), &[], vec![]);
+    let edit = vec![rename(F, ROOT, "old"), put(F, &[version(a1, 1)], "v2")];
+    let x1 = s.write(X, None, &[a2], edit);
+    let ops = vec![rename(F, ROOT, "new"), settle(x1, 0)];
+    let new1 = s.write(X_NEW, None, &[a1], ops);
+    (s, [a1, a2, x1, new1])
+}
+
+fn new_log_starts_while_the_old_one_waits() -> Scenario {
+    let (mut s, [a1, a2, x1, new1]) = new_log_after_one_that_waits();
+    s.lose(a2);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
+    e.log(A, &[a1]);
+    let missing = BTreeSet::from([e.head(a2)]);
+    e.log(X, &[]);
+    e.stop(x1, Stop::Dependencies(missing));
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "new", &[(a1, 1)]);
+    e.done("new_log_comes_after_an_entry_that_waits")
+}
+
+/// Without its name, the old rename would come last.
+fn new_log_comes_after_an_entry_that_waits() -> Scenario {
+    let (s, [a1, a2, x1, new1]) = new_log_after_one_that_waits();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (a2, 2), (x1, 3), (new1, 4)]);
+    e.log(A, &[a2]);
+    e.log(X, &[x1]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "new", &[(x1, 1)]);
+    e.done("new_log_comes_after_an_entry_that_waits")
 }
