@@ -589,9 +589,9 @@ message Unpin {
 //
 // The entry with the Settle and those after it on its branch also come later in the order of
 // operations than the named entries. For this, `last` is like an item of `deps`, even if it is not
-// applied. So if the named entries are applied after all, their names and places do not win. Unlike
-// for the message, this is so even if the device that wrote the Settle has been removed, as long as
-// its entry is applied.
+// applied or not here. So if the named entries are applied after all, their names and places do not
+// win. Unlike for the message, this is so even if the device that wrote the Settle has been
+// removed, as long as its entry is applied.
 //
 // A Settle does nothing else: it does not wait for the entries or vouch for them, an Ack does not
 // include them, it does not take back what others vouch for, it replaces no versions, cancels no
@@ -616,9 +616,9 @@ message Unpin {
 // it cannot read: the device that wrote the Settle may know an epoch secret that is missing here.
 message Settle {
   // The last of the entries, in any log, also in the one of this entry. Required. If the log,
-  // the number and the hash do not belong together, or the entry has not arrived, the Settle
-  // means nothing yet, not even for the order. This is not an error, and nothing waits for the
-  // entry.
+  // the number and the hash do not belong together, or the entry has not arrived, nothing is
+  // settled yet. Only the order is as described above. This is not an error, and nothing waits
+  // for the entry.
   LogHead last = 1;
   // How many entries are named: `last` and those before it on its branch. 1 or more, required.
   // The count ends early at the first entry of the log or before a missing one.

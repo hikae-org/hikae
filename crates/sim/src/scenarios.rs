@@ -175,6 +175,8 @@ pub fn all() -> Vec<Scenario> {
         settled_folder_and_pin_do_not_come_back(),
         settle_orders_after_what_acts(),
         settle_of_a_removed_device_orders_too(),
+        settle_orders_without_its_last_entry(),
+        settle_orders_after_its_last_entry(),
     ]
 }
 
@@ -3153,4 +3155,54 @@ fn settle_of_a_removed_device_orders_too() -> Scenario {
     let offered = e.head(x3);
     e.notice(Notice::Recoverable(offered));
     e.done("settle_orders_after_what_acts")
+}
+
+/// X:2 and X:3 rename one file each. X does this again in a new log and settles both entries. The old
+/// log is open.
+fn two_renames_written_again() -> (Story, [StepNo; 5]) {
+    let mut s = Story::default();
+    let mut two_files = file(F, "a.txt", "v1");
+    two_files.extend(file(G, "g.txt", "w1"));
+    let a1 = s.write(A, None, &[], two_files);
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(G, ROOT, "h.txt")]);
+    let again = vec![
+        rename(F, ROOT, "c.txt"),
+        rename(G, ROOT, "h.txt"),
+        settle(x3, 2),
+    ];
+    let new1 = s.write(X_NEW, None, &[a1], again);
+    (s, [a1, x1, x2, x3, new1])
+}
+
+/// `last` is the last entry of the old log that is here, and `time` is the one of the new log.
+fn after_two_renames(
+    s: &Story,
+    [a1, x1, x2, x3, new1]: [StepNo; 5],
+    last: StepNo,
+    time: u64,
+) -> Scenario {
+    let times = [(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, time)];
+    let mut e = Expected::new(s, &times);
+    e.log(A, &[a1]);
+    e.log(X, &[last]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    e.file(G, (a1, 2), "h.txt", &[(a1, 3)]);
+    e.done("settle_orders_without_its_last_entry")
+}
+
+/// X:3 is missing, so X:1 and X:2 stand in for it. Otherwise the old name of f would come back.
+fn settle_orders_without_its_last_entry() -> Scenario {
+    let (mut s, steps) = two_renames_written_again();
+    let [_, _, x2, x3, _] = steps;
+    s.lose(x3);
+    after_two_renames(&s, steps, x2, 4)
+}
+
+fn settle_orders_after_its_last_entry() -> Scenario {
+    let (s, steps) = two_renames_written_again();
+    let [_, _, _, x3, _] = steps;
+    after_two_renames(&s, steps, x3, 5)
 }

@@ -626,7 +626,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 109] = [
+const NAMES: [&str; 110] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -736,9 +736,10 @@ const NAMES: [&str; 109] = [
     "settled_rename_does_not_come_back",
     "settled_folder_and_pin_do_not_come_back",
     "settle_orders_after_what_acts",
+    "settle_orders_without_its_last_entry",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 26] = [
+const TWICE: [&str; 27] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -765,6 +766,7 @@ const TWICE: [&str; 26] = [
     "settled_rename_does_not_come_back",
     "settled_folder_and_pin_do_not_come_back",
     "settle_orders_after_what_acts",
+    "settle_orders_without_its_last_entry",
 ];
 /// Each of these stands for three.
 const THRICE: [&str; 3] = [
@@ -779,7 +781,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 109);
+    assert_eq!(BTreeSet::from(NAMES).len(), 110);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,

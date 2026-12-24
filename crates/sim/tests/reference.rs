@@ -8,7 +8,8 @@ use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use wire::{
-    ChunkRef, DeviceId, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
+    ChunkRef, DeviceId, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op,
+    VersionId,
 };
 
 // The order of the devices is A < B < C < X < Y.
@@ -217,7 +218,7 @@ fn recoverable(state: &Snapshot) -> BTreeSet<LogHead> {
 #[test]
 fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), 109);
+    assert_eq!(names.len(), 110);
     let names: Vec<&str> = names.into_iter().collect();
     scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
 }
@@ -634,32 +635,38 @@ mod corners_without_a_scenario {
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
     }
 
-    /// C:1 names X:3 only to settle it. X:3 cannot act without X:2, so X:1 stands in for it. If there
-    /// is no entry with this name, nothing does, unlike for a name in `deps`.
+    /// C:1 names an entry of X only to settle it. If there is no such entry, all entries of X with
+    /// smaller numbers stand in for it, as for a name in `deps`. It does not matter whether X is
+    /// closed.
     #[test]
-    fn settle_needs_the_whole_name_to_be_later() {
-        type Change = fn(&mut LogHead);
-        let changes: [(u64, Change); 6] = [
-            (3, |_| {}),
-            (2, |last| last.entry.device = Y.0),
-            (2, |last| last.entry.incarnation = 2),
-            (2, |last| last.entry.seq = 2),
-            (2, |last| last.entry.seq = 4),
-            (2, |last| last.hash = Hash32([7; 32])),
+    fn settle_makes_later_without_the_whole_name() {
+        type Change = fn(&mut LogHead, x1: Hash32);
+        let changes: [(u64, Change); 8] = [
+            // X:3 is missing.
+            (4, |_, _| {}),
+            (4, |last, _| last.hash = Hash32([7; 32])),
+            (4, |last, x1| last.hash = x1),
+            (4, |last, _| last.entry.seq = 9),
+            // Only X:1 has a smaller number, or none has.
+            (3, |last, _| last.entry.seq = 2),
+            (2, |last, _| last.entry.seq = 1),
+            // Nothing in these logs acts.
+            (2, |last, _| last.entry.device = Y.0),
+            (2, |last, _| last.entry.incarnation = 2),
         ];
         for (i, (time, change)) in changes.into_iter().enumerate() {
-            let (mut s, a1) = start();
-            let x1 = s.write(X, None, &[a1], vec![]);
-            let x2 = s.write(X, Some(x1), &[], vec![]);
-            let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "x")]);
-            s.lose(x2);
-            let mut last = head(&s, x3);
-            change(&mut last);
-            let c1 = s.write(C, None, &[a1], vec![Op::Settle { last, count: 1 }]);
-            assert_eq!(times(&state_of(&s))[&head(&s, c1)], time, "{i}");
-
-            s.lose(x3);
-            assert_eq!(times(&state_of(&s))[&head(&s, c1)], 2, "{i}");
+            for closed in [false, true] {
+                let (mut s, [a1, x1, x2]) = two_edits();
+                let x3 = s.write(X, Some(x2), &[], vec![]);
+                s.lose(x3);
+                if closed {
+                    s.cut_log(X, None);
+                }
+                let mut last = head(&s, x3);
+                change(&mut last, head(&s, x1).hash);
+                let c1 = s.write(C, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+                assert_eq!(times(&state_of(&s))[&head(&s, c1)], time, "{i}");
+            }
         }
 
         // An entry in a wrong place does not exist.
@@ -668,7 +675,36 @@ mod corners_without_a_scenario {
         s.set_number(misplaced, 4);
         let c1 = s.write(C, None, &[a1], vec![settle(misplaced, 1)]);
         assert_eq!(rejected(&s.build()).len(), 1);
-        assert_eq!(times(&state_of(&s))[&head(&s, c1)], 2);
+        assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
+    }
+
+    /// The names are made up. All entries here would stand in for them, B:2 itself and those after
+    /// it too. Only B:1 is left, and B:2 follows it anyway. Without the names, all times are the same.
+    #[test]
+    fn made_up_name_does_not_make_an_entry_follow_itself() {
+        let history = |made_up: bool| {
+            let mut s = Story::default();
+            let b1 = s.write(B, None, &[], vec![]);
+            let settles = [B, C].map(|(device, incarnation)| Op::Settle {
+                last: LogHead {
+                    entry: EntryRef {
+                        device,
+                        incarnation,
+                        seq: 9,
+                    },
+                    hash: Hash32([7; 32]),
+                },
+                count: 9,
+            });
+            let ops = if made_up { settles.to_vec() } else { vec![] };
+            let b2 = s.write(B, Some(b1), &[], ops);
+            let b3 = s.write(B, Some(b2), &[], vec![]);
+            let c1 = s.write(C, None, &[b3], vec![]);
+            let expected = [(b3, 3), (c1, 4)].map(|(step, time)| (head(&s, step), time));
+            assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
+        };
+        history(false);
+        history(true);
     }
 
     /// C was removed, so nothing is settled. But C:1 still acts, and it is later than X:2.

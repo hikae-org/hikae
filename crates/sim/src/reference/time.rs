@@ -23,7 +23,7 @@ pub(crate) fn times(logs: &Logs) -> BTreeMap<Hash32, u64> {
         let replaced = replaced.entry(*hash).or_default();
         // Nothing has the hash of the entry before the first one.
         real.extend(logs.acting.get(&entry.prev_hash));
-        for name in deps(entry).iter().chain(settled(logs, entry)) {
+        for name in deps(entry).iter().chain(settled(entry)) {
             if logs.acts(name) {
                 real.insert(name.hash);
             } else {
@@ -63,11 +63,11 @@ pub(crate) fn times(logs: &Logs) -> BTreeMap<Hash32, u64> {
     times
 }
 
-/// The last entries that each `Settle` in this entry names. Whether its device was removed does not
-/// matter here. Unlike a name in `deps`, this one means nothing if there is no such entry.
-fn settled<'a>(logs: &Logs, entry: &'a Entry) -> impl Iterator<Item = &'a LogHead> {
+/// The `last` of each `Settle` in this entry. For the time, such a name is the same as one in `deps`.
+/// It does not matter whether there is such an entry, nor whether the device of this one was removed.
+fn settled(entry: &Entry) -> impl Iterator<Item = &LogHead> {
     ops(entry).iter().filter_map(|op| match op {
-        Op::Settle { last, .. } => logs.entries.named(last).map(|_| last),
+        Op::Settle { last, .. } => Some(last),
         _ => None,
     })
 }

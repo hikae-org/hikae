@@ -72,7 +72,8 @@ pub enum Op {
     /// If their changes were written again, this comes after all of them, in the same entry or in
     /// a later one of the same branch.
     Settle {
-        /// The last of the entries, in any log. As long as it is missing, this means nothing.
+        /// The last of the entries, in any log. As long as it is missing, nothing is settled, but
+        /// the order is the same as with a missing entry in `deps`.
         last: LogHead,
         /// How many entries: `last` and those before it on its branch, at least 1. The device that
         /// wrote this has read all of them, but a reader also counts those that it cannot read.
