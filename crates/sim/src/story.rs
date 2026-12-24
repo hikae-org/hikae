@@ -177,8 +177,10 @@ impl Story {
         }
     }
 
-    /// The entry or cut of `step` names `target` with the right hash, but with this number.
+    /// The entry or cut of `step` names `target` with the right hash, but with this number. If the
+    /// entry has it both in `deps` and in a `Settle`, the name in `deps` changes.
     pub fn misnumber(&mut self, step: StepNo, target: StepNo, seq: u64) {
+        assert_ne!(seq, RIGHT, "no entry has this number");
         let names = match self.steps[step.0].as_mut().map(|step| &mut step.action) {
             Some(Action::Write(Write {
                 body: Body::Readable { deps: names, .. },
@@ -188,9 +190,24 @@ impl Story {
             Some(Action::CutLog { at, .. }) => at.as_mut_slice(),
             _ => &mut [],
         };
-        let name = names.iter_mut().find(|(name, _)| *name == target);
-        name.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
-            .1 = Some(seq);
+        if let Some(name) = names.iter_mut().find(|(name, _)| *name == target) {
+            name.1 = Some(seq);
+            return;
+        }
+        let ops = match self.steps[step.0].as_mut().map(|step| &mut step.action) {
+            Some(Action::Write(Write {
+                body: Body::Readable { ops, .. },
+                ..
+            })) => &mut ops[..],
+            _ => &mut [],
+        };
+        let last = ops.iter_mut().find_map(|op| match op {
+            Op::Settle { last, .. } if last.hash == hash_of(target) => Some(last),
+            _ => None,
+        });
+        last.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
+            .entry
+            .seq = seq;
     }
 
     /// The step has not arrived: [`build`](Self::build) leaves it out, but everything that names
@@ -306,7 +323,7 @@ impl Story {
                         if let Op::Settle { last, .. } = op
                             && let Some(step) = step_of(last.hash)
                         {
-                            *last = head_of(new(&step));
+                            last.hash = hash_of(new(&step));
                         }
                         retain_versions(op, |old| match old {
                             VersionId::OtherEntry { hash, op } => {
@@ -357,7 +374,7 @@ impl Story {
         *count -= 1;
         if end == removed {
             match self.entry(end).prev {
-                Some(before) => *last = head_of(before),
+                Some(before) => last.hash = hash_of(before),
                 None => return false,
             }
         }
@@ -456,13 +473,17 @@ pub fn settle(last: StepNo, count: u32) -> Op {
     }
 }
 
-/// Stands for the entry of a step until the history is built. Only the hash means something.
+/// In a name that stands for a step: the number is the one of the entry.
+pub(crate) const RIGHT: u64 = 0;
+
+/// Stands for the entry of a step until the history is built. Only the hash means something, and
+/// the number if [`Story::misnumber`] has changed it.
 fn head_of(step: StepNo) -> LogHead {
     LogHead {
         entry: EntryRef {
             device: DeviceId([0; 32]),
             incarnation: 1,
-            seq: 1,
+            seq: RIGHT,
         },
         hash: hash_of(step),
     }
@@ -546,7 +567,11 @@ fn build_entry(no: usize, entry: &Write, inputs: &BTreeMap<StepNo, Input>) -> En
                 if let Op::Settle { last, .. } = op
                     && let Some(step) = step_of(last.hash)
                 {
-                    *last = built(inputs, step).head();
+                    let mut head = built(inputs, step).head();
+                    if last.entry.seq != RIGHT {
+                        head.entry.seq = last.entry.seq;
+                    }
+                    *last = head;
                 }
                 retain_versions(op, |version| {
                     let VersionId::OtherEntry { hash, op } = version else {
@@ -619,10 +644,10 @@ fn end_at(inputs: &BTreeMap<StepNo, Input>, (step, seq): Named) -> End {
 
 #[cfg(test)]
 mod tests {
-    use model::input::{Content, LogId};
-    use wire::{DeviceId, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
+    use model::input::{Content, Input, LogId};
+    use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
-    use crate::story::{StepNo, Story, built, head_of, node_id, settle, version};
+    use crate::story::{StepNo, Story, built, node_id, settle, version};
 
     const B: LogId = (DeviceId([2; 32]), 1);
     const X: LogId = (DeviceId([3; 32]), 1);
@@ -644,6 +669,36 @@ mod tests {
         story.write(B, Some(b1), &[], b2);
         story.numbered();
         story
+    }
+
+    /// The wrong number belongs to the name, so it stays when the history gets shorter.
+    #[test]
+    fn settle_can_have_a_wrong_number() {
+        let last = |story: &Story| {
+            let entries = story.build().into_iter().filter_map(|input| match input {
+                Input::Entry(entry) => Some(entry),
+                Input::Cut(_) => None,
+            });
+            let ops = entries.filter_map(|entry| match entry.content {
+                Content::Opened(body) => body.ops.into_iter().next(),
+                _ => None,
+            });
+            let mut lasts = ops.filter_map(|op| match op {
+                Op::Settle { last, .. } => Some(last),
+                _ => None,
+            });
+            lasts.next_back().expect("something is settled")
+        };
+        let mut story = Story::default();
+        story.write(B, None, &[], vec![]);
+        let x1 = story.write(X, None, &[], vec![]);
+        let b1 = story.write(B, None, &[], vec![settle(x1, 1)]);
+        let right = last(&story);
+        story.misnumber(b1, x1, 7);
+        let mut wrong = right;
+        wrong.entry.seq = 7;
+        assert_eq!(last(&story), wrong);
+        assert_eq!(last(&story.without(StepNo(0)).renumbered()).entry.seq, 7);
     }
 
     /// The entries stay, so they stay settled.
@@ -669,10 +724,13 @@ mod tests {
     /// A real hash is not the one of a step.
     #[test]
     fn settle_follows_the_new_numbers() {
-        let real = LogHead {
-            hash: Hash32([7; 32]),
-            ..head_of(StepNo(0))
+        let entry = EntryRef {
+            device: X.0,
+            incarnation: 1,
+            seq: 1,
         };
+        let hash = Hash32([7; 32]);
+        let real = LogHead { entry, hash };
         let write = |gaps: bool| {
             let mut story = Story::default();
             let skip = |story: &mut Story| {

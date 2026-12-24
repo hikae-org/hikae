@@ -2,35 +2,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Entry, Input};
+use model::input::{Content, Cut, Entry, Input};
 use wire::{DeviceId, Hash32};
 
 use crate::generate::{Event, Run, Seen, World};
-use crate::story::{Action, StepNo};
+use crate::oracle::{Known, is_change};
+use crate::story::{Action, Body, StepNo};
 
-/// A step that a device has got. If it is an entry, the device may not have had its key yet.
+/// What a device could read of an entry when it came. If it came several times, the best counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Form {
+    Locked,
+    NewerFormat,
+    Damaged,
+    /// As its author has written it, even if nobody can read that. Cuts always come like this.
+    Original,
+}
+
+/// A step that a device has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Arrival {
     pub(crate) step: StepNo,
-    pub(crate) is_locked: bool,
+    pub(crate) form: Form,
 }
 
-/// Adds what is new for a device that already has `arrived`. An entry that could not be read is
-/// new once more when it can.
+impl Event {
+    pub(crate) fn arrival(self) -> Option<Arrival> {
+        let (step, form) = match self {
+            Self::Got(step) => (step, Form::Original),
+            Self::Locked(step) => (step, Form::Locked),
+            Self::Damaged(step) => (step, Form::Damaged),
+            Self::NewerFormat(step) => (step, Form::NewerFormat),
+            Self::Restored(_) => return None,
+        };
+        Some(Arrival { step, form })
+    }
+}
+
+/// Adds what is new for a device that already has `arrived`. An entry is new once more if it can be
+/// read better or worse than before.
 pub(crate) fn arrive(arrived: &mut Vec<Arrival>, event: Event) {
-    let new = match event {
-        Event::Got(step) => Arrival {
-            step,
-            is_locked: false,
-        },
-        Event::Locked(step) => Arrival {
-            step,
-            is_locked: true,
-        },
-        Event::Restored(_) => return,
-    };
-    let is_known = |old: &Arrival| old.step == new.step && old.is_locked <= new.is_locked;
-    if !arrived.iter().any(is_known) {
+    if let Some(new) = event.arrival()
+        && !arrived.contains(&new)
+    {
         arrived.push(new);
     }
 }
@@ -63,15 +77,35 @@ pub(crate) fn steps(arrived: &[Arrival]) -> Vec<StepNo> {
     steps
 }
 
-/// The same without the entries whose key the device does not have.
+/// The same without the entries that never came as they were written.
 pub fn readable(events: &[Event]) -> BTreeSet<StepNo> {
     let arrived = arrivals(events).into_iter();
-    let readable = arrived.filter(|arrival| !arrival.is_locked);
+    let readable = arrived.filter(|arrival| arrival.form == Form::Original);
     readable.map(|arrival| arrival.step).collect()
 }
 
+/// The entries that a device remembers as its own after these events. If one came back from others
+/// after a backup, the device does not know it. `is_own` tells whether the device is the author.
+pub(crate) fn wrote(events: &[Event], is_own: impl Fn(StepNo) -> bool) -> BTreeSet<StepNo> {
+    let mut saves: Vec<BTreeSet<StepNo>> = vec![BTreeSet::new()];
+    let mut known = BTreeSet::new();
+    for event in events {
+        let mut wrote = saves[saves.len() - 1].clone();
+        match event {
+            Event::Restored(count) => wrote.clone_from(&saves[*count]),
+            // An author has its entry first, and before all others.
+            Event::Got(step) if known.insert(*step) && is_own(*step) => {
+                wrote.insert(*step);
+            }
+            _ => {}
+        }
+        saves.push(wrote);
+    }
+    saves.pop().expect("the first one is always there")
+}
+
 /// What the device gives to the rules after these events. `inputs` are those of the story. An
-/// entry is here twice if its key came later than itself.
+/// entry is here several times if it could not always be read in the same way.
 pub fn received(inputs: &BTreeMap<StepNo, Input>, events: &[Event]) -> Vec<Input> {
     let arrived = arrivals(events).into_iter();
     arrived.map(|arrival| input_of(inputs, arrival)).collect()
@@ -79,26 +113,38 @@ pub fn received(inputs: &BTreeMap<StepNo, Input>, events: &[Event]) -> Vec<Input
 
 pub(crate) fn input_of(inputs: &BTreeMap<StepNo, Input>, arrival: Arrival) -> Input {
     let mut input = inputs[&arrival.step].clone();
-    if let Input::Entry(entry) = &mut input
-        && arrival.is_locked
-    {
-        entry.content = Content::Locked;
+    if let Input::Entry(entry) = &mut input {
+        match arrival.form {
+            Form::Locked => entry.content = Content::Locked,
+            Form::NewerFormat => entry.content = Content::NewerFormat,
+            Form::Damaged => entry.content = Content::Damaged,
+            Form::Original => {}
+        }
     }
     input
 }
 
-/// The entries among the inputs by hash. If one is there twice, the readable one counts.
+/// The entries among the inputs by hash. If one is there several times, the best one counts.
 pub(crate) fn entries(inputs: &[Input]) -> BTreeMap<Hash32, &Entry> {
     let mut entries: BTreeMap<Hash32, &Entry> = BTreeMap::new();
     for input in inputs {
         if let Input::Entry(entry) = input {
             let known = entries.entry(entry.hash).or_insert(entry);
-            if known.content == Content::Locked {
+            if form(&known.content) < form(&entry.content) {
                 *known = entry;
             }
         }
     }
     entries
+}
+
+fn form(content: &Content) -> Form {
+    match content {
+        Content::Locked => Form::Locked,
+        Content::NewerFormat => Form::NewerFormat,
+        Content::Damaged => Form::Damaged,
+        Content::Opened(_) => Form::Original,
+    }
 }
 
 impl Run {
@@ -118,7 +164,8 @@ impl Run {
 }
 
 /// Stands in for the synchronization rules. An entry acts once it can be read and the entry
-/// before it and all of its `deps` act. Cuts change nothing, and there is nothing to vouch for.
+/// before it and all of its `deps` act. Cuts change nothing of this, and there is nothing to vouch
+/// for. In a log with a cut, entries behind a damaged or missing one are lost.
 pub fn everything_received(inputs: &[Input], _: DeviceId) -> Seen {
     let entries = entries(inputs);
     let mut acting: BTreeSet<Hash32> = BTreeSet::new();
@@ -137,6 +184,20 @@ pub fn everything_received(inputs: &[Input], _: DeviceId) -> Seen {
             break;
         }
     }
+    // This is slow, and most of the time there is nothing to find.
+    let can_be_lost = |entry: &Entry| {
+        matches!(&entry.content, Content::Opened(body) if body.ops.iter().any(is_change))
+            && !acting.contains(&entry.hash)
+            && inputs.iter().any(|input| match input {
+                Input::Cut(Cut::Log { log, .. }) => *log == entry.at.log(),
+                Input::Cut(Cut::Device { device, .. }) => *device == entry.at.device,
+                Input::Entry(_) => false,
+            })
+    };
+    let lost = match entries.values().any(|entry| can_be_lost(entry)) {
+        true => Known::new(inputs).broken_chains(&acting),
+        false => BTreeSet::new(),
+    };
     let followed: BTreeSet<Hash32> = acting.iter().map(|hash| entries[hash].prev_hash).collect();
     Seen {
         tips: acting
@@ -144,6 +205,7 @@ pub fn everything_received(inputs: &[Input], _: DeviceId) -> Seen {
             .map(|hash| entries[hash].head())
             .collect(),
         vouch: BTreeSet::new(),
+        lost,
     }
 }
 
@@ -198,24 +260,39 @@ impl World<'_> {
         }
     }
 
-    /// Now and then, the key of an entry is on its way for longer than the entry itself.
+    /// Now and then, an entry cannot be read, whether the device has read it before or not. The most
+    /// common reason is that the key is on its way for longer than the entry itself.
     fn arrive(&mut self, device: usize, step: StepNo) {
         let is_new = !self.devices[device].now().steps().contains(&step);
-        let event = match is_new && self.is_entry(step) && self.random.once_in(12) {
-            true => Event::Locked(step),
+        let times = if is_new { 12 } else { 3 };
+        let event = match self.is_entry(step) && self.random.once_in(times) {
+            true => self.unreadable(step),
             false => Event::Got(step),
         };
         self.happen(device, event);
     }
 
+    /// If nobody can read the entry, it says the same to everybody as soon as the key is there. Only
+    /// the key can be missing. A device that got it in another form would never get a better one.
+    fn unreadable(&mut self, step: StepNo) -> Event {
+        if matches!(self.story.entry(step).body, Body::Unreadable(_)) {
+            return Event::Locked(step);
+        }
+        match self.random.below(4) {
+            0 => Event::Damaged(step),
+            1 => Event::NewerFormat(step),
+            _ => Event::Locked(step),
+        }
+    }
+
     /// All devices that are left get everything that one of them has, and all cuts. An entry that
     /// none of them has is lost.
     pub(crate) fn finish(&mut self) {
-        let good = self.good_devices();
+        let mut good = self.good_devices();
         let mut coming: BTreeSet<StepNo> = BTreeSet::new();
         for step in self.story.numbers() {
             let is_cut = !self.is_entry(step);
-            if is_cut || (self.hidden.contains(&step) && self.random.below(4) > 0) {
+            if is_cut || (self.hidden.contains(&step) && self.random.once_in(2)) {
                 coming.insert(step);
             }
         }
@@ -233,7 +310,8 @@ impl World<'_> {
                 }
             }
         }
-        let mut reviews = self.random.below(4);
+        let mut reviews = self.random.below(7);
+        let mut has_another_removal = self.knobs.cuts && self.random.once_in(2);
         loop {
             // Vouching can add entries while this goes on.
             let mut all = coming.clone();
@@ -250,6 +328,10 @@ impl World<'_> {
             let next = self.random.pick(&first).or_else(|| self.random.pick(&last));
             if let Some((device, step)) = next {
                 self.happen(device, Event::Got(step));
+                if self.is_entry(step) && self.random.once_in(20) {
+                    let again = self.unreadable(step);
+                    self.happen(device, again);
+                }
                 continue;
             }
             // A device may have put off its vouching.
@@ -261,10 +343,15 @@ impl World<'_> {
                 continue;
             }
             let device = self.random.pick(&good).expect("somebody is left");
-            if reviews == 0 || !self.review(device) {
+            if reviews > 0 && self.review(device) {
+                reviews -= 1;
+                continue;
+            }
+            if !has_another_removal || !self.remove_after_answer(device) {
                 break;
             }
-            reviews -= 1;
+            has_another_removal = false;
+            good = self.good_devices();
         }
         for step in self.story.numbers() {
             if !good.iter().any(|device| self.devices[*device].has(step)) {

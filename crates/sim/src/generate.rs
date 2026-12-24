@@ -12,9 +12,13 @@ use wire::{
     ChunkRef, DeviceId, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
 };
 
-use crate::deliver::{Arrival, arrive, input_of, steps};
+use crate::deliver::{Arrival, Form, arrive, input_of, steps};
 use crate::random::Random;
-use crate::story::{Action, Body, StepNo, Story, node_id, step_of, version};
+use crate::story::{Action, Body, StepNo, Story, node_id, settle, step_of, version};
+
+mod answer;
+
+use answer::{Answer, Lost};
 
 /// What can happen in a history. Each history uses only some of what is allowed, so there are
 /// quiet ones too.
@@ -51,8 +55,13 @@ impl Knobs {
 pub enum Event {
     /// The device got one entry or one cut. A device gets its own ones when it writes them.
     Got(StepNo),
-    /// The device got one entry, but not its key yet. The same entry comes again later.
+    /// The device got one entry without its key. If it is new, it comes again later.
     Locked(StepNo),
+    /// It came with contents that the format does not allow. That can also happen to an entry that
+    /// the device has read already.
+    Damaged(StepNo),
+    /// The program of the device was too old for it.
+    NewerFormat(StepNo),
     /// The device was restored from a backup that it made after this number of its own events.
     Restored(usize),
 }
@@ -64,6 +73,9 @@ pub struct Run {
     pub events: Vec<(DeviceId, Event)>,
     /// These devices were stolen at some moment. All of them are removed in the end.
     pub stolen: BTreeSet<DeviceId>,
+    /// Entries of honest devices that vouch for another one, the second in each pair, because the
+    /// user wants that one back. The entries alone do not tell this from vouching without a reason.
+    pub wanted: BTreeMap<StepNo, StepNo>,
 }
 
 /// What a device sees.
@@ -73,6 +85,9 @@ pub struct Seen {
     pub tips: BTreeSet<LogHead>,
     /// The entries that the device has to vouch for.
     pub vouch: BTreeSet<LogHead>,
+    /// The entries that the user is told about, because they are lost with others before them. See
+    /// [`Notice::Recoverable`](model::snapshot::Notice::Recoverable).
+    pub lost: BTreeSet<LogHead>,
 }
 
 /// An implementation of the rules. It gets everything that the device has, in the order of
@@ -91,6 +106,7 @@ pub fn generate(seed: u64, knobs: &Knobs, look: Look<'_>) -> Run {
         story: world.story,
         events: world.events,
         stolen: world.stolen,
+        wanted: world.wanted,
     }
 }
 
@@ -116,15 +132,65 @@ pub(crate) struct World<'a> {
     pub(crate) events: Vec<(DeviceId, Event)>,
     pub(crate) devices: Vec<Device>,
     pub(crate) stolen: BTreeSet<DeviceId>,
-    /// Entries that only stolen devices have, until they hand them out.
+    /// Entries that only their authors have. Stolen devices hand them out when they like.
     pub(crate) hidden: BTreeSet<StepNo>,
     /// Entries that nobody has ever had. They are only named.
     invented: BTreeSet<StepNo>,
     nodes: u8,
     /// Folders that something was put into, although nothing has created them.
     unknown: Vec<Unknown>,
+    /// The same for folders that have a place.
+    moved_unknown: Vec<NodeId>,
+    /// See [`Run`].
+    wanted: BTreeMap<StepNo, StepNo>,
+    /// The devices that have settled something or answered a question, and those it was about.
+    answered: BTreeSet<DeviceId>,
     now: i64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mistake {
+    /// Names a version of another node.
+    Base,
+    BaseOfOtherKind,
+    BaseOfNothing,
+    /// Creates a file in a folder that nothing creates.
+    FileInUnknown,
+    FolderInUnknown,
+    /// A node that is there already gets another parent, or an unknown one gets its first. If this
+    /// is one that lies in it, the folders make a circle.
+    CreateAgain,
+    /// Moves a folder that nothing creates.
+    MoveUnknown,
+    /// Puts a file into a folder without creating the file.
+    NoCreate,
+    /// Moves a folder without a version and does not create it again.
+    MoveOnly,
+    /// Deletes a folder, but not what is in it.
+    DeleteOnlyFolder,
+    /// The entry cannot be read, but its author may not know.
+    Unreadable,
+    /// A wrong number or hash in `deps`.
+    Name,
+    Place,
+}
+
+/// How often each of them is made.
+const MISTAKES: [(Mistake, usize); 13] = [
+    (Mistake::Base, 1),
+    (Mistake::BaseOfOtherKind, 1),
+    (Mistake::BaseOfNothing, 1),
+    (Mistake::FileInUnknown, 1),
+    (Mistake::FolderInUnknown, 2),
+    (Mistake::CreateAgain, 10),
+    (Mistake::MoveUnknown, 7),
+    (Mistake::NoCreate, 1),
+    (Mistake::MoveOnly, 4),
+    (Mistake::DeleteOnlyFolder, 6),
+    (Mistake::Unreadable, 6),
+    (Mistake::Name, 2),
+    (Mistake::Place, 8),
+];
 
 #[derive(Clone, Copy)]
 struct Unknown {
@@ -149,6 +215,9 @@ pub(crate) struct Save {
     log: LogId,
     /// The last entry that the device wrote into this log.
     last: Option<StepNo>,
+    /// All entries that the device knows to be its own. After a backup, some can come back from
+    /// others that it does not remember.
+    wrote: BTreeSet<StepNo>,
 }
 
 impl Save {
@@ -173,7 +242,7 @@ impl Device {
     pub(crate) fn has(&self, step: StepNo) -> bool {
         let is_open = Arrival {
             step,
-            is_locked: false,
+            form: Form::Original,
         };
         self.now().arrived.contains(&is_open)
     }
@@ -193,6 +262,7 @@ impl<'a> World<'a> {
                         arrived: vec![],
                         log: (id, 1 + random.below(LOGS) as u64),
                         last: None,
+                        wrote: BTreeSet::new(),
                     }],
                     // Some clocks are wrong by decades.
                     clock: match random.below(3) {
@@ -207,7 +277,7 @@ impl<'a> World<'a> {
         let most = usize::from(knobs.entries.max(1));
         Self {
             budget: 1 + most / 4 + random.below(most - most / 4),
-            mistakes: knobs.mistakes && random.once_in(2),
+            mistakes: knobs.mistakes && random.below(3) > 0,
             thief: knobs.thief && knobs.cuts && count > 2 && random.below(3) > 0,
             random,
             knobs: *knobs,
@@ -222,6 +292,9 @@ impl<'a> World<'a> {
             invented: BTreeSet::new(),
             nodes: 0,
             unknown: vec![],
+            moved_unknown: vec![],
+            wanted: BTreeMap::new(),
+            answered: BTreeSet::new(),
             now: 1_700_000_000_000,
         }
     }
@@ -279,8 +352,8 @@ impl<'a> World<'a> {
         self.events.push((self.devices[device].id, event));
         let state = &mut self.devices[device];
         let mut save = match event {
-            Event::Got(_) | Event::Locked(_) => state.now().clone(),
             Event::Restored(count) => state.saves[count].clone(),
+            _ => state.now().clone(),
         };
         arrive(&mut save.arrived, event);
         state.saves.push(save);
@@ -299,7 +372,7 @@ impl<'a> World<'a> {
         {
             return;
         }
-        let (tips, vouch) = self.see(device);
+        let Steps { tips, vouch, .. } = self.see(device);
         // The device may first wait for what the removal names.
         if vouch.is_empty() || (self.story.steps.len() < self.budget && self.random.once_in(8)) {
             return;
@@ -316,19 +389,24 @@ impl<'a> World<'a> {
         }
     }
 
-    /// The steps of the tips and of the entries to vouch for.
-    fn see(&self, device: usize) -> (Vec<StepNo>, Vec<StepNo>) {
-        let state = &self.devices[device];
-        let arrived = state.now().arrived.iter();
-        let inputs: Vec<Input> = arrived
+    fn inputs_of(&self, device: usize) -> Vec<Input> {
+        let arrived = self.devices[device].now().arrived.iter();
+        arrived
             .map(|arrival| input_of(&self.inputs, *arrival))
-            .collect();
-        let seen = (self.look)(&inputs, state.id);
+            .collect()
+    }
+
+    fn see(&self, device: usize) -> Steps {
+        let seen = (self.look)(&self.inputs_of(device), self.devices[device].id);
         let steps = |heads: BTreeSet<LogHead>| {
             let steps = heads.iter().filter_map(|head| self.by_hash.get(&head.hash));
             steps.copied().collect()
         };
-        (steps(seen.tips), steps(seen.vouch))
+        Steps {
+            tips: steps(seen.tips),
+            vouch: steps(seen.vouch),
+            lost: steps(seen.lost),
+        }
     }
 
     /// The entries themselves and everything before them on their branches.
@@ -375,11 +453,15 @@ impl<'a> World<'a> {
 
     fn write_honestly(&mut self, device: usize) {
         let sight = self.sight(device);
-        let mut ops = match self.random.below(4) {
-            0 => vec![],
-            _ => self.answer(device, &sight),
-        };
-        if ops.is_empty() && self.knobs.moves && self.random.once_in(2) {
+        if self.random.below(3) > 0 {
+            let answer = self.answer(device, &sight);
+            if !answer.is_empty() {
+                self.write_answer(device, &sight, answer);
+                return;
+            }
+        }
+        let mut ops = vec![];
+        if self.knobs.moves {
             ops = self.opposite_move(&sight).into_iter().collect();
         }
         if ops.is_empty() {
@@ -388,42 +470,63 @@ impl<'a> World<'a> {
         let Sight {
             tips, vouch, view, ..
         } = sight;
-        if self.mistakes && self.random.once_in(5) {
-            self.write_wrongly(device, &tips, &vouch, ops, &view);
+        // A program that has broken its log once often does so again.
+        let is_broken = self.devices[device]
+            .now()
+            .last
+            .is_some_and(|last| !tips.contains(&last));
+        let breaks = self.devices[device].careless && is_broken && self.random.below(5) < 2;
+        if self.mistakes && (breaks || self.random.once_in(3)) {
+            self.write_wrongly(device, &tips, &vouch, ops, &view, breaks);
             return;
         }
         let step = self.write_entry(device, &tips, &vouch, ops);
         self.publish(device, step);
     }
 
+    fn write_answer(&mut self, device: usize, sight: &Sight, answer: Answer) {
+        let mut vouch = sight.vouch.clone();
+        vouch.extend(answer.wanted);
+        // Nobody can vouch in a branch that has stopped.
+        self.devices[device].careless &= answer.wanted.is_none();
+        let step = self.write_entry(device, &sight.tips, &vouch, answer.ops);
+        self.wanted
+            .extend(answer.wanted.map(|wanted| (step, wanted)));
+        self.publish(device, step);
+        if answer.later.is_empty() {
+            return;
+        }
+        // Without the first entry before it, the second one could act alone.
+        let Steps { tips, vouch, .. } = self.see(device);
+        let last = self.devices[device].now().last;
+        let is_there = self.with_earlier(last.as_slice()).contains(&step);
+        if is_there && self.can_continue(device, &tips) {
+            let step = self.write_entry(device, &tips, &vouch, answer.later);
+            self.publish(device, step);
+        }
+    }
+
     /// The user of one device sees at the end what is still waiting for a decision. Returns
     /// whether there was something.
     pub(crate) fn review(&mut self, device: usize) -> bool {
+        // By now, everybody has noticed what is wrong with the own log.
+        self.devices[device].careless = false;
         let sight = self.sight(device);
-        let ops = self.answer(device, &sight);
-        if ops.is_empty() {
+        let answer = self.answer(device, &sight);
+        if answer.is_empty() {
             return false;
         }
-        let step = self.write_entry(device, &sight.tips, &sight.vouch, ops);
-        self.publish(device, step);
+        self.write_answer(device, &sight, answer);
         true
     }
 
-    /// Something that waits for a decision of the user or that the device has lost.
-    fn answer(&mut self, device: usize, sight: &Sight) -> Vec<Op> {
-        let ops = self.confirm(sight);
-        if !ops.is_empty() && self.random.below(4) > 0 {
-            return ops;
-        }
-        self.bring_back(device, sight)
-    }
-
     fn sight(&self, device: usize) -> Sight {
-        let (tips, vouch) = self.see(device);
+        let Steps { tips, vouch, lost } = self.see(device);
         let acting = self.with_earlier(&tips);
         let powerless = self.powerless(device, &acting);
         let view = View::new(&self.story, &acting, &powerless);
         Sight {
+            lost: self.find_lost(device, &lost, &acting),
             tips,
             vouch,
             acting,
@@ -465,6 +568,13 @@ impl<'a> World<'a> {
             self.story.set_epoch(step, epoch(number));
         }
         step
+    }
+
+    fn hash(&self, step: StepNo) -> Hash32 {
+        match &self.inputs[&step] {
+            Input::Entry(entry) => entry.hash,
+            Input::Cut(_) => unreachable!("{step:?} is a cut"),
+        }
     }
 
     fn seq(&self, step: StepNo) -> u64 {
@@ -525,8 +635,14 @@ impl<'a> World<'a> {
     /// The step is ready, and its author has it.
     fn publish(&mut self, device: usize, step: StepNo) {
         self.build(step);
+        // Sometimes the author goes on, but this entry never leaves it.
+        if self.random.once_in(15) {
+            self.hidden.insert(step);
+        }
         self.record(device, Event::Got(step));
-        self.devices[device].now_mut().last = Some(step);
+        let save = self.devices[device].now_mut();
+        save.last = Some(step);
+        save.wrote.insert(step);
         self.vouch(device);
     }
 
@@ -536,162 +652,6 @@ impl<'a> World<'a> {
             self.by_hash.insert(entry.hash, step);
         }
         self.inputs.insert(step, input);
-    }
-
-    /// The acting entries of removed devices that no removal covers. What they delete or unpin
-    /// waits for the user.
-    fn powerless(&self, device: usize, acting: &BTreeSet<StepNo>) -> BTreeSet<StepNo> {
-        let removals: Vec<(DeviceId, BTreeSet<StepNo>)> = self
-            .removals(device)
-            .map(|(removed, ends)| (removed, self.with_earlier(&ends)))
-            .collect();
-        let is_powerless = |step: &StepNo| {
-            let author = self.story.entry(*step).log.0;
-            let mut removals = removals.iter().filter(|(removed, _)| *removed == author);
-            removals.clone().next().is_some() && !removals.any(|(_, kept)| kept.contains(step))
-        };
-        acting.iter().copied().filter(is_powerless).collect()
-    }
-
-    /// What a device writes again of a chain that does not act: of an own one, or if the user
-    /// wants it, of one that a removed device has left behind. This names all versions of the
-    /// chain, and those acting ones that the chain has closed.
-    ///
-    /// If a chain of a removed device is whole, the user can also have it vouched for. That is left
-    /// out, because it looks the same as a device that vouches without a reason.
-    fn bring_back(&mut self, device: usize, sight: &Sight) -> Vec<Op> {
-        let Sight { acting, view, .. } = sight;
-        let id = self.devices[device].id;
-        let entries = self.entries_of(device);
-        let readable = self.readable_entries_of(device);
-        let lasts = readable.iter().copied().filter(|step| {
-            let author = self.story.entry(*step).log.0;
-            !acting.contains(step) && (author == id || self.knows_removal(device, author))
-        });
-        let lasts: Vec<StepNo> = lasts.collect();
-        let Some(last) = self.random.pick(&lasts) else {
-            return vec![];
-        };
-        let mut chain = Vec::new();
-        let mut next = Some(last);
-        let log = self.story.entry(last).log;
-        while let Some(step) = next
-            && entries.contains(&step)
-            && !acting.contains(&step)
-            && self.story.entry(step).log == log
-        {
-            chain.push(step);
-            next = self.story.entry(step).prev;
-        }
-        chain.retain(|step| readable.contains(step));
-        let chain: BTreeSet<StepNo> = chain.into_iter().collect();
-        let own = View::new(&self.story, &chain, &BTreeSet::new());
-        let mut ops = Vec::new();
-        for step in &chain {
-            let Body::Readable { ops: old, .. } = &self.story.entry(*step).body else {
-                continue;
-            };
-            for op in old {
-                if let Op::Create { node, .. } = op
-                    && !view.is_created(*node)
-                {
-                    ops.push(op.clone());
-                }
-            }
-        }
-        for node in own
-            .nodes
-            .keys()
-            .copied()
-            .filter(|node| node.kind() != Some(NodeKind::Dir))
-        {
-            let versions = own.versions(node);
-            if versions.iter().all(|version| view.closes(node, version)) {
-                continue;
-            }
-            let mut base = view.open(node);
-            base.retain(|version| own.closes(node, version));
-            base.extend(&versions);
-            // Without an open version, the author had deleted the node. Only the author itself does
-            // that again.
-            let content = own.open(node).last().and_then(|last| self.operation(last));
-            if content.is_none() && log.0 != id {
-                continue;
-            }
-            ops.push(match content {
-                Some(Op::Put {
-                    manifest,
-                    mtime,
-                    exec,
-                    ..
-                }) => Op::Put {
-                    node,
-                    base,
-                    manifest: manifest.clone(),
-                    mtime: *mtime,
-                    exec: *exec,
-                },
-                _ => Op::Delete { node, base },
-            });
-        }
-        ops
-    }
-
-    /// The operation of another entry that a version names.
-    fn operation(&self, version: &VersionId) -> Option<&Op> {
-        let VersionId::OtherEntry { hash, op } = version else {
-            return None;
-        };
-        match &self.story.entry(step_of(*hash)?).body {
-            Body::Readable { ops, .. } => ops.get(usize::from(*op)),
-            Body::Unreadable(_) => None,
-        }
-    }
-
-    /// The user agrees to what one entry of a removed device deletes or unpins.
-    fn confirm(&mut self, sight: &Sight) -> Vec<Op> {
-        let view = &sight.view;
-        let mut waiting = Vec::new();
-        for step in &sight.powerless {
-            let Body::Readable { ops, .. } = &self.story.entry(*step).body else {
-                continue;
-            };
-            let names = |version: &VersionId| match *version {
-                VersionId::SameEntry { op } => version_of((*step, op)),
-                VersionId::OtherEntry { .. } => *version,
-            };
-            for op in ops {
-                match op {
-                    Op::Delete { node, base } => {
-                        let mut base: Vec<VersionId> = base.iter().map(names).collect();
-                        let open = view.open(*node);
-                        base.retain(|version| open.contains(version));
-                        if !base.is_empty() {
-                            waiting.push(Op::Delete { node: *node, base });
-                        }
-                    }
-                    Op::Unpin { node, pins } => {
-                        let mut pins: Vec<VersionId> = pins.iter().map(names).collect();
-                        let pinned = view.pins_of(*node);
-                        pins.retain(|pin| pinned.contains(pin));
-                        if !pins.is_empty() {
-                            waiting.push(Op::Unpin { node: *node, pins });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if waiting.is_empty() {
-            return waiting;
-        }
-        // These are rare otherwise.
-        let is_unpin = |op: &Op| matches!(op, Op::Unpin { .. });
-        if waiting.iter().any(is_unpin) && self.random.below(4) > 0 {
-            waiting.retain(is_unpin);
-        }
-        let chosen = self.random.below(waiting.len());
-        vec![waiting.swap_remove(chosen)]
     }
 
     // What a user does
@@ -706,7 +666,17 @@ impl<'a> World<'a> {
                 Some(_) if self.random.once_in(2) => file,
                 _ => folder.or(file),
             };
-            let choice = self.random.below(26);
+            // Two folders at least, or else no moves can make a circle.
+            let choice = match folders.len() < 2 && self.random.once_in(6) {
+                true => 3,
+                false => self.random.below(30),
+            };
+            // Without pins, nothing can be unpinned.
+            let choice = match self.random.once_in(9) {
+                true if view.pins.is_empty() => 20,
+                true => 23,
+                false => choice,
+            };
             let ops = match (choice, file, folder, any) {
                 (0..3, ..) if files.len() < 4 => {
                     let parent = folder.filter(|_| self.random.once_in(2));
@@ -740,10 +710,18 @@ impl<'a> World<'a> {
                     vec![self.put(file, one.into_iter().collect())]
                 }
                 (12..14, _, _, Some(node)) if self.knobs.moves => {
+                    // The folder is deleted, but there is still something in it.
+                    let node = self.random.pick(&view.kept_folders()).unwrap_or(node);
                     let parent = view.parent(node).unwrap_or(NodeId::ROOT);
-                    vec![self.rename(node, parent)]
+                    let rename = self.rename(node, parent);
+                    view.with_create(rename)
                 }
-                (14..17, _, _, Some(node)) if self.knobs.moves => {
+                (14..17 | 26.., _, _, Some(node)) if self.knobs.moves => {
+                    // Moves of folders into folders can make circles.
+                    let node = match folder {
+                        Some(folder) if folders.len() > 1 && choice > 14 => folder,
+                        _ => node,
+                    };
                     let inside = view.inside(node);
                     let parent = view.parent(node);
                     let targets: Vec<NodeId> = folders
@@ -754,10 +732,10 @@ impl<'a> World<'a> {
                         .filter(|folder| Some(*folder) != parent)
                         .collect();
                     let target = self.random.pick(&targets);
-                    target
-                        .map(|target| self.rename(node, target))
-                        .into_iter()
-                        .collect()
+                    target.map_or(vec![], |target| {
+                        let rename = self.rename(node, target);
+                        view.with_create(rename)
+                    })
                 }
                 (17, Some(file), ..) => vec![Op::Delete {
                     node: file,
@@ -792,7 +770,10 @@ impl<'a> World<'a> {
 
     /// All pins of a node or one of them.
     fn unpin(&mut self, view: &View) -> Option<Op> {
-        let nodes: Vec<NodeId> = view.pins.values().copied().collect();
+        let pinned = view.pins.values().map(|(node, _)| *node);
+        let nodes: Vec<NodeId> = pinned
+            .filter(|node| !view.pins_of(*node).is_empty())
+            .collect();
         let node = self.random.pick(&nodes)?;
         let mut pins = view.pins_of(node);
         if self.random.once_in(4) {
@@ -873,6 +854,18 @@ impl<'a> World<'a> {
 
     // Mistakes
 
+    fn random_mistake(&mut self) -> Mistake {
+        let all = MISTAKES.iter().map(|(_, weight)| weight).sum();
+        let mut place = self.random.below(all);
+        for (mistake, weight) in MISTAKES {
+            match place.checked_sub(weight) {
+                Some(rest) => place = rest,
+                None => return mistake,
+            }
+        }
+        unreachable!("the place is less than the sum")
+    }
+
     fn write_wrongly(
         &mut self,
         device: usize,
@@ -880,21 +873,26 @@ impl<'a> World<'a> {
         vouch: &[StepNo],
         mut ops: Vec<Op>,
         view: &View,
+        breaks: bool,
     ) {
         let known = self.readable_entries_of(device);
         let file = self.random.pick(&view.live(|kind| kind != NodeKind::Dir));
         let folder = self.random.pick(&view.live(|kind| kind == NodeKind::Dir));
-        let mistake = self.random.below(14);
+        let mistake = match breaks {
+            true => Mistake::Unreadable,
+            false => self.random_mistake(),
+        };
+        let has_moves = self.knobs.moves;
+        let kept = view.kept_folders();
         match (mistake, file) {
-            // Names a version of another node, something that is no version, or nothing at all.
-            (0..3, Some(node)) => {
+            (Mistake::Base | Mistake::BaseOfOtherKind | Mistake::BaseOfNothing, Some(node)) => {
                 let named = match mistake {
-                    0 => {
+                    Mistake::Base => {
                         let known = known.into_iter().collect();
                         let all = View::new(&self.story, &known, &BTreeSet::new());
                         self.random.pick(&all.all_versions())
                     }
-                    1 => self.random.pick(&self.other_operations(&known)),
+                    Mistake::BaseOfOtherKind => self.random.pick(&self.other_operations(&known)),
                     _ => {
                         let step = self.random.pick(&known);
                         step.map(|step| version_of((step, 50 + self.random.below(50) as u16)))
@@ -911,7 +909,7 @@ impl<'a> World<'a> {
                     };
                 }
             }
-            (3, _) => {
+            (Mistake::FileInUnknown, _) => {
                 let unknown = self.new_node(NodeKind::Dir);
                 let node = self.new_node(NodeKind::File);
                 ops = vec![self.create(node, unknown), self.put(node, vec![])];
@@ -920,7 +918,7 @@ impl<'a> World<'a> {
                     inside: folder.unwrap_or(NodeId::ROOT),
                 });
             }
-            (4 | 5, _) => {
+            (Mistake::FolderInUnknown, _) => {
                 let unknown = self.new_node(NodeKind::Dir);
                 let node = self.new_node(NodeKind::Dir);
                 ops = vec![self.create(node, unknown)];
@@ -929,14 +927,29 @@ impl<'a> World<'a> {
                     inside: node,
                 });
             }
-            // A node that is there already gets another parent, or an unknown one gets its
-            // first. If this is one that lies in it, the folders make a circle.
-            (6..9, _) => ops = self.create_again(view, folder),
+            (Mistake::CreateAgain, _) => ops = self.create_again(view, folder),
+            (Mistake::MoveUnknown, _) if has_moves => ops = self.move_unknown(view, folder),
+            (Mistake::NoCreate, _) if has_moves && folder.is_some() => {
+                let node = self.new_node(NodeKind::File);
+                let folder = folder.expect("there is one");
+                ops = vec![self.put(node, vec![]), self.rename(node, folder)];
+                if self.random.once_in(4) {
+                    let base = view.open(folder);
+                    ops.push(Op::Delete { node: folder, base });
+                }
+            }
+            (Mistake::MoveOnly, _) if has_moves && !kept.is_empty() => {
+                let node = self.random.pick(&kept).expect("there is one");
+                ops = vec![self.rename(node, NodeId::ROOT)];
+            }
+            // Later, there may be a folder that needs the other mistake.
+            (Mistake::DeleteOnlyFolder | Mistake::MoveOnly, _) => {
+                ops = self.delete_only_folder(view)
+            }
             _ => {}
         }
         let step = match mistake {
-            // The entry cannot be read, but its author may not know.
-            9 | 10 => {
+            Mistake::Unreadable => {
                 if !self.can_continue(device, tips) {
                     self.start_log(device);
                 }
@@ -951,14 +964,14 @@ impl<'a> World<'a> {
             _ => self.write_entry(device, tips, vouch, ops),
         };
         let step = match mistake {
-            11 => self.name_wrongly(step),
+            Mistake::Name => self.name_wrongly(step),
             _ => step,
         };
-        if matches!(mistake, 12 | 13) {
+        if mistake == Mistake::Place {
             self.misplace(step);
         }
         self.publish(device, step);
-        self.devices[device].careless = self.random.below(3) > 0;
+        self.devices[device].careless = breaks || self.random.below(3) > 0;
     }
 
     /// Creates a node that is already created somewhere, whether the author knows that or not. Or
@@ -987,6 +1000,65 @@ impl<'a> World<'a> {
             .collect();
         let parent = self.random.pick(&parents).unwrap_or(NodeId::ROOT);
         vec![self.create(node, parent)]
+    }
+
+    /// Gives a place to a folder that nothing creates, and puts something into it. If the folder has
+    /// one already, the folder above can go into it, which makes a circle.
+    fn move_unknown(&mut self, view: &View, folder: Option<NodeId>) -> Vec<Op> {
+        let mut unknown = self.moved_unknown.clone();
+        unknown.extend(self.unknown.iter().map(|unknown| unknown.folder));
+        unknown.retain(|folder| !view.is_created(*folder));
+        let above = |unknown: &NodeId| {
+            let above = view.parent(*unknown);
+            above.filter(|above| *above != NodeId::ROOT && above != unknown)
+        };
+        let placed: Vec<NodeId> = unknown
+            .iter()
+            .copied()
+            .filter(|u| above(u).is_some())
+            .collect();
+        if let Some(inner) = self.random.pick(&placed)
+            && let Some(outer) = above(&inner)
+            && self.random.below(5) > 0
+        {
+            return vec![self.rename(outer, inner)];
+        }
+        let place = folder.unwrap_or(NodeId::ROOT);
+        let unknown = match self
+            .random
+            .pick(&unknown)
+            .filter(|_| self.random.once_in(2))
+        {
+            Some(unknown) if unknown != place => unknown,
+            _ => {
+                let new = self.new_node(NodeKind::Dir);
+                self.moved_unknown.push(new);
+                new
+            }
+        };
+        let node = self.new_node(NodeKind::File);
+        vec![
+            self.rename(unknown, place),
+            self.put(node, vec![]),
+            self.rename(node, unknown),
+        ]
+    }
+
+    /// Prefers one that holds something that nothing creates.
+    fn delete_only_folder(&mut self, view: &View) -> Vec<Op> {
+        let folders = view.live(|kind| kind == NodeKind::Dir);
+        let holds_unknown = |folder: &NodeId| {
+            let mut nodes = view.nodes.keys();
+            nodes.any(|node| view.parent(*node) == Some(*folder) && !view.is_created(*node))
+        };
+        let holding: Vec<NodeId> = folders.iter().copied().filter(holds_unknown).collect();
+        let any = self.random.pick(&folders);
+        let node = self.random.pick(&holding).or(any);
+        let deletion = node.map(|node| Op::Delete {
+            node,
+            base: view.open(node),
+        });
+        deletion.into_iter().collect()
     }
 
     /// Operations of these entries that are not versions of anything.
@@ -1057,6 +1129,16 @@ impl<'a> World<'a> {
             .into_iter()
             .filter(|other| self.story.entry(*other).log != log)
             .collect();
+        // One that waits for an entry that only its author has, or nobody.
+        let good = self.good_devices();
+        let is_known = |step: &StepNo| good.iter().any(|device| self.devices[*device].has(*step));
+        let is_waiting =
+            |step: &StepNo| is_known(step) && !self.with_earlier(&[*step]).iter().all(is_known);
+        let waiting: Vec<StepNo> = foreign.iter().copied().filter(is_waiting).collect();
+        if let Some(prev) = self.random.pick(&waiting) {
+            self.story.entry_mut(step).prev = Some(prev);
+            return;
+        }
         match (self.random.below(4), prev) {
             (0, Some(_)) => self.story.set_number(step, 1),
             (1, Some(_)) if epoch_number > 1 => {
@@ -1116,8 +1198,16 @@ impl<'a> World<'a> {
         if self.knows_removal(device, self.devices[device].id) {
             return;
         }
+        if self.random.once_in(5) && self.remove_unseen(device) {
+            return;
+        }
         let removed = self.story.removed();
         let good = self.good_devices();
+        let unpins: fn(&Op) -> bool = |op| matches!(op, Op::Unpin { .. });
+        // Few devices miss an unpinning that others have.
+        let mut admins = good.clone();
+        admins.retain(|admin| !self.unknown_to(*admin, &good, unpins).is_empty());
+        let device = self.random.pick(&admins).unwrap_or(device);
         let targets: Vec<usize> = (0..self.devices.len())
             .filter(|target| *target != device)
             // Somebody has to be left. A second removal of the same device is fine.
@@ -1128,7 +1218,7 @@ impl<'a> World<'a> {
             })
             .collect();
         // A removal that names two branches would be rare otherwise.
-        let (tips, _) = self.see(device);
+        let tips = self.see(device).tips;
         let has_fork = |target: &usize| {
             let logs = tips.iter().map(|tip| self.story.entry(*tip).log);
             let logs: Vec<LogId> = logs
@@ -1136,23 +1226,155 @@ impl<'a> World<'a> {
                 .collect();
             logs.len() > logs.iter().collect::<BTreeSet<_>>().len()
         };
+        let answered = self.answered_among(&targets);
+        if !answered.is_empty() && self.random.once_in(3) {
+            let target = self.random.pick(&answered).expect("there is one");
+            self.remove(device, self.devices[target].id);
+            return;
+        }
         let forked: Vec<usize> = targets.iter().copied().filter(has_fork).collect();
-        let wants_fork = !forked.is_empty() && self.random.below(4) > 0;
-        if !wants_fork && self.random.once_in(2) {
+        // The administrator can miss entries that others have. Whatever these delete or unpin has no
+        // effect until the user agrees.
+        let behind = |is_wanted: fn(&Op) -> bool| -> Vec<usize> {
+            let steps = self.unknown_to(device, &good, is_wanted).into_iter();
+            let authors: BTreeSet<DeviceId> =
+                steps.map(|step| self.story.entry(step).log.0).collect();
+            let mut targets = targets.clone();
+            targets.retain(|target| authors.contains(&self.devices[*target].id));
+            targets
+        };
+        let mut unknown = behind(unpins);
+        // Unpinning is rarer than a fork.
+        let one_in = if unknown.is_empty() { 4 } else { 2 };
+        if unknown.is_empty() {
+            unknown = behind(|op| matches!(op, Op::Delete { .. }));
+        }
+        let wants_fork = !forked.is_empty() && !self.random.once_in(one_in);
+        if !wants_fork && unknown.is_empty() && self.random.once_in(2) {
             self.close(device);
             return;
         }
+        let target = self.random.pick(match (wants_fork, unknown.is_empty()) {
+            (true, _) => &forked,
+            (false, false) => &unknown,
+            _ => &targets,
+        });
+        let Some(target) = target else {
+            return;
+        };
+        let target = self.devices[target].id;
+        self.remove(device, target);
+        // Somebody who does not know about the removal yet names such an entry.
+        let mut others = good;
+        others.retain(|other| self.devices[*other].id != target);
+        others.retain(|other| {
+            let mut entries = self.readable_entries_of(*other).into_iter();
+            entries.any(|step| {
+                self.story.entry(step).log.0 == target
+                    && !self.devices[device].has(step)
+                    && self.ops_of(step).iter().any(unpins)
+            })
+        });
+        if let Some(other) = self.random.pick(&others) {
+            self.write(other);
+        }
+    }
+
+    /// Somebody deletes or unpins something and is removed. The administrator does not know what it
+    /// did, but another device has seen it, and its user has to decide. By chance, this is rare.
+    fn remove_unseen(&mut self, admin: usize) -> bool {
+        let mut others = self.good_devices();
+        others.retain(|other| *other != admin);
+        others.retain(|other| !self.knows_removal(*other, self.devices[*other].id));
+        if others.len() < 2 {
+            return false;
+        }
+        let removed = others.swap_remove(self.random.below(others.len()));
+        let other = self.random.pick(&others).expect("one of two is left");
+        let id = self.devices[removed].id;
+        let Sight {
+            tips, vouch, view, ..
+        } = self.sight(removed);
+        let node = match self.random.once_in(3) {
+            true => self.random.pick(&view.live(|kind| kind != NodeKind::Dir)),
+            false => None,
+        };
+        let op = match node {
+            Some(node) => Some(Op::Delete {
+                node,
+                base: view.open(node),
+            }),
+            None => self.unpin(&view),
+        };
+        let Some(op) = op else {
+            return false;
+        };
+        let step = self.write_entry(removed, &tips, &vouch, vec![op]);
+        self.publish(removed, step);
+        self.bring(other, step);
+        self.write(other);
+        self.remove(admin, id);
+        let mut cuts = self.story.numbers().into_iter();
+        let cut = cuts.rfind(|step| !self.is_entry(*step));
+        self.happen(other, Event::Got(cut.expect("the removal")));
+        if self.random.once_in(2) {
+            self.review(other);
+        }
+        true
+    }
+
+    /// The entries with such an operation that this device does not have, but one of the others, who
+    /// is not the author.
+    fn unknown_to(
+        &self,
+        device: usize,
+        others: &[usize],
+        is_wanted: fn(&Op) -> bool,
+    ) -> Vec<StepNo> {
+        let mut steps = self.real_entries();
+        steps.retain(|step| {
+            let author = self.story.entry(*step).log.0;
+            let mut others = others.iter().map(|other| &self.devices[*other]);
+            self.ops_of(*step).iter().any(is_wanted)
+                && !self.devices[device].has(*step)
+                && others.any(|other| other.id != author && other.has(*step))
+        });
+        steps
+    }
+
+    /// The devices that have decided something about lost or ineffective changes, and those that it
+    /// was about.
+    fn answered_among(&self, devices: &[usize]) -> Vec<usize> {
+        let mut answered = devices.to_vec();
+        answered.retain(|device| self.answered.contains(&self.devices[*device].id));
+        answered
+    }
+
+    /// Removes one of these devices, maybe for the second time, now that the user has decided.
+    /// Returns `false` if there is none.
+    pub(crate) fn remove_after_answer(&mut self, admin: usize) -> bool {
+        let good = self.good_devices();
+        let others = (0..self.devices.len()).filter(|other| *other != admin);
+        let others: Vec<usize> = others
+            .filter(|other| good.len() > 1 || !good.contains(other))
+            .collect();
+        let answered = self.answered_among(&others);
+        // The one that has answered is most often still there.
+        let mut left = answered.clone();
+        left.retain(|device| good.contains(device));
+        let prefers_left = !left.is_empty() && self.random.once_in(2);
         let target = self
             .random
-            .pick(if wants_fork { &forked } else { &targets });
+            .pick(if prefers_left { &left } else { &answered });
         if let Some(target) = target {
-            self.remove(device, self.devices[target].id);
+            self.remove(admin, self.devices[target].id);
         }
+        target.is_some()
     }
 
     /// Names what the administrator has applied.
     fn remove(&mut self, device: usize, target: DeviceId) {
-        let (tips, _) = self.see(device);
+        let tips = self.see(device).tips;
         let ends: Vec<StepNo> = tips
             .into_iter()
             .filter(|tip| self.story.entry(*tip).log.0 == target)
@@ -1180,7 +1402,7 @@ impl<'a> World<'a> {
         let Some(log) = self.random.pick(&logs) else {
             return;
         };
-        let (tips, _) = self.see(device);
+        let tips = self.see(device).tips;
         let of_log = |step: &StepNo| self.story.entry(*step).log == log;
         let mut ends: Vec<StepNo> = tips.into_iter().filter(of_log).collect();
         if self.random.once_in(3) {
@@ -1208,6 +1430,13 @@ impl<'a> World<'a> {
 
     /// Goes on from any own entry, names anything, and often keeps the result back.
     fn write_as_thief(&mut self, device: usize) {
+        if self.random.once_in(5) {
+            self.cut_as_thief(device);
+            return;
+        }
+        if self.vouch_as_thief(device) {
+            return;
+        }
         let id = self.devices[device].id;
         let everything = self.real_entries();
         let own = |step: &StepNo| self.story.entry(*step).log.0 == id;
@@ -1237,10 +1466,27 @@ impl<'a> World<'a> {
             };
             deps.extend(self.random.pick(from));
         }
+        let named = self.random.pick(&everything);
         let everything = everything.into_iter().collect();
         let view = View::new(&self.story, &everything, &BTreeSet::new());
-        let ops = match self.random.below(5) {
-            0 => {
+        let is_removed = self.story.removed().contains(&id);
+        let choice = match is_removed && !view.pins.is_empty() && self.random.once_in(2) {
+            true => 1,
+            false => self.random.below(8),
+        };
+        let ops = match choice {
+            // Any entry and any number. This hides what is lost until the thief is removed.
+            3 if named.is_some() => {
+                let count = self.random.pick(&[1, 2, 3, 50, u32::MAX]);
+                let settles = named.zip(count).map(|(last, count)| settle(last, count));
+                let mut ops = match self.random.once_in(2) {
+                    true => self.change(&view),
+                    false => vec![],
+                };
+                ops.extend(settles);
+                ops
+            }
+            0 | 5 => {
                 let node = self.random.pick(&view.live(|_| true));
                 let deletion = node.map(|node| Op::Delete {
                     node,
@@ -1248,7 +1494,7 @@ impl<'a> World<'a> {
                 });
                 deletion.into_iter().collect()
             }
-            1 => self.unpin(&view).into_iter().collect(),
+            1 | 4 | 6 => self.unpin(&view).into_iter().collect(),
             2 => {
                 // Without `deps`, it can come before the `Create` that everybody knows.
                 if self.random.below(4) > 0 {
@@ -1257,23 +1503,136 @@ impl<'a> World<'a> {
                 let folder = self.random.pick(&view.live(|kind| kind == NodeKind::Dir));
                 self.create_again(&view, folder)
             }
-            _ => self.change(&view),
+            _ => {
+                let mut ops = self.change(&view);
+                // A thief does not create the folder again that it moves.
+                if ops.len() == 2 && matches!(ops[1], Op::Move { .. }) {
+                    ops.remove(0);
+                }
+                ops
+            }
         };
+        let others_stolen = |step: &StepNo| {
+            let author = self.story.entry(*step).log.0;
+            author != id && self.stolen.contains(&author)
+        };
+        let of_thieves: Vec<StepNo> = others.iter().copied().filter(others_stolen).collect();
+        if self.random.below(4) > 0 {
+            deps.extend(of_thieves.last());
+        }
         let deps: Vec<StepNo> = deps.into_iter().collect();
+        let settled = named.filter(|_| ops.iter().any(|op| matches!(op, Op::Settle { .. })));
         // Nothing behind an entry that cannot be read may vouch.
-        let step = if self.random.once_in(8) {
-            self.story.unreadable(log, prev, Content::Damaged)
+        let step = if self.random.once_in(3) {
+            let content = match self.random.below(8) {
+                0 => Content::Locked,
+                1 => Content::NewerFormat,
+                _ => Content::Damaged,
+            };
+            self.story.unreadable(log, prev, content)
         } else {
             let step = self.story.write(log, prev, &deps, ops);
+            if let Some(named) = settled.filter(|named| !deps.contains(named))
+                && self.random.once_in(4)
+            {
+                let seq = self.seq(named) + 1;
+                self.story.misnumber(step, named, seq);
+            }
             let clock = self.now + self.devices[device].clock;
             self.story.set_wall_time(step, clock);
-            step
+            if self.random.once_in(8) {
+                self.name_wrongly(step)
+            } else {
+                step
+            }
         };
-        if self.random.below(3) > 0 {
+        let number = self.epoch_of(prev).number;
+        if self.random.once_in(6) {
+            self.misplace(step);
+        } else if number > 1 && self.random.once_in(4) {
+            self.story.set_epoch(step, epoch(number - 1));
+        } else if self.random.once_in(4) {
+            self.story.set_epoch(step, epoch(number + 1));
+        }
+        let is_readable = matches!(self.story.entry(step).body, Body::Readable { .. });
+        if self.random.below(3) > 0 && (is_readable || self.random.once_in(3)) {
             self.hidden.insert(step);
         }
         self.build(step);
         self.happen(device, Event::Got(step));
+    }
+
+    /// Vouches for an entry of another thief that is removed already, and gives an honest device
+    /// all that is needed. Returns `false` if there is nothing to vouch for. By chance, something
+    /// would almost always be missing.
+    fn vouch_as_thief(&mut self, device: usize) -> bool {
+        let id = self.devices[device].id;
+        if self.story.removed().contains(&id) {
+            return false;
+        }
+        let mut honest = self.good_devices();
+        honest.retain(|honest| !self.knows_removal(*honest, id));
+        let mut found = Vec::new();
+        for step in self.real_entries() {
+            let author = self.story.entry(step).log.0;
+            if author == id || !self.stolen.contains(&author) || !self.has_change(step) {
+                continue;
+            }
+            let needed = self.needed_by(step);
+            let can_act = needed
+                .iter()
+                .all(|step| self.is_readable(*step) && !self.invented.contains(step));
+            // The removal that does not cover it.
+            let mut cuts = self.story.numbers().into_iter();
+            let cut = cuts.find(|cut| match &self.story.step(*cut).action {
+                Action::CutDevice { device, at } if *device == author => {
+                    let ends: Vec<StepNo> = at.iter().map(|(end, _)| *end).collect();
+                    !self.with_earlier(&ends).contains(&step)
+                }
+                _ => false,
+            });
+            if can_act {
+                found.extend(cut.map(|cut| (step, cut)));
+            }
+        }
+        let honest = self.random.pick(&honest);
+        let Some((honest, (named, cut))) = honest.zip(self.random.pick(&found)) else {
+            return false;
+        };
+        let log = self.new_log(id);
+        let step = self.story.write(log, None, &[named], vec![]);
+        self.build(step);
+        self.happen(device, Event::Got(step));
+        self.bring(honest, step);
+        self.happen(honest, Event::Got(cut));
+        true
+    }
+
+    /// The device gets the entry and all that have to act before it, if they are anywhere.
+    fn bring(&mut self, device: usize, step: StepNo) {
+        for step in self.needed_by(step) {
+            if !self.invented.contains(&step) && !self.devices[device].has(step) {
+                self.hidden.remove(&step);
+                self.happen(device, Event::Got(step));
+            }
+        }
+    }
+
+    /// The entry and all that have to act before it, in the order in which they were written.
+    fn needed_by(&self, step: StepNo) -> BTreeSet<StepNo> {
+        let mut needed = BTreeSet::new();
+        let mut next = vec![step];
+        while let Some(step) = next.pop() {
+            if !needed.insert(step) {
+                continue;
+            }
+            let entry = self.story.entry(step);
+            next.extend(entry.prev);
+            if let Body::Readable { deps, .. } = &entry.body {
+                next.extend(deps.iter().map(|(dep, _)| *dep));
+            }
+        }
+        needed
     }
 
     /// A removal that names too much, a hidden branch or nothing.
@@ -1283,12 +1642,29 @@ impl<'a> World<'a> {
             return;
         }
         let good = self.good_devices();
+        if self.random.once_in(7) {
+            self.close_as_thief(device, &good);
+            return;
+        }
         let targets: Vec<usize> = (0..self.devices.len())
             .filter(|target| self.is_stolen(*target) || good.len() > 2)
             .collect();
-        let Some(target) = self.random.pick(&targets) else {
+        let forked = self.random.pick(&self.forks_of(&targets));
+        if let Some((target, ends)) = forked.filter(|_| self.random.once_in(2)) {
+            let cut = self.story.cut_device(self.devices[target].id, &ends);
+            self.publish_cut(device, cut);
+            return;
+        }
+        // Their deletions stay in force if the end of the log never comes.
+        let mut deleting = good.clone();
+        deleting.retain(|target| good.len() > 1 && !self.deletions_of(*target).is_empty());
+        // One good device is enough for that.
+        let is_far = !deleting.is_empty() && self.random.below(8) > 0;
+        let target = self.random.pick(if is_far { &deleting } else { &targets });
+        let Some(target) = target else {
             return;
         };
+        let deletions = self.deletions_of(target);
         let target = self.devices[target].id;
         let of_target = |step: &StepNo| self.story.entry(*step).log.0 == target;
         let known: Vec<StepNo> = self.real_entries().into_iter().filter(of_target).collect();
@@ -1298,7 +1674,8 @@ impl<'a> World<'a> {
             .filter(|step| self.hidden.contains(step))
             .collect();
         let mut wrong_number = None;
-        let end = match self.random.below(4) {
+        let choice = if is_far { 3 } else { self.random.below(4) };
+        let end = match choice {
             0 => None,
             1 if !hidden.is_empty() => self.random.pick(&hidden),
             2 => {
@@ -1307,17 +1684,82 @@ impl<'a> World<'a> {
                 wrong_number = seq;
                 end
             }
-            _ => self.random.pick(&known).map(|step| {
-                let log = self.story.entry(step).log;
-                let first = self.invent(log, Some(step), None);
-                self.invent(log, Some(first), None)
-            }),
+            _ => self
+                .random
+                .pick(if is_far { &deletions } else { &known })
+                .map(|step| {
+                    let log = self.story.entry(step).log;
+                    let first = self.invent(log, Some(step), None);
+                    self.invent(log, Some(first), None)
+                }),
         };
         let cut = self.story.cut_device(target, end.as_slice());
         if let (Some(end), Some(seq)) = (end, wrong_number) {
             self.story.misnumber(cut, end, seq);
         }
         self.publish_cut(device, cut);
+        // Somebody has seen such a deletion and goes on.
+        let mut others = good;
+        others.retain(|other| self.devices[*other].id != target);
+        let deletion = self.random.pick(&deletions).filter(|_| is_far);
+        if let Some((other, deletion)) = self.random.pick(&others).zip(deletion) {
+            self.bring(other, deletion);
+            self.write(other);
+        }
+    }
+
+    /// Ends the log of an honest device, although nothing is wrong with it.
+    fn close_as_thief(&mut self, device: usize, good: &[usize]) {
+        let mut entries = self.real_entries();
+        entries.retain(|step| {
+            let author = self.story.entry(*step).log.0;
+            good.iter().any(|good| self.devices[*good].id == author)
+        });
+        let Some(last) = self.random.pick(&entries) else {
+            return;
+        };
+        let end = match self.random.once_in(4) {
+            true => None,
+            false => self.story.entry(last).prev,
+        };
+        let log = self.story.entry(last).log;
+        // It can be in a wrong place.
+        let end = end.filter(|end| self.story.entry(*end).log == log);
+        let cut = self.story.cut_log(log, end);
+        self.publish_cut(device, cut);
+    }
+
+    /// Two entries of one log that come after the same one, for every fork of these devices.
+    fn forks_of(&self, devices: &[usize]) -> Vec<(usize, [StepNo; 2])> {
+        let entries = self.real_entries();
+        let mut forks = Vec::new();
+        for (i, one) in entries.iter().enumerate() {
+            let entry = self.story.entry(*one);
+            let author = |device: &usize| self.devices[*device].id == entry.log.0;
+            let Some(device) = devices.iter().copied().find(author) else {
+                continue;
+            };
+            for other in &entries[..i] {
+                let old = self.story.entry(*other);
+                if old.log == entry.log && old.prev == entry.prev {
+                    forks.push((device, [*other, *one]));
+                }
+            }
+        }
+        forks
+    }
+
+    /// The entries of a device that delete something.
+    fn deletions_of(&self, device: usize) -> Vec<StepNo> {
+        let id = self.devices[device].id;
+        let mut entries = self.real_entries();
+        entries.retain(|step| {
+            let entry = self.story.entry(*step);
+            let is_deletion = |op: &Op| matches!(op, Op::Delete { .. });
+            entry.log.0 == id
+                && matches!(&entry.body, Body::Readable { ops, .. } if ops.iter().any(is_deletion))
+        });
+        entries
     }
 
     /// Every stolen device is removed by an honest one before the history ends.
@@ -1361,6 +1803,13 @@ fn epoch(number: u32) -> EpochId {
     }
 }
 
+/// The steps of [`Seen`].
+struct Steps {
+    tips: Vec<StepNo>,
+    vouch: Vec<StepNo>,
+    lost: Vec<StepNo>,
+}
+
 /// What an honest device knows when it writes.
 struct Sight {
     tips: Vec<StepNo>,
@@ -1368,21 +1817,26 @@ struct Sight {
     acting: BTreeSet<StepNo>,
     powerless: BTreeSet<StepNo>,
     view: View,
+    lost: Lost,
 }
 
 /// What a user can choose from. It is only a guess: the order of operations and most of the
 /// rules are left out. A wrong guess makes an unusual history, not a wrong one.
 struct View {
     nodes: BTreeMap<NodeId, NodeGuess>,
-    pins: BTreeMap<(StepNo, u16), NodeId>,
+    /// Each pin with the version that it keeps, also if somebody has unpinned it.
+    pins: BTreeMap<(StepNo, u16), (NodeId, VersionId)>,
+    unpinned: BTreeSet<(NodeId, (StepNo, u16))>,
     /// Everything that is named in `base`, whether it is known or not.
     closed: BTreeSet<(NodeId, (StepNo, u16))>,
 }
 
 #[derive(Default)]
 struct NodeGuess {
-    is_created: bool,
-    parent: Option<NodeId>,
+    /// The place of the first `Create`.
+    created: Option<(NodeId, String)>,
+    /// The place of the last `Move`.
+    moved: Option<(NodeId, String)>,
     /// Whether nobody has replaced or deleted the version yet.
     versions: BTreeMap<(StepNo, u16), bool>,
 }
@@ -1393,6 +1847,7 @@ impl View {
         let mut view = Self {
             nodes: BTreeMap::new(),
             pins: BTreeMap::new(),
+            unpinned: BTreeSet::new(),
             closed: BTreeSet::new(),
         };
         for step in entries {
@@ -1415,16 +1870,15 @@ impl View {
             VersionId::OtherEntry { hash, op } => step_of(hash).map(|step| (step, op)),
         };
         match op {
-            Op::Create { node, parent, .. } => {
+            Op::Create { node, parent, name } => {
                 let guess = self.nodes.entry(*node).or_default();
-                guess.is_created = true;
-                guess.parent.get_or_insert(*parent);
+                guess.created.get_or_insert_with(|| (*parent, name.clone()));
                 if node.kind() == Some(NodeKind::Dir) {
                     guess.versions.insert(id, true);
                 }
             }
-            Op::Move { node, parent, .. } => {
-                self.nodes.entry(*node).or_default().parent = Some(*parent);
+            Op::Move { node, parent, name } => {
+                self.nodes.entry(*node).or_default().moved = Some((*parent, name.clone()));
             }
             Op::Put { node, base, .. } | Op::Delete { node, base } => {
                 let guess = self.nodes.entry(*node).or_default();
@@ -1438,13 +1892,13 @@ impl View {
                     guess.versions.insert(id, true);
                 }
             }
-            Op::Pin { node, .. } => {
-                self.pins.insert(id, *node);
+            Op::Pin { node, version } => {
+                let version = find(version).map_or(*version, version_of);
+                self.pins.insert(id, (*node, version));
             }
-            Op::Unpin { pins, .. } => {
-                for pin in pins.iter().filter_map(find) {
-                    self.pins.remove(&pin);
-                }
+            Op::Unpin { node, pins } => {
+                let pins = pins.iter().filter_map(find);
+                self.unpinned.extend(pins.map(|pin| (*node, pin)));
             }
             Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => {}
         }
@@ -1457,6 +1911,37 @@ impl View {
             .filter(|(node, _)| node.kind().is_some_and(&is_wanted))
             .map(|(node, _)| *node)
             .collect()
+    }
+
+    /// The folders without a version that are still shown, because something is in them.
+    fn kept_folders(&self) -> Vec<NodeId> {
+        let nodes = self.nodes.iter();
+        let folders = nodes.filter(|(node, guess)| {
+            node.kind() == Some(NodeKind::Dir)
+                && guess.created.is_some()
+                && !guess.versions.values().any(|open| *open)
+        });
+        let live = self.live(|_| true);
+        folders
+            .map(|(node, _)| *node)
+            .filter(|folder| self.inside(*folder).iter().any(|node| live.contains(node)))
+            .collect()
+    }
+
+    /// Somebody who moves such a folder creates it again. Otherwise it would go away when nothing
+    /// is left in it.
+    fn with_create(&self, op: Op) -> Vec<Op> {
+        match op {
+            Op::Move { node, parent, name } if self.kept_folders().contains(&node) => {
+                let create = Op::Create {
+                    node,
+                    parent,
+                    name: name.clone(),
+                };
+                vec![create, Op::Move { node, parent, name }]
+            }
+            _ => vec![op],
+        }
     }
 
     fn versions(&self, node: NodeId) -> Vec<VersionId> {
@@ -1482,7 +1967,12 @@ impl View {
     }
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes.get(&node)?.parent
+        self.place(node).map(|(parent, _)| *parent)
+    }
+
+    fn place(&self, node: NodeId) -> Option<&(NodeId, String)> {
+        let guess = self.nodes.get(&node)?;
+        guess.moved.as_ref().or(guess.created.as_ref())
     }
 
     /// Everything in the folder, at any depth.
@@ -1505,21 +1995,49 @@ impl View {
             .collect()
     }
 
+    /// The pins in force.
     fn pins_of(&self, node: NodeId) -> Vec<VersionId> {
-        let pins = self.pins.iter().filter(|(_, other)| **other == node);
+        let mut pins = self.all_pins_of(node);
+        pins.retain(|pin| !self.unpins(node, pin));
+        pins
+    }
+
+    fn all_pins_of(&self, node: NodeId) -> Vec<VersionId> {
+        let pins = self.pins.iter().filter(|(_, (other, _))| *other == node);
         pins.map(|(id, _)| version_of(*id)).collect()
     }
 
+    /// The nodes that somebody has pinned or unpinned.
+    fn pinned_nodes(&self) -> BTreeSet<NodeId> {
+        let pinned = self.pins.values().map(|(node, _)| *node);
+        let unpinned = self.unpinned.iter().map(|(node, _)| *node);
+        pinned.chain(unpinned).collect()
+    }
+
+    /// The version that a pin keeps.
+    fn pinned_by(&self, pin: &VersionId) -> Option<VersionId> {
+        self.pins.get(&id_of(pin)?).map(|(_, version)| *version)
+    }
+
+    fn unpins(&self, node: NodeId, pin: &VersionId) -> bool {
+        id_of(pin).is_some_and(|pin| self.unpinned.contains(&(node, pin)))
+    }
+
     fn is_created(&self, node: NodeId) -> bool {
-        self.nodes.get(&node).is_some_and(|guess| guess.is_created)
+        let guess = self.nodes.get(&node);
+        guess.is_some_and(|guess| guess.created.is_some())
     }
 
     /// Whether the version is named in `base` for this node.
     fn closes(&self, node: NodeId, version: &VersionId) -> bool {
-        let VersionId::OtherEntry { hash, op } = version else {
-            return false;
-        };
-        step_of(*hash).is_some_and(|step| self.closed.contains(&(node, (step, *op))))
+        id_of(version).is_some_and(|id| self.closed.contains(&(node, id)))
+    }
+}
+
+fn id_of(version: &VersionId) -> Option<(StepNo, u16)> {
+    match *version {
+        VersionId::OtherEntry { hash, op } => step_of(hash).map(|step| (step, op)),
+        VersionId::SameEntry { .. } => None,
     }
 }
 
