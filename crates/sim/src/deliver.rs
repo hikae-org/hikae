@@ -7,7 +7,7 @@ use wire::{DeviceId, Hash32};
 
 use crate::generate::{Event, Run, Seen, World};
 use crate::oracle::{Known, is_change};
-use crate::story::{Action, StepNo};
+use crate::story::{Action, Body, StepNo};
 
 /// What a device could read of an entry when it came. If it came several times, the best counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -272,7 +272,12 @@ impl World<'_> {
         self.happen(device, event);
     }
 
+    /// If nobody can read the entry, it says the same to everybody as soon as the key is there. Only
+    /// the key can be missing. A device that got it in another form would never get a better one.
     fn unreadable(&mut self, step: StepNo) -> Event {
+        if matches!(self.story.entry(step).body, Body::Unreadable(_)) {
+            return Event::Locked(step);
+        }
         match self.random.below(4) {
             0 => Event::Damaged(step),
             1 => Event::NewerFormat(step),

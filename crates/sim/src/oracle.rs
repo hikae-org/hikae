@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use model::input::{Content, Cut, End, Entry, Input, LogId};
-use model::snapshot::{Notice, OpId, Snapshot, Stop};
+use model::snapshot::{Notice, OpId, Snapshot};
 use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
 use crate::deliver::{entries, received};
@@ -22,9 +22,10 @@ use crate::generate::{Event, Run};
 ///   equal contents are there. If the entry has a deletion or an unpinning that has no effect, the
 ///   user has to be asked about it, whether the entry is settled or not.
 /// - If an entry does not act, but has changes, somebody has to have settled it, or there is a
-///   message about it, or its branch shows a stop. In a closed log, a damaged or missing entry is
-///   not enough: the user has to learn what is lost behind it. An entry in a wrong place is told
-///   about elsewhere, but this says nothing about those after it.
+///   message about it, or its branch shows a stop. A stop is not enough if the entry will not act
+///   any more: in a closed log behind a damaged or missing entry, or if its author was removed and
+///   it does not count. Then the user has to learn that it is lost. An entry in a wrong place is
+///   told about elsewhere, but this says nothing about those after it.
 pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
     let removed = run.story.removed();
     let left = run.devices().into_iter().filter(|id| !removed.contains(id));
@@ -149,6 +150,10 @@ impl<'a> Known<'a> {
         }
     }
 
+    pub(crate) fn is_refused(&self, hash: Hash32) -> bool {
+        self.refused.contains(&hash)
+    }
+
     /// `None` as long as the entry before it is not accepted.
     fn is_in_place(&self, entry: &Entry) -> Option<bool> {
         let is_first = entry.prev_hash == Hash32([0; 32]);
@@ -227,7 +232,7 @@ impl<'a> Known<'a> {
     }
 
     /// Whether the deletions in this entry need nobody's confirmation.
-    fn may_delete(&self, entry: &Entry) -> bool {
+    pub(crate) fn may_delete(&self, entry: &Entry) -> bool {
         let removals: Vec<_> = self.removals_of(&entry.at).collect();
         if removals.is_empty() || removals.iter().any(|ends| self.covers(ends, entry)) {
             return true;
@@ -315,17 +320,23 @@ impl<'a> Known<'a> {
         let settled = self.settled(acting);
         let vouched = self.vouched();
         let is_lost = |entry: &&&Entry| {
-            let is_counted = self.accepted.contains(&entry.hash)
-                && (vouched.contains(&entry.hash) || self.is_kept(entry));
             !acting.contains(&entry.hash)
                 && !settled.contains(&entry.hash)
                 && !self.refused.contains(&entry.hash)
                 && ops(entry).any(|(_, op)| is_change(op))
-                && (self.is_removed(entry.at.device) && !is_counted
-                    || self.has_an_end(&entry.at) && self.is_broken_before(entry.hash))
+                && self.waits_for_nothing(entry, &vouched)
         };
         let lost = self.entries.values().filter(is_lost);
         lost.map(|entry| entry.hash).collect()
+    }
+
+    /// Whether an entry that does not act will never do so by itself: its author was removed and it
+    /// does not count, or its log is closed and something before it is damaged or missing.
+    fn waits_for_nothing(&self, entry: &Entry, vouched: &BTreeSet<Hash32>) -> bool {
+        let is_counted = self.accepted.contains(&entry.hash)
+            && (vouched.contains(&entry.hash) || self.is_kept(entry));
+        self.is_removed(entry.at.device) && !is_counted
+            || self.has_an_end(&entry.at) && self.is_broken_before(entry.hash)
     }
 
     /// The lost entries of the chain that ends with this one, which is the first of the result.
@@ -349,27 +360,91 @@ impl<'a> Known<'a> {
             && self.branch(name.hash).all(is_read)
     }
 
-    /// Whether a device may settle these entries. All of them have to be there, readable and not
-    /// acting. The user has to be asked about all that have changes, in one message, or else the
-    /// device remembers them as its own ones, behind a damaged or missing entry.
+    /// Whether a device may write every `Settle` of this entry.
+    ///
+    /// All settled entries have to be there, readable and not acting. The user has to be asked about
+    /// all that have changes, in one message. Or else the device remembers them as its own ones,
+    /// behind a damaged or missing entry, and has written again what is in them. If the user was
+    /// asked, nobody can tell whether something is missing or the user does not need it.
     pub(crate) fn may_settle(
         &self,
-        last: &LogHead,
-        count: u32,
+        new: &Entry,
         acting: &BTreeSet<Hash32>,
         messages: &BTreeSet<LogHead>,
         wrote: &BTreeSet<Hash32>,
     ) -> bool {
-        let named: Vec<&Entry> = self.branch(last.hash).take(count as usize).collect();
-        let changed = named.iter().filter(|e| ops(e).any(|(_, op)| is_change(op)));
-        let is_own = |e: &&&Entry| wrote.contains(&e.hash) && self.is_broken_before(e.hash);
-        let mut chains = messages.iter().map(|last| self.chain(last.hash, acting));
-        named.len() == count as usize
-            && named
-                .iter()
-                .all(|entry| is_read(entry) && !acting.contains(&entry.hash))
-            && (changed.clone().all(|entry| is_own(&entry))
-                || chains.any(|chain| changed.clone().all(|entry| chain.contains(entry))))
+        let settled = self.settled(acting);
+        let chains = messages.iter().map(|last| self.chain(last.hash, acting));
+        let chains: Vec<Vec<&Entry>> = chains.collect();
+        let mut own = Vec::new();
+        for (_, op) in ops(new) {
+            let Op::Settle { last, count } = op else {
+                continue;
+            };
+            let named: Vec<&Entry> = self.branch(last.hash).take(*count as usize).collect();
+            let is_dead = |entry: &&Entry| is_read(entry) && !acting.contains(&entry.hash);
+            if named.len() != *count as usize || !named.iter().all(is_dead) {
+                return false;
+            }
+            let changed = named.iter().copied();
+            let changed = changed.filter(|entry| ops(entry).any(|(_, op)| is_change(op)));
+            let changed: Vec<&Entry> = changed.collect();
+            let mut chains = chains.iter();
+            if chains.any(|chain| changed.iter().all(|entry| chain.contains(entry))) {
+                continue;
+            }
+            let is_own = |e: &&Entry| wrote.contains(&e.hash) && self.is_broken_before(e.hash);
+            if !changed.iter().all(is_own) {
+                return false;
+            }
+            own.extend(changed.into_iter().filter(|e| !settled.contains(&e.hash)));
+        }
+        self.is_written_again(new, &own, acting)
+    }
+
+    /// Whether everything in these entries is there again, in `new` or before it on its branch. The
+    /// last one of them comes first. What they take away need not be named if it is gone already.
+    fn is_written_again(&self, new: &Entry, lost: &[&Entry], acting: &BTreeSet<Hash32>) -> bool {
+        let branch = [new].into_iter().chain(self.branch(new.prev_hash));
+        let branch: Vec<&Entry> = branch.collect();
+        let acting = acting.iter().filter_map(|hash| self.entries.get(hash));
+        let acting: Vec<&Entry> = acting.copied().collect();
+        let taken = |entries: &[&Entry]| -> BTreeSet<(NodeId, OpId)> {
+            let ops = entries.iter().flat_map(|entry| ops(entry));
+            ops.flat_map(|(id, op)| named_by(id, op)).collect()
+        };
+        let (taken, gone) = (taken(&branch), taken(&acting));
+        let is_open = |node: NodeId, id: OpId| {
+            let mut ops = acting.iter().flat_map(|entry| ops(entry));
+            let is_there = ops.any(|(other, op)| match op {
+                Op::Create { node: new, .. }
+                | Op::Put { node: new, .. }
+                | Op::Pin { node: new, .. } => other == id && *new == node,
+                _ => false,
+            });
+            is_there && !gone.contains(&(node, id))
+        };
+        let takes_away_again = |(node, id)| taken.contains(&(node, id)) || !is_open(node, id);
+        // Only the last place of a node counts.
+        let mut moved = BTreeSet::new();
+        lost.iter().all(|entry| {
+            let mut changes: Vec<(OpId, &Op)> = ops(entry).collect();
+            changes.reverse();
+            changes.into_iter().all(|(id, change)| match change {
+                Op::Create { node, .. } if node.kind() != Some(NodeKind::Dir) => {
+                    let mut ops = branch.iter().chain(&acting).flat_map(|entry| ops(entry));
+                    ops.any(|(_, op)| matches!(op, Op::Create { node: new, .. } if new == node))
+                }
+                Op::Move { node, .. } => {
+                    let mut ops = branch.iter().flat_map(|entry| ops(entry));
+                    !moved.insert(*node) || ops.any(|(_, op)| op == change)
+                }
+                Op::Create { node, .. } | Op::Put { node, .. } | Op::Pin { node, .. } => {
+                    taken.contains(&(*node, id)) && named_by(id, change).all(takes_away_again)
+                }
+                _ => named_by(id, change).all(takes_away_again),
+            })
+        })
     }
 
     /// The last entries of the chains that are lost behind a damaged or missing entry.
@@ -410,6 +485,18 @@ impl<'a> Known<'a> {
         }
     }
 
+    /// Whether some entry has only been applied because one of these devices vouches for it.
+    pub(crate) fn acts_because_of(&self, devices: &BTreeSet<DeviceId>) -> bool {
+        let others = self.entries.values().copied();
+        let others = others
+            .filter(|entry| !devices.contains(&entry.at.device))
+            .filter(|entry| !self.is_removed(entry.at.device));
+        let vouched = others.flat_map(|entry| self.vouched_by(entry));
+        let vouched: BTreeSet<Hash32> = vouched.map(|entry| entry.hash).collect();
+        let mut applied = self.applied().into_iter();
+        applied.any(|hash| !vouched.contains(&hash) && !self.is_kept(self.entries[&hash]))
+    }
+
     /// Whether nothing waits for the entries of this log, because one of its ends is here.
     fn has_an_end(&self, at: &EntryRef) -> bool {
         let mut closings = self.closings.iter().filter(|(log, _)| *log == at.log());
@@ -425,19 +512,14 @@ impl<'a> Known<'a> {
     /// Whether the user learns that this entry does not act.
     fn is_reported(&self, entry: &Entry, end: &Snapshot) -> bool {
         let stops = end.logs.get(&entry.at.log()).map(|log| &log.stops);
-        let is_closed = self.has_an_end(&entry.at);
-        let waits = |entry: &Entry| match stops.and_then(|stops| stops.get(&entry.head())) {
-            // In a closed log, nobody waits for a better entry any more.
-            Some(Stop::Damaged | Stop::Previous(_)) => !is_closed,
-            Some(Stop::Dependencies(_) | Stop::Locked | Stop::NewerFormat) => true,
-            None => false,
-        };
+        let stops = |entry: &Entry| stops.is_some_and(|stops| stops.contains_key(&entry.head()));
         let is_offered = end.notices.iter().any(|notice| match notice {
             Notice::Recoverable(last) => self.branch(last.hash).any(|e| e.hash == entry.hash),
             _ => false,
         });
         // The rest of the branch waits with the entry that has stopped.
-        is_offered || self.branch(entry.hash).any(waits)
+        let waits = || self.branch(entry.hash).any(stops);
+        is_offered || !self.waits_for_nothing(entry, &self.vouched()) && waits()
     }
 
     /// Whether the entry and all before it can be read.
@@ -505,10 +587,10 @@ fn named_by(id: OpId, op: &Op) -> impl Iterator<Item = (NodeId, OpId)> {
 ///   entry.
 /// - Or a stolen device had vouched for the entry, and this device did not know yet that the
 ///   stolen one was removed too. Until then, it has all rights of a member.
+/// - Or an honest one had, because its user wanted the entry back, or one after it.
 ///
 /// Honest devices only name what acts for them. So if one of them vouches for an entry, this has
-/// to be true for it or for another honest device before it, and vouching itself is not a reason,
-/// except if the user wanted the entry back.
+/// to be true for it or for another honest device before it, and vouching itself is not a reason.
 ///
 /// It is not enough that the device had the entry: if this one still waited, it was not applied.
 pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
@@ -525,17 +607,12 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
         .map(|hash| known.entries[hash])
         .filter(|entry| !known.is_kept(entry))
         .collect();
-    // What the user of a device wanted back.
-    for (step, wanted) in &run.wanted {
-        let hash = |step| match &inputs[step] {
-            Input::Entry(entry) => entry.hash,
-            Input::Cut(_) => unreachable!("only entries can be wanted"),
-        };
-        if known.entries.contains_key(&hash(step)) {
-            let wanted: BTreeSet<Hash32> = known.branch(hash(wanted)).map(|e| e.hash).collect();
-            suspects.retain(|entry| !wanted.contains(&entry.hash));
-        }
-    }
+    let hash = |step| match &inputs[step] {
+        Input::Entry(entry) => entry.hash,
+        Input::Cut(_) => unreachable!("only entries can be wanted"),
+    };
+    let wanted = run.wanted.iter();
+    let wanted: Vec<(Hash32, Hash32)> = wanted.map(|(a, b)| (hash(a), hash(b))).collect();
     for device in run.devices().difference(&run.stolen) {
         let events = run.events_of(*device);
         for count in 1..=events.len() {
@@ -550,16 +627,32 @@ pub fn imposed(run: &Run, end: &Snapshot) -> Vec<LogHead> {
             let had = Known::new(&had);
             let applied = had.applied();
             suspects.retain(|entry| {
-                !applied.contains(&entry.hash) || !had_a_reason(&run.stolen, &had, entry)
+                !applied.contains(&entry.hash) || !had_a_reason(&run.stolen, &wanted, &had, entry)
             });
         }
     }
     suspects.into_iter().map(Entry::head).collect()
 }
 
-/// Whether an entry that a device has applied is there because of its author, or of a thief.
-fn had_a_reason(stolen: &BTreeSet<DeviceId>, had: &Known, entry: &Entry) -> bool {
+/// Whether an entry that a device has applied is there because of its author, of a thief, or of a
+/// user. `wanted` has the entries that vouch for others because users wanted these back.
+fn had_a_reason(
+    stolen: &BTreeSet<DeviceId>,
+    wanted: &[(Hash32, Hash32)],
+    had: &Known,
+    entry: &Entry,
+) -> bool {
     if had.is_kept(entry) {
+        return true;
+    }
+    let is_wanted = wanted.iter().any(|(voucher, wanted)| {
+        let voucher = had.entries.get(voucher).copied();
+        voucher
+            .filter(|voucher| !had.is_removed(voucher.at.device))
+            .is_some_and(|voucher| had.vouched_by(voucher).any(|named| named.hash == *wanted))
+            && had.branch(*wanted).any(|before| before.hash == entry.hash)
+    });
+    if is_wanted {
         return true;
     }
     let is_member = |device: DeviceId| stolen.contains(&device) && !had.is_removed(device);
@@ -571,4 +664,215 @@ fn had_a_reason(stolen: &BTreeSet<DeviceId>, had: &Known, entry: &Entry) -> bool
     members
         .flat_map(|other| had.vouched_by(other))
         .any(|vouched| vouched.hash == entry.hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use model::input::{Content, Entry, Input, LogId};
+    use wire::{
+        ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
+    };
+
+    use super::Known;
+    use crate::story::{StepNo, Story, node_id, settle, version};
+
+    const A: LogId = (DeviceId([1; 32]), 1);
+    const B: LogId = (DeviceId([2; 32]), 1);
+    const X: LogId = (DeviceId([3; 32]), 1);
+    const FILE: NodeId = node_id(1, NodeKind::File);
+    const FOLDER: NodeId = node_id(2, NodeKind::Dir);
+
+    fn entry(inputs: &[Input], step: StepNo) -> &Entry {
+        match &inputs[step.0] {
+            Input::Entry(entry) => entry,
+            Input::Cut(_) => panic!("{step:?} is a cut"),
+        }
+    }
+
+    /// Whether the last entry may have its `Settle` operations. Everything of A and B acts, `messages`
+    /// are for the user, and `wrote` are the entries that the author remembers.
+    fn may_settle(story: &Story, messages: &[StepNo], wrote: &[StepNo]) -> bool {
+        let inputs: Vec<Input> = story.numbered().into_values().collect();
+        let (new, before) = inputs.split_last().expect("an entry");
+        let Input::Entry(new) = new else {
+            panic!("the last step is a cut");
+        };
+        let known = Known::new(before);
+        let acting = known.entries.values().filter(|e| e.at.device != X.0);
+        let acting = acting.map(|entry| entry.hash).collect();
+        let messages = messages.iter().map(|step| entry(&inputs, *step).head());
+        let messages: BTreeSet<LogHead> = messages.collect();
+        let wrote = wrote.iter().map(|step| entry(&inputs, *step).hash);
+        known.may_settle(new, &acting, &messages, &wrote.collect())
+    }
+
+    fn put(base: &[VersionId]) -> Op {
+        let id = Hash32([1; 32]);
+        Op::Put {
+            node: FILE,
+            base: base.to_vec(),
+            manifest: Manifest::Inline(vec![ChunkRef { id, len: 1 }]),
+            mtime: Mtime { secs: 0, nanos: 0 },
+            exec: false,
+        }
+    }
+
+    fn rename(name: &str) -> Op {
+        Op::Move {
+            node: FILE,
+            parent: NodeId::ROOT,
+            name: name.to_owned(),
+        }
+    }
+
+    fn create(node: NodeId) -> Op {
+        Op::Create {
+            node,
+            parent: NodeId::ROOT,
+            name: "a".to_owned(),
+        }
+    }
+
+    /// B has settled X:2, and the user of A has not seen that entry.
+    #[test]
+    fn nobody_settles_what_is_settled() {
+        let mut story = Story::default();
+        story.cut_device(X.0, &[]);
+        let x1 = story.write(X, None, &[], vec![rename("b")]);
+        let x2 = story.write(X, Some(x1), &[], vec![rename("c")]);
+        let x3 = story.write(X, Some(x2), &[], vec![rename("d")]);
+        let with = |is_settled: bool, ops: Vec<Op>| {
+            let mut story = story.clone();
+            if is_settled {
+                story.write(B, None, &[], vec![settle(x2, 1)]);
+            }
+            story.write(A, None, &[], ops);
+            may_settle(&story, &[x3], &[])
+        };
+        assert!(with(false, vec![settle(x3, 3)]));
+        assert!(!with(true, vec![settle(x3, 3)]));
+        assert!(with(true, vec![settle(x3, 1), settle(x1, 1)]));
+        assert!(!with(false, vec![settle(x3, 4)]));
+    }
+
+    /// An own entry that only waits can still act.
+    #[test]
+    fn author_settles_only_behind_a_loss() {
+        let is_right = |first: Option<Content>, remembers: bool| {
+            let mut story = Story::default();
+            let x1 = match first {
+                None => story.write(X, None, &[], vec![]),
+                Some(content) => story.unreadable(X, None, content),
+            };
+            let x2 = story.write(X, Some(x1), &[], vec![rename("b")]);
+            let ops = vec![rename("b"), settle(x2, 1)];
+            story.write((X.0, 2), None, &[], ops);
+            let wrote = [x2];
+            may_settle(&story, &[], if remembers { &wrote } else { &[] })
+        };
+        assert!(is_right(Some(Content::Damaged), true));
+        assert!(!is_right(Some(Content::Damaged), false));
+        assert!(!is_right(None, true));
+        assert!(!is_right(Some(Content::Locked), true));
+    }
+
+    /// If the user was not asked, everything has to be there again. A has written the `known`
+    /// operations, and the lost entry has the `lost` ones.
+    #[test]
+    fn author_writes_everything_again_before_it_settles() {
+        let is_right = |known: &[Op], lost: Op, new: Vec<Op>| {
+            let mut story = Story::default();
+            let a1 = story.write(A, None, &[], known.to_vec());
+            let x1 = story.unreadable(X, None, Content::Damaged);
+            let x2 = story.write(X, Some(x1), &[], vec![lost]);
+            assert_eq!([a1, x2], [A1, X2]);
+            let ops = [new.clone(), vec![settle(x2, 1)]].concat();
+            let mut together = story.clone();
+            together.write((X.0, 2), None, &[], ops);
+            let is_right = may_settle(&together, &[], &[x2]);
+            // The `Settle` can also come later on the same branch.
+            let first = story.write((X.0, 2), None, &[], new);
+            story.write((X.0, 2), Some(first), &[], vec![settle(x2, 1)]);
+            assert_eq!(may_settle(&story, &[], &[x2]), is_right);
+            is_right
+        };
+        const A1: StepNo = StepNo(0);
+        const X2: StepNo = StepNo(2);
+        let same = |op| VersionId::SameEntry { op };
+        let unpin = |pin| {
+            let pins = vec![pin];
+            Op::Unpin { node: FILE, pins }
+        };
+        let pin = |version| Op::Pin {
+            node: FILE,
+            version,
+        };
+        let delete = |node, version| {
+            let base = vec![version];
+            Op::Delete { node, base }
+        };
+        let file = [create(FILE), put(&[]), pin(same(1))];
+        let (v1, p1, lost) = (version(A1, 1), version(A1, 2), version(X2, 0));
+
+        // What is lost, what has to come, and something that is too little.
+        type Lost<'a> = (&'a [Op], Op, Vec<Op>, Vec<Op>);
+        let cases: [Lost<'_>; 8] = [
+            (&[], create(FILE), vec![create(FILE)], vec![]),
+            (
+                &[],
+                create(FOLDER),
+                vec![create(FOLDER), delete(FOLDER, lost)],
+                vec![create(FOLDER)],
+            ),
+            (&file, put(&[v1]), vec![put(&[v1, lost])], vec![put(&[v1])]),
+            (
+                &file,
+                put(&[v1]),
+                vec![put(&[v1, lost])],
+                vec![put(&[lost])],
+            ),
+            (&file, rename("b"), vec![rename("b")], vec![rename("c")]),
+            (
+                &file,
+                delete(FILE, v1),
+                vec![delete(FILE, v1)],
+                vec![delete(FOLDER, v1)],
+            ),
+            (&file, pin(v1), vec![pin(v1), unpin(lost)], vec![pin(v1)]),
+            (&file, unpin(p1), vec![unpin(p1)], vec![unpin(v1)]),
+        ];
+        for (known, change, enough, too_little) in cases {
+            let name = format!("{change:?}");
+            assert!(is_right(known, change.clone(), enough), "{name}");
+            assert!(!is_right(known, change.clone(), too_little), "{name}");
+            assert!(!is_right(known, change, vec![]), "{name}");
+        }
+        // It is gone already, so nobody has to delete it again.
+        let gone = [create(FILE), put(&[]), delete(FILE, same(1))];
+        assert!(is_right(&gone, delete(FILE, v1), vec![]));
+    }
+
+    /// Nobody can vouch behind an entry that cannot be read.
+    #[test]
+    fn whole_branch_has_to_be_read_for_vouching() {
+        let may_vouch = |content: Option<Content>| {
+            let mut story = Story::default();
+            story.cut_device(X.0, &[]);
+            let x1 = match content {
+                None => story.write(X, None, &[], vec![]),
+                Some(content) => story.unreadable(X, None, content),
+            };
+            let x2 = story.write(X, Some(x1), &[], vec![rename("b")]);
+            let inputs: Vec<Input> = story.numbered().into_values().collect();
+            let name = entry(&inputs, x2).head();
+            let known = Known::new(&inputs);
+            known.may_vouch(&name, &BTreeSet::new(), &BTreeSet::from([name]))
+        };
+        assert!(may_vouch(None));
+        for content in [Content::Locked, Content::NewerFormat, Content::Damaged] {
+            assert!(!may_vouch(Some(content)));
+        }
+    }
 }

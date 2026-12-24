@@ -143,7 +143,7 @@ fn random_numbers_match_the_reference() {
 
 /// Changes whenever anything about the first histories does. Then a seed from an old failure
 /// stands for another history, so this must not happen by accident.
-const FIRST_100_HISTORIES: u64 = 0x9baf_6d61_af12_62bf;
+const FIRST_100_HISTORIES: u64 = 0x10a8_ea72_9b99_ef93;
 
 #[test]
 fn one_seed_gives_one_history() {
@@ -170,30 +170,110 @@ fn one_seed_gives_one_history() {
 
 #[test]
 fn generator_reaches_every_rule() {
-    const HISTORIES: u64 = 10_000;
+    let counts = count_cases(10_000, 1.5, &random_run);
+    // By chance, it would be about 6 %.
+    let ends_last = counts[&Case::EndArrivesLast];
+    assert!(ends_last >= 1000, "{ends_last}");
+}
+
+/// Prints how many histories have each case. None may be in less than `least` percent of them.
+fn count_cases(
+    histories: u64,
+    least: f64,
+    generate: &(dyn Fn(u64) -> Run + Sync),
+) -> BTreeMap<Case, u64> {
     let mut counts: BTreeMap<Case, u64> = Case::ALL.iter().map(|case| (*case, 0)).collect();
-    for found in for_seeds(HISTORIES, |seed| cases(&random_run(seed))) {
+    for found in for_seeds(histories, |seed| cases(&generate(seed))) {
         for case in found {
             *counts.entry(case).or_default() += 1;
         }
     }
     let mut table = String::new();
+    let share = |count: u64| count as f64 * 100.0 / histories as f64;
     for (case, count) in &counts {
-        let share = *count as f64 * 100.0 / HISTORIES as f64;
+        let share = share(*count);
         let _ = writeln!(table, "{share:6.2} %  {case:?}");
     }
     println!("{table}");
-    let rare: Vec<_> = counts
-        .iter()
-        .filter(|(_, count)| **count * 100 < HISTORIES)
-        .collect();
+    let rare = counts.iter().filter(|(_, count)| share(**count) < least);
+    let rare: Vec<_> = rare.collect();
     assert!(
         rare.is_empty(),
-        "in less than 1 % of the histories: {rare:?}"
+        "in less than {least} % of the histories: {rare:?}"
     );
-    // By chance, it would be about 6 %.
-    let ends_last = counts[&Case::EndArrivesLast];
-    assert!(ends_last * 10 >= HISTORIES, "{ends_last}");
+    counts
+}
+
+/// The user only answers a question that is there. The same operations can also be there because a
+/// lost entry is written again, or because of an ordinary change.
+#[test]
+fn answers_are_only_counted_after_a_question() {
+    let a = (HONEST[0], 1);
+    // X:1 unpins, and the removal covers it or not. A names it, and keeps the pin or not.
+    let found = |is_covered: bool, is_seen: bool, keeps: bool| {
+        let mut story = Story::default();
+        let file = vec![
+            put(1, &[]),
+            Op::Pin {
+                node: NODE,
+                version: VersionId::SameEntry { op: 0 },
+            },
+        ];
+        let a1 = story.write(a, None, &[], file);
+        let unpin = Op::Unpin {
+            node: NODE,
+            pins: vec![version(a1, 1)],
+        };
+        let x1 = story.write(X, None, &[a1], vec![unpin.clone()]);
+        story.cut_device(X.0, &[x1][..usize::from(is_covered)]);
+        let pin = Op::Pin {
+            node: NODE,
+            version: version(a1, 0),
+        };
+        let mut ops = if keeps { vec![pin] } else { vec![] };
+        ops.push(unpin);
+        story.write(a, Some(a1), &[x1][..usize::from(is_seen)], ops);
+        let mut found = cases(&known_to(a.0, &story));
+        found.retain(|case| matches!(case, Case::KeptPin | Case::UnpinConfirmed));
+        found.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(found(false, true, true), [Case::KeptPin]);
+    assert_eq!(found(false, true, false), [Case::UnpinConfirmed]);
+    for keeps in [true, false] {
+        assert_eq!(found(true, true, keeps), [], "it has an effect");
+        assert_eq!(found(false, false, keeps), [], "it does not act");
+    }
+}
+
+/// It has to matter that the thief vouches.
+#[test]
+fn vouching_of_a_thief_is_only_counted_if_it_helps() {
+    let is_found = |is_covered: bool, helper: Option<LogId>, first: Content| {
+        let mut story = Story::default();
+        let x1 = match first {
+            Content::Opened(_) => story.write(X, None, &[], vec![]),
+            content => story.unreadable(X, None, content),
+        };
+        let x2 = story.write(X, Some(x1), &[], vec![rename()]);
+        story.cut_device(X.0, &[x2][..usize::from(is_covered)]);
+        if let Some(helper) = helper {
+            story.write(helper, None, &[x2], vec![]);
+        }
+        story.write(Y, None, &[x2], vec![]);
+        let mut run = known_to(HONEST[0], &story);
+        run.stolen = BTreeSet::from([X.0, Y.0]);
+        cases(&run).contains(&Case::VouchedByThief)
+    };
+    let readable = || {
+        let mut story = Story::default();
+        story.write(X, None, &[], vec![]);
+        let inputs = story.build();
+        entry_of(&inputs[0]).expect("an entry").content.clone()
+    };
+    assert!(is_found(false, None, readable()));
+    assert!(!is_found(true, None, readable()));
+    assert!(!is_found(false, Some((HONEST[1], 1)), readable()));
+    assert!(!is_found(false, None, Content::Locked));
 }
 
 /// Mistakes and thieves can lead to the same situations. That must not hide that users stopped
@@ -602,7 +682,7 @@ fn is_in_place(known: &BTreeMap<Hash32, &Entry>, entry: &Entry) -> Option<bool> 
 /// - `Settle` comes after everything else in its entry.
 /// - It names only entries that are there, can be read and do not act.
 /// - Those with changes are own ones that the device remembers, behind a damaged or missing entry.
-///   Or they belong to one message for the user, and nobody has settled them.
+///   Or they belong to one message for the user, and no member has settled them already.
 /// - Either all contents are written again, before the `Settle` on the same branch, or the user
 ///   needs nothing.
 fn check_settled(run: &Run, look: Look<'_>, name: &str) -> (u32, u32) {
@@ -635,6 +715,28 @@ fn check_settled(run: &Run, look: Look<'_>, name: &str) -> (u32, u32) {
             .collect();
         // Such an entry is as good as missing.
         let is_refused = |entry: &Entry| is_in_place(&known, entry) == Some(false);
+        let is_member = |device: DeviceId| {
+            !received.iter().any(|input| {
+                matches!(input, Input::Cut(Cut::Device { device: removed, .. }) if *removed == device)
+            })
+        };
+        let mut settled: BTreeSet<Hash32> = BTreeSet::new();
+        for old in acting.iter().map(|hash| known[hash]) {
+            for op in ops_of(old).iter().filter(|_| is_member(old.at.device)) {
+                let Op::Settle { last, count } = op else {
+                    continue;
+                };
+                let mut next = known.get(&last.hash).filter(|entry| entry.head() == *last);
+                for _ in 0..*count {
+                    let Some(entry) = next.filter(|entry| !is_refused(entry)) else {
+                        break;
+                    };
+                    settled.insert(entry.hash);
+                    let prev = known.get(&entry.prev_hash);
+                    next = prev.filter(|prev| prev.at.log() == entry.at.log());
+                }
+            }
+        }
         let has_loss_before = |entry: &Entry| {
             let mut now = entry;
             while now.at.seq > 1 {
@@ -686,7 +788,8 @@ fn check_settled(run: &Run, look: Look<'_>, name: &str) -> (u32, u32) {
             let is_own = changed.iter().all(is_own);
             let is_asked = seen.lost.iter().any(|message| {
                 let chain = with_earlier(&known, &BTreeSet::from([*message]));
-                changed.iter().all(|old| chain.contains(&old.hash))
+                let mut changed = changed.iter();
+                changed.all(|old| chain.contains(&old.hash) && !settled.contains(&old.hash))
             });
             assert!(is_own || is_asked, "{place}: nobody has asked");
             own += u32::from(is_own);
@@ -752,6 +855,41 @@ mod with_the_rules {
         }
     }
 
+    /// What devices do depends on what they see.
+    #[test]
+    fn generator_reaches_every_rule_with_the_rules() {
+        // Fewer histories, because the rules are slow. So the least share is less exact.
+        count_cases(2000, 1.0, &|seed| generate(seed, &Knobs::ALL, &rules));
+    }
+
+    /// An entry that nobody can read stays so. If it came to some devices in another form, these
+    /// would see something else than the rest for ever.
+    #[test]
+    fn devices_that_are_left_see_the_same() {
+        let counts = for_seeds(2000, |seed| {
+            let run = random_run(seed);
+            let inputs = run.story.numbered();
+            let is_unreadable = |step: &StepNo| {
+                entry_of(&inputs[step])
+                    .is_some_and(|entry| !matches!(entry.content, Content::Opened(_)))
+            };
+            let mut states = left(&run).into_iter().map(|device| {
+                let received = received(&inputs, &run.events_of(device));
+                reference::run(&received)
+            });
+            let first = states.next().expect("somebody is left");
+            assert!(states.all(|state| state == first), "seed {seed}");
+            run.events.iter().any(|(_, event)| match event {
+                Event::Locked(step) | Event::Damaged(step) | Event::NewerFormat(step) => {
+                    is_unreadable(step)
+                }
+                Event::Got(_) | Event::Restored(_) => false,
+            })
+        });
+        let count = counts.iter().filter(|is_there| **is_there).count();
+        assert!(count > 100, "{count}");
+    }
+
     #[test]
     fn honest_devices_vouch_for_what_the_user_wants() {
         let counts = for_seeds(500, |seed| {
@@ -786,12 +924,13 @@ mod with_the_rules {
         }
     }
 
-    /// Otherwise the folder would go away as soon as nothing is left in it.
     /// The user is not asked about an entry without changes. So a shorter history cannot do without
     /// the change.
     #[test]
     fn shrinking_keeps_what_the_user_was_asked() {
         let mut story = Story::default();
+        // Without this one, all others get new numbers.
+        story.write((HONEST[1], 1), None, &[], vec![]);
         story.cut_device(X.0, &[]);
         let x1 = story.write(X, None, &[], vec![rename()]);
         let a1 = story.write((HONEST[0], 1), None, &[x1], vec![]);
@@ -804,10 +943,27 @@ mod with_the_rules {
                 |step| entry_of(&inputs[step]).is_some_and(|entry| !deps_of(entry).is_empty());
             run.story.removed().contains(&X.0) && run.wanted.keys().any(names)
         };
-        let short = shrink(run, &rules, |run| is_restored(run).then_some(()));
+        let short = shrink(run.clone(), &rules, |run| is_restored(run).then_some(()));
         assert_eq!(all_ops(&short), [rename()], "{}", as_code(&short));
+        assert_eq!(short.story.numbers().len(), 3, "{}", as_code(&short));
+        let inputs = short.story.numbered();
+        let heads = |step| entry_of(&inputs[step]).expect("an entry");
+        for (voucher, wanted) in &short.wanted {
+            assert_eq!(deps_of(heads(voucher)), [heads(wanted).head()]);
+        }
+
+        // An entry that names nothing does not vouch.
+        let short = shrink(run, &rules, |run| {
+            let steps = run.story.numbers().len();
+            (steps == 4 && run.story.removed().contains(&X.0)).then_some(())
+        });
+        let inputs = short.story.numbered();
+        let mut entries = inputs.values().filter_map(entry_of);
+        assert!(entries.all(|entry| deps_of(entry).is_empty()));
+        assert_eq!(short.wanted, BTreeMap::new(), "{}", as_code(&short));
     }
 
+    /// A folder without a version would go away as soon as nothing is left in it.
     #[test]
     fn honest_device_creates_a_folder_again_that_it_moves() {
         let counts = for_seeds(500, |seed| {
@@ -1315,6 +1471,28 @@ fn shrinking_keeps_what_is_settled() {
         all_ops(run).iter().any(names_two) && settled(run).iter().any(|last| last.entry.seq > 1)
     });
     assert_eq!(short.story, history(0), "{}", as_code(&short));
+}
+
+/// An author who settles something has written it again before. Without that, it would be gone.
+#[test]
+fn shrinking_keeps_what_is_written_again() {
+    let a = HONEST[0];
+    let mut story = Story::default();
+    let a1 = story.unreadable((a, 1), None, Content::Damaged);
+    let a2 = story.write((a, 1), Some(a1), &[], vec![rename()]);
+    let ops = vec![create_folder(), rename(), settle(a2, 1)];
+    story.write((a, 2), None, &[], ops);
+    let short = shorten(known_to(a, &story), |run| {
+        let steps = run.story.numbers();
+        let inputs = run.story.numbered();
+        let entries = steps.iter().filter_map(|step| entry_of(&inputs[step]));
+        let mut changed = entries.filter(|entry| ops_of(entry).iter().any(is_change));
+        let settled = settled(run);
+        changed.any(|entry| settled.contains(&entry.head()))
+    });
+    let ops = all_ops(&short);
+    assert_eq!(ops[..2], [rename(), rename()], "{}", as_code(&short));
+    assert_eq!(ops.len(), 3, "{}", as_code(&short));
 }
 
 /// The count alone does not say how many entries are needed.
@@ -2148,6 +2326,64 @@ fn oracle_wants_a_message_in_a_closed_log() {
     }
 }
 
+/// It does not matter what else is on the branch.
+#[test]
+fn oracle_wants_a_message_whatever_waits() {
+    for unread in [Content::Locked, Content::NewerFormat] {
+        for is_damaged_first in [true, false] {
+            for is_closed in [true, false] {
+                let mut story = Story::default();
+                let x1 = story.write(X, None, &[], vec![]);
+                let mut between = [Content::Damaged, unread.clone()];
+                if !is_damaged_first {
+                    between.reverse();
+                }
+                let [second, third] = between;
+                let x2 = story.unreadable(X, Some(x1), second);
+                let x3 = story.unreadable(X, Some(x2), third);
+                let x4 = story.write(X, Some(x3), &[], vec![rename()]);
+                if is_closed {
+                    story.cut_log(X, None);
+                }
+                let mut shown = log(&[head(&story, x1.0)]);
+                let waits = if is_damaged_first { x3 } else { x2 };
+                shown.stops.insert(head(&story, waits.0), Stop::Locked);
+                let mut end = Snapshot::default();
+                end.logs.insert(X, shown);
+                let run = known_to(HONEST[0], &story);
+                let lost = lost_versions(&run, &end);
+                assert_eq!(!lost.is_empty(), is_closed);
+                let message = Notice::Recoverable(head(&story, x4.0));
+                end.notices.insert(message);
+                assert_eq!(lost_versions(&run, &end), []);
+            }
+        }
+    }
+}
+
+/// What a removal does not cover is lost, even if something waits on the part that is covered.
+#[test]
+fn oracle_wants_a_message_behind_a_removal() {
+    let mut story = Story::default();
+    let x1 = story.unreadable(X, None, Content::Locked);
+    let x2 = story.write(X, Some(x1), &[], vec![rename()]);
+    let is_lost = |ends: &[StepNo], is_told: bool| {
+        let mut story = story.clone();
+        story.cut_device(X.0, ends);
+        let mut shown = log(&[]);
+        shown.stops.insert(head(&story, x1.0), Stop::Locked);
+        let mut end = Snapshot::default();
+        end.logs.insert(X, shown);
+        if is_told {
+            end.notices.insert(Notice::Recoverable(head(&story, x2.0)));
+        }
+        !lost_versions(&known_to(HONEST[0], &story), &end).is_empty()
+    };
+    assert!(!is_lost(&[x2], false));
+    assert!(is_lost(&[x1], false));
+    assert!(!is_lost(&[x1], true));
+}
+
 /// How a log is closed.
 #[derive(Clone, Copy)]
 enum Cutting {
@@ -2481,16 +2717,19 @@ fn entries_inside_all_removals_are_not_imposed() {
 /// The user can want an entry back that nobody had applied, and then those before it come too.
 #[test]
 fn oracle_knows_what_the_user_wanted() {
-    let is_imposed = |wanted: usize, is_known: bool| {
+    // Which entry the user wants, and which one is named for that.
+    let is_imposed = |wanted: usize, named: Option<usize>, is_known: bool| {
         let mut story = Story::default();
         story.cut_device(X.0, &[]);
         let x1 = story.write(X, None, &[], vec![]);
         let x2 = story.write(X, Some(x1), &[], vec![]);
         let x3 = story.write(X, Some(x2), &[], vec![]);
-        let a1 = story.write((HONEST[0], 1), None, &[x2], vec![]);
+        let all = [x1, x2, x3];
+        let named: Vec<StepNo> = named.map(|named| all[named]).into_iter().collect();
+        let a1 = story.write((HONEST[0], 1), None, &named, vec![]);
         let mut run = known_to(HONEST[0], &story);
         run.stolen.insert(X.0);
-        run.wanted.insert(a1, [x1, x2, x3][wanted]);
+        run.wanted.insert(a1, all[wanted]);
         if !is_known {
             run.events.retain(|(_, event)| *event != Event::Got(a1));
         }
@@ -2500,10 +2739,56 @@ fn oracle_knows_what_the_user_wanted() {
         let imposed = imposed(&run, &end);
         heads.map(|head| imposed.contains(&head))
     };
-    assert_eq!(is_imposed(1, true), [false, false]);
-    assert_eq!(is_imposed(2, true), [false, false]);
-    assert_eq!(is_imposed(0, true), [false, true]);
-    assert_eq!(is_imposed(1, false), [true, true], "nobody has A:1");
+    assert_eq!(is_imposed(1, Some(1), true), [false, false]);
+    assert_eq!(is_imposed(2, Some(2), true), [false, false]);
+    assert_eq!(is_imposed(0, Some(0), true), [false, true]);
+    // To name more than the user wants is no reason.
+    assert_eq!(is_imposed(0, Some(1), true), [false, true]);
+    assert_eq!(is_imposed(1, Some(0), true), [true, true]);
+    assert_eq!(is_imposed(1, None, true), [true, true]);
+    assert_eq!(is_imposed(1, Some(1), false), [true, true], "no A:1");
+}
+
+/// B wants X:2 back when it is removed already. A vouches for X:2 without a reason of its own.
+#[test]
+fn wish_of_a_removed_device_is_no_reason() {
+    let [a, b] = HONEST;
+    let is_imposed = |b_is_removed: bool| {
+        let mut story = Story::default();
+        story.cut_device(X.0, &[]);
+        if b_is_removed {
+            story.cut_device(b, &[]);
+        }
+        let x1 = story.write(X, None, &[], vec![]);
+        let b1 = story.write((b, 1), None, &[x1], vec![]);
+        story.write((a, 1), None, &[x1], vec![]);
+        let mut run = known_to(a, &story);
+        run.stolen.insert(X.0);
+        run.wanted.insert(b1, x1);
+        let mut end = Snapshot::default();
+        end.logs.insert(X, log(&[head(&story, x1.0)]));
+        !imposed(&run, &end).is_empty()
+    };
+    assert!(is_imposed(true));
+    assert!(!is_imposed(false));
+}
+
+/// The user wants X:2 back, but it still waits. So nobody applies it, and it must not act.
+#[test]
+fn wanted_entry_that_waits_is_imposed() {
+    let mut story = Story::default();
+    let y1 = story.write(Y, None, &[], vec![]);
+    story.lose(y1);
+    story.cut_device(X.0, &[]);
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[y1], vec![]);
+    let a1 = story.write((HONEST[0], 1), None, &[x2], vec![]);
+    let mut run = known_to(HONEST[0], &story);
+    run.stolen.insert(X.0);
+    run.wanted.insert(a1, x2);
+    let mut end = Snapshot::default();
+    end.logs.insert(X, log(&[head(&story, x2.0)]));
+    assert_eq!(imposed(&run, &end), [head(&story, x2.0)]);
 }
 
 /// An entry of Y names X:2 when X is already removed. What Y has written before decides if it can

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use model::input::{Content, Entry, Input, LogId};
+use model::input::{Input, LogId};
 use wire::{ChunkRef, DeviceId, Hash32, Manifest, Mtime, NodeId, Op, VersionId};
 
 use crate::deliver::{held, readable, received, wrote};
@@ -129,16 +129,7 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
             let Input::Entry(built) = &inputs[&step] else {
                 unreachable!("{step:?} is an entry");
             };
-            let is_right = known.is_none_or(|known| {
-                let mut ops = built_ops(built).iter();
-                ops.all(|op| match op {
-                    Op::Settle { last, count } => {
-                        known.may_settle(last, *count, &acting, &seen.lost, &wrote)
-                    }
-                    _ => true,
-                })
-            });
-            if !is_right {
+            if known.is_some_and(|known| !known.may_settle(built, &acting, &seen.lost, &wrote)) {
                 broken.insert(Broken::Settles(step));
             }
         }
@@ -179,13 +170,6 @@ fn named_in(op: &Op) -> Vec<StepNo> {
     steps.collect()
 }
 
-fn built_ops(entry: &Entry) -> &[Op] {
-    match &entry.content {
-        Content::Opened(body) => &body.ops,
-        _ => &[],
-    }
-}
-
 fn keep_if(run: &mut Run, fails: &impl Fn(&Run) -> bool, change: impl FnOnce(&mut Run)) {
     let mut changed = run.clone();
     change(&mut changed);
@@ -210,6 +194,27 @@ fn shrink_steps(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
             end = start;
         }
         size /= 2;
+    }
+    // Whoever has named the last entry of a branch can name the one before it.
+    for step in run.story.numbers().into_iter().rev() {
+        let Some(prev) = entry(&run.story, step).and_then(|entry| entry.prev) else {
+            continue;
+        };
+        keep_if(run, fails, |run| {
+            for other in run.story.numbers() {
+                if entry(&run.story, other).is_some()
+                    && let Body::Readable { deps, .. } = &mut run.story.entry_mut(other).body
+                {
+                    for (dep, _) in deps.iter_mut().filter(|(dep, _)| *dep == step) {
+                        *dep = prev;
+                    }
+                }
+            }
+            for wanted in run.wanted.values_mut().filter(|wanted| **wanted == step) {
+                *wanted = prev;
+            }
+            remove_step(run, step);
+        });
     }
     // Without its removal, a device has to have everything in the end.
     for step in run.story.numbers() {
@@ -324,7 +329,10 @@ fn shrink_entries(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
             for dep in (0..deps.len()).rev() {
                 keep_if(run, fails, |run| {
                     if let Body::Readable { deps, .. } = &mut run.story.entry_mut(step).body {
-                        deps.remove(dep);
+                        let (named, _) = deps.remove(dep);
+                        // Then the entry does not vouch for it any more.
+                        run.wanted
+                            .retain(|voucher, wanted| (*voucher, *wanted) != (step, named));
                     }
                 });
             }
@@ -727,5 +735,52 @@ fn print_op(op: &Op) -> String {
                 print_hash(last.hash)
             ),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Broken, broken_promises};
+    use crate::deliver::everything_received;
+    use crate::generate::{Knobs, Look, generate};
+
+    /// A shorter history has to keep the promises of the first one. So these must not be too strict
+    /// for what [`generate`] makes.
+    #[test]
+    fn random_histories_keep_their_promises() {
+        keep_promises(1000, &everything_received);
+    }
+
+    #[cfg(feature = "reference")]
+    #[test]
+    fn random_histories_keep_their_promises_with_the_rules() {
+        use model::snapshot::Notice;
+
+        use crate::generate::Seen;
+        use crate::reference;
+
+        keep_promises(300, &|inputs, device| {
+            let state = reference::run(inputs);
+            let tips = state.logs.values().flat_map(|log| log.tips.keys());
+            let lost = state.notices.iter().filter_map(|notice| match notice {
+                Notice::Recoverable(last) => Some(*last),
+                _ => None,
+            });
+            Seen {
+                tips: tips.copied().collect(),
+                vouch: reference::to_vouch(inputs, device),
+                lost: lost.collect(),
+            }
+        });
+    }
+
+    fn keep_promises(count: u64, look: Look<'_>) {
+        for seed in 0..count {
+            let run = generate(seed, &Knobs::ALL, look);
+            let mut broken = broken_promises(&run, look);
+            // Authors with broken programs also name what does not exist.
+            broken.retain(|broken| !matches!(broken, Broken::Names(..)));
+            assert!(broken.is_empty(), "seed {seed}: {broken:?}");
+        }
     }
 }

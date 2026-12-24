@@ -53,6 +53,8 @@ pub(super) struct Lost {
     own: BTreeSet<StepNo>,
     /// What somebody has settled.
     settled: BTreeSet<StepNo>,
+    /// Entries in a wrong place. For the rules, these do not exist, and no branch goes on there.
+    refused: BTreeSet<StepNo>,
 }
 
 impl World<'_> {
@@ -81,6 +83,8 @@ impl World<'_> {
         };
         let settled = steps(known.settled(&acting));
         own.retain(|step| known.is_broken_before(self.hash(*step)) && !settled.contains(step));
+        let mut refused = state.now().steps();
+        refused.retain(|step| self.is_entry(*step) && known.is_refused(self.hash(*step)));
         let offers = messages.iter().map(|last| {
             let chain = known.chain(self.hash(*last), &acting);
             let offers = chain.into_iter().map(|entry| {
@@ -104,10 +108,11 @@ impl World<'_> {
                 .collect(),
             own,
             settled,
+            refused: refused.into_iter().collect(),
         }
     }
 
-    fn has_change(&self, step: StepNo) -> bool {
+    pub(super) fn has_change(&self, step: StepNo) -> bool {
         self.ops_of(step).iter().any(is_change)
     }
 
@@ -277,25 +282,38 @@ impl World<'_> {
     /// An author writes everything again that is lost on one branch. It does not wait until the
     /// log is closed.
     fn write_again(&mut self, device: usize, sight: &Sight) -> Answer {
-        let Lost { own, settled, .. } = &sight.lost;
+        let Lost {
+            own,
+            settled,
+            refused,
+            ..
+        } = &sight.lost;
         let steps: Vec<StepNo> = own.iter().copied().collect();
         let any = self.random.pick(&steps).expect("something is lost");
         let last = match self.random.once_in(4) {
             true => any,
             false => *steps.last().expect("something is lost"),
         };
-        let branch = self.with_earlier(&[last]);
-        let lost: BTreeSet<StepNo> = branch.intersection(own).copied().collect();
+        let branch = self.branch(last);
+        let lost: BTreeSet<StepNo> = branch.filter(|step| own.contains(step)).collect();
         let ops = self.written_again(device, sight, &lost);
         let wrote = &self.devices[device].now().wrote;
         let settles = self.settles(&lost, |step| {
             let is_done = settled.contains(&step) || !self.has_change(step);
-            wrote.contains(&step) && self.is_readable(step) && is_done
+            wrote.contains(&step) && self.is_readable(step) && is_done && !refused.contains(&step)
         });
         self.together(ops, settles)
     }
 
-    fn is_readable(&self, step: StepNo) -> bool {
+    /// The entry and those before it. An entry in a wrong place can name one of another log, but that
+    /// is not its branch.
+    fn branch(&self, last: StepNo) -> impl Iterator<Item = StepNo> {
+        let log = self.story.entry(last).log;
+        std::iter::successors(Some(last), |step| self.story.entry(*step).prev)
+            .take_while(move |step| self.story.entry(*step).log == log)
+    }
+
+    pub(super) fn is_readable(&self, step: StepNo) -> bool {
         matches!(self.story.entry(step).body, Body::Readable { .. })
     }
 
@@ -328,7 +346,7 @@ impl World<'_> {
         };
         let settles = self.settles(&answered, |step| {
             let is_known = self.devices[device].has(step) && self.is_readable(step);
-            is_known && !sight.acting.contains(&step) && !self.has_change(step)
+            is_known && !self.has_change(step)
         });
         self.together(ops, settles)
     }
@@ -356,8 +374,11 @@ impl World<'_> {
         // The last entry, the number of entries up to the first one so far, and the number of those
         // before it that only count if there is another one.
         let mut row: Option<(StepNo, u32, u32)> = None;
-        let mut next = entries.last().copied();
-        while let Some(step) = next.filter(|step| Some(step) >= entries.first()) {
+        let branch = entries.last().map(|last| self.branch(*last));
+        for step in branch.into_iter().flatten() {
+            if Some(&step) < entries.first() {
+                break;
+            }
             row = match row {
                 Some((last, count, more)) if entries.contains(&step) => {
                     Some((last, count + more + 1, 0))
@@ -369,14 +390,13 @@ impl World<'_> {
                 }
                 None => entries.contains(&step).then_some((step, 1, 0)),
             };
-            next = self.story.entry(step).prev;
         }
         ops.extend(row.map(|(last, count, _)| settle(last, count)));
         ops
     }
 
-    /// All changes of lost entries of one branch, except those that this branch of the device has
-    /// already. `base` names all versions of these entries, so that they stay closed if the
+    /// All changes of lost entries of one branch, except contents, folders and pins that this branch
+    /// of the device has already. `base` names all versions of these entries, so that they stay closed if the
     /// entries act after all, and those acting ones that the entries have closed.
     fn written_again(&self, device: usize, sight: &Sight, entries: &BTreeSet<StepNo>) -> Vec<Op> {
         let nobody = BTreeSet::new();
@@ -412,9 +432,8 @@ impl World<'_> {
             if let Some((parent, name)) = place.cloned() {
                 creates.push(Op::Create { node, parent, name });
             }
-            if let Some((parent, name)) = guess.moved.clone()
-                && view.place(node) != guess.moved.as_ref()
-            {
+            // The view only guesses where the node is, so that is no reason to leave this out.
+            if let Some((parent, name)) = guess.moved.clone() {
                 moves.push(Op::Move { node, parent, name });
             }
             if is_done {
@@ -486,5 +505,260 @@ impl World<'_> {
             return None;
         };
         self.ops_of(step_of(*hash)?).get(usize::from(*op))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use model::input::{Content, Input, LogId};
+    use wire::{
+        ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
+    };
+
+    use super::Answer;
+    use crate::deliver::everything_received;
+    use crate::generate::{Event, Knobs, Look, Seen, World};
+    use crate::oracle::is_change;
+    use crate::story::{StepNo, Story, node_id, settle, version};
+
+    /// The first device of every world.
+    const A: LogId = (DeviceId([1; 32]), 1);
+    const B: LogId = (DeviceId([2; 32]), 1);
+    const X: LogId = (DeviceId([3; 32]), 1);
+    const FILE: NodeId = node_id(1, NodeKind::File);
+    const FOLDER: NodeId = node_id(2, NodeKind::Dir);
+
+    /// Devices that go on with this history. A has all of it.
+    fn world<'a>(seed: u64, story: &Story, look: Look<'a>) -> World<'a> {
+        let mut worlds = (0..).map(|i| World::new(1000 * seed + i, &Knobs::ALL, look));
+        let enough = worlds.find(|world| world.devices.len() > 2);
+        let mut world = enough.expect("most worlds are large enough");
+        world.story = story.clone();
+        for step in story.numbers() {
+            world.build(step);
+            world.record(0, Event::Got(step));
+            if world.is_entry(step) && story.entry(step).log.0 == A.0 {
+                let save = world.devices[0].now_mut();
+                (save.log, save.last) = (story.entry(step).log, Some(step));
+                save.wrote.insert(step);
+            }
+        }
+        world
+    }
+
+    fn put(content: u8, base: &[VersionId]) -> Op {
+        let id = Hash32([content; 32]);
+        Op::Put {
+            node: FILE,
+            base: base.to_vec(),
+            manifest: Manifest::Inline(vec![ChunkRef { id, len: 1 }]),
+            mtime: Mtime { secs: 0, nanos: 0 },
+            exec: false,
+        }
+    }
+
+    fn create(node: NodeId) -> Op {
+        Op::Create {
+            node,
+            parent: NodeId::ROOT,
+            name: "a".to_owned(),
+        }
+    }
+
+    fn rename(name: &str) -> Op {
+        Op::Move {
+            node: FILE,
+            parent: NodeId::ROOT,
+            name: name.to_owned(),
+        }
+    }
+
+    fn delete(node: NodeId, version: VersionId) -> Op {
+        let base = vec![version];
+        Op::Delete { node, base }
+    }
+
+    fn pin(version: VersionId) -> Op {
+        Op::Pin {
+            node: FILE,
+            version,
+        }
+    }
+
+    fn unpin(pin: VersionId) -> Op {
+        let pins = vec![pin];
+        Op::Unpin { node: FILE, pins }
+    }
+
+    /// What A writes to have the entry X:2 back, which has these operations. X:1 is damaged, and A
+    /// has written the `known` ones.
+    fn again(known: Vec<Op>, lost: impl Fn(StepNo) -> Vec<Op>) -> Vec<Op> {
+        let mut story = Story::default();
+        let a1 = story.write(A, None, &[], known);
+        let x1 = story.unreadable(X, None, Content::Damaged);
+        let x2 = story.write(X, Some(x1), &[], lost(a1));
+        assert_eq!([a1, x2], [A1, X2]);
+        let world = world(0, &story, &everything_received);
+        world.written_again(0, &world.sight(0), &BTreeSet::from([x2]))
+    }
+
+    const A1: StepNo = StepNo(0);
+    const X2: StepNo = StepNo(2);
+
+    /// Nothing may be missing, and nothing else comes with it.
+    #[test]
+    fn every_kind_of_change_is_written_again() {
+        let file = || {
+            vec![
+                create(FILE),
+                put(1, &[]),
+                pin(VersionId::SameEntry { op: 1 }),
+            ]
+        };
+        let (v1, p1) = (version(A1, 1), version(A1, 2));
+        let lost = |op: u16| version(X2, op);
+
+        // A new file, and new contents.
+        let new = again(vec![], |_| vec![create(FILE), put(2, &[])]);
+        assert_eq!(new, [create(FILE), put(2, &[lost(1)])]);
+        let new = again(file(), |_| vec![put(2, &[v1])]);
+        assert_eq!(new, [put(2, &[v1, lost(0)])]);
+        // The new folder does not come twice if the lost entry acts after all.
+        let new = again(vec![], |_| vec![create(FOLDER)]);
+        assert_eq!(new, [create(FOLDER), delete(FOLDER, lost(0))]);
+        let new = again(vec![create(FOLDER)], |_| {
+            vec![delete(FOLDER, version(A1, 0))]
+        });
+        assert_eq!(new, [delete(FOLDER, version(A1, 0))]);
+        let new = again(file(), |_| vec![delete(FILE, v1)]);
+        assert_eq!(new, [delete(FILE, v1)]);
+        let new = again(file(), |_| vec![rename("b"), rename("c")]);
+        assert_eq!(new, [rename("c")]);
+        let new = again(file(), |_| vec![pin(v1)]);
+        assert_eq!(new, [pin(v1), unpin(lost(0))]);
+        let new = again(file(), |_| vec![unpin(p1)]);
+        assert_eq!(new, [unpin(p1)]);
+        // The pin follows the contents.
+        let new = again(file(), |_| {
+            vec![put(2, &[v1]), pin(VersionId::SameEntry { op: 0 })]
+        });
+        let same = VersionId::SameEntry { op: 0 };
+        assert_eq!(new, [put(2, &[v1, lost(0)]), pin(same), unpin(lost(1))]);
+    }
+
+    /// Where a node is depends on the order of all moves, and that is up to the rules.
+    #[test]
+    fn move_is_written_again_wherever_the_node_is() {
+        let known = vec![create(FILE), put(1, &[]), rename("b")];
+        assert_eq!(again(known, |_| vec![rename("b")]), [rename("b")]);
+    }
+
+    fn settles(answer: &Answer) -> Vec<Op> {
+        let ops = answer.ops.iter().chain(&answer.later);
+        let settles = ops.filter(|op| matches!(op, Op::Settle { .. }));
+        settles.cloned().collect()
+    }
+
+    /// B has already decided about X:2, when it had only that. If A named it too, the message
+    /// about it would not come back after a removal of B.
+    #[test]
+    fn what_is_settled_is_not_settled_again() {
+        let mut story = Story::default();
+        let x1 = story.write(X, None, &[], vec![put(1, &[])]);
+        let x2 = story.write(X, Some(x1), &[], vec![put(2, &[])]);
+        let x3 = story.write(X, Some(x2), &[], vec![rename("b")]);
+        story.cut_device(X.0, &[]);
+        let b1 = story.write(B, None, &[], vec![settle(x2, 1)]);
+        let inputs = story.numbered();
+        let head = |step: StepNo| -> LogHead {
+            match &inputs[&step] {
+                Input::Entry(entry) => entry.head(),
+                Input::Cut(_) => unreachable!("{step:?} is an entry"),
+            }
+        };
+        let (tip, message) = (head(b1), head(x3));
+        let look = |_: &[Input], _| Seen {
+            tips: BTreeSet::from([tip]),
+            vouch: BTreeSet::new(),
+            lost: BTreeSet::from([message]),
+        };
+        let mut count = 0;
+        for seed in 0..50 {
+            let mut world = world(seed, &story, &look);
+            let sight = world.sight(0);
+            let [chain] = &sight.lost.offers[..] else {
+                panic!("there is one message");
+            };
+            let answer = world.answer_message(0, &sight, chain);
+            // Otherwise A vouches for it.
+            if answer.wanted.is_none() {
+                assert_eq!(settles(&answer), [settle(x3, 1), settle(x1, 1)]);
+                assert!(!answer.ops.iter().any(is_change));
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+
+    /// The first entry of the second log names one of the first log as the one before it. Behind it,
+    /// another branch begins.
+    #[test]
+    fn settle_stays_in_its_log() {
+        let mut story = Story::default();
+        let a1 = story.unreadable(A, None, Content::Damaged);
+        let a2 = story.write(A, Some(a1), &[], vec![put(1, &[])]);
+        let other = story.write((A.0, 2), Some(a2), &[], vec![]);
+        let last = story.write((A.0, 2), Some(other), &[], vec![put(2, &[])]);
+        assert_eq!(settled_by_author(&story), [vec![a2], vec![last]]);
+    }
+
+    /// An entry in a wrong place is as good as missing, so nothing goes through it.
+    #[test]
+    fn settle_does_not_go_through_a_refused_entry() {
+        let mut story = Story::default();
+        let a1 = story.unreadable(A, None, Content::Damaged);
+        let a2 = story.write(A, Some(a1), &[], vec![put(1, &[])]);
+        let a3 = story.write(A, Some(a2), &[], vec![]);
+        let a4 = story.write(A, Some(a3), &[], vec![put(2, &[])]);
+        assert_eq!(
+            all_settles(&story),
+            [vec![settle(a2, 1)], vec![settle(a4, 3)]]
+        );
+        story.set_number(a3, 9);
+        let both = vec![settle(a4, 1), settle(a2, 1)];
+        assert_eq!(all_settles(&story), [vec![settle(a2, 1)], both]);
+    }
+
+    /// The different ways in which A, the author, settles what is lost.
+    fn all_settles(story: &Story) -> Vec<Vec<Op>> {
+        let mut found: Vec<Vec<Op>> = Vec::new();
+        for seed in 0..50 {
+            let mut world = world(seed, story, &everything_received);
+            let sight = world.sight(0);
+            let settles = settles(&world.write_again(0, &sight));
+            if !found.contains(&settles) {
+                found.push(settles);
+            }
+        }
+        found.sort_by_key(Vec::len);
+        found.sort_by_key(|settles| match settles[0] {
+            Op::Settle { last, .. } => crate::story::step_of(last.hash),
+            _ => None,
+        });
+        found
+    }
+
+    fn settled_by_author(story: &Story) -> Vec<Vec<StepNo>> {
+        let all = all_settles(story).into_iter();
+        let steps = |settles: Vec<Op>| {
+            let steps = settles.into_iter().map(|op| match op {
+                Op::Settle { last, count: 1 } => crate::story::step_of(last.hash).expect("a step"),
+                op => panic!("{op:?}"),
+            });
+            steps.collect()
+        };
+        all.map(steps).collect()
     }
 }

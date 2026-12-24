@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
 use wire::{DeviceId, Hash32, LogHead, Manifest, NodeId, NodeKind, Op, VersionId};
 
-use crate::deliver::{Arrival, Form, arrive, everything_received, held, received, steps};
+use crate::deliver::{Arrival, Form, arrive, everything_received, held, input_of, received, steps};
 use crate::generate::{Event, Look, Run};
-use crate::oracle::is_change;
+use crate::oracle::{Known, is_change};
 use crate::story::StepNo;
 
 macro_rules! cases {
@@ -57,10 +57,10 @@ cases! {
     WrittenAgain,
     /// The same for an entry of a removed device.
     BroughtBack,
-    /// A deletion of a removed device is repeated by somebody who knows about the removal.
+    /// A deletion of a removed device waits for the user, and the user agrees.
     DeletionConfirmed,
     UnpinConfirmed,
-    /// Instead, the device writes the contents again that the deletion names.
+    /// Instead, the user keeps what the deletion names, so the device writes just that again.
     KeptFile,
     KeptFolder,
     KeptPin,
@@ -219,8 +219,23 @@ cases! {
     SettledByThief,
     /// The `Settle` has a wrong number, so it names nothing.
     SettledWrongNumber,
-    /// A stolen device vouches for another one that is already removed, and it still can.
+    /// An entry of a stolen device acts on an honest one only because another stolen device vouches
+    /// for it, which was not removed yet.
     VouchedByThief,
+    /// A thief closes the log of an honest device before its last entry.
+    ClosingByThief,
+    TwoBranchesByThief,
+    /// An entry follows one of another log, has a wrong number, or an older epoch than the one before
+    /// it.
+    OtherLogByThief,
+    WrongPlaceByThief,
+    OldEpochByThief,
+    LockedByThief,
+    NewerFormatByThief,
+    /// `deps` have a wrong number or a wrong hash.
+    WrongNameByThief,
+    /// One entry of a thief changes something and settles something.
+    SettledWithChanges,
 }
 
 /// Vouching is up to the rules, so these are not in [`Case::ALL`].
@@ -447,13 +462,32 @@ impl<'a> Replay<'a> {
                     .is_some_and(|named| named.head() == dep);
                 self.add_if(Case::WrongHash, !is_real);
                 self.add_if(Case::WrongNumber, is_real && !fits);
+                self.add_if(Case::WrongNameByThief, is_stolen && !fits);
             }
             match &entry.content {
                 Content::Opened(body) => clocks.push((author, body.wall_time_ms)),
-                Content::Locked => self.add_if(Case::NeverOpened, !is_stolen),
                 Content::Damaged => self.add_if(Case::Damaged, !is_stolen),
-                Content::NewerFormat => self.add_if(Case::NewerFormat, !is_stolen),
+                Content::Locked => {
+                    let by_thief = Case::LockedByThief;
+                    self.cases.insert(if is_stolen {
+                        by_thief
+                    } else {
+                        Case::NeverOpened
+                    });
+                }
+                Content::NewerFormat => {
+                    let by_thief = Case::NewerFormatByThief;
+                    self.cases.insert(if is_stolen {
+                        by_thief
+                    } else {
+                        Case::NewerFormat
+                    });
+                }
             }
+            let has = |wanted: fn(&Op) -> bool| self.ops(*step).iter().any(wanted);
+            let settles = has(|op| matches!(op, Op::Settle { .. }));
+            let does_both = settles && has(is_change);
+            self.add_if(Case::SettledWithChanges, is_stolen && does_both);
             self.look_at_place(&entry);
             let is_kept_back = self.run.story.step(*step).lost;
             self.add_if(
@@ -521,8 +555,8 @@ impl<'a> Replay<'a> {
 
     fn look_at_place(&mut self, entry: &Entry) {
         let prev = self.find_entry(entry.prev_hash);
-        let prev = prev.and_then(|prev| self.entry(prev));
-        let is_right = match prev {
+        let prev = prev.and_then(|prev| self.entry(prev)).cloned();
+        let is_right = match &prev {
             None => entry.at.seq == 1,
             Some(prev) => {
                 prev.at.log() == entry.at.log()
@@ -530,8 +564,18 @@ impl<'a> Replay<'a> {
                     && prev.epoch <= entry.epoch
             }
         };
-        let is_behind = is_readable(entry) && prev.is_some_and(|prev| !is_readable(prev));
+        let is_behind = is_readable(entry) && prev.as_ref().is_some_and(|prev| !is_readable(prev));
         self.add_if(Case::Misplaced, !is_right);
+        if self.run.stolen.contains(&entry.at.device)
+            && let Some(prev) = prev
+        {
+            let is_same_log = prev.at.log() == entry.at.log();
+            let is_next = prev.at.seq + 1 == entry.at.seq;
+            let is_older = prev.epoch > entry.epoch;
+            self.add_if(Case::OtherLogByThief, !is_same_log);
+            self.add_if(Case::WrongPlaceByThief, is_same_log && !is_next);
+            self.add_if(Case::OldEpochByThief, is_same_log && is_next && is_older);
+        }
         self.add_if(Case::BehindUnreadable, is_behind);
     }
 
@@ -560,9 +604,23 @@ impl<'a> Replay<'a> {
                     });
                     self.add_if(Case::EndWithWrongNumber, has_wrong_number);
                     self.add_if(Case::RemovalOfEverything, logs.is_empty());
+                    let is_twice = logs.values().any(|ends| ends.len() > 1);
+                    self.add_if(Case::TwoBranchesByThief, is_twice);
                 }
             }
-            _ => self.add_if(Case::Closing, true),
+            Input::Cut(Cut::Log { log, end }) => {
+                self.add_if(Case::Closing, true);
+                let is_later = |old: &StepNo| {
+                    let entry = self.entry(*old).filter(|_| *old < step);
+                    entry.is_some_and(|entry| {
+                        entry.at.log() == log && end.is_none_or(|end| end.seq < entry.at.seq)
+                    })
+                };
+                let is_false =
+                    !self.run.stolen.contains(&log.0) && self.authors.keys().any(is_later);
+                self.add_if(Case::ClosingByThief, by_thief && is_false);
+            }
+            Input::Entry(_) => {}
         }
     }
 
@@ -618,7 +676,7 @@ impl<'a> Replay<'a> {
                     if self.run.stolen.contains(&device) {
                         self.look_at_theft(step, &public, &removals);
                     } else {
-                        self.look_at_author(step, &held);
+                        self.look_at_author(step, &held, &arrived);
                     }
                     if let Some(before) = forgotten.get(&device) {
                         self.look_at_restored(step, before, &held);
@@ -659,8 +717,9 @@ impl<'a> Replay<'a> {
                 if let Input::Cut(Cut::Device { device, .. }) = &self.inputs[&step] {
                     removals.insert(*device);
                 }
-                if is_honest && self.run.stolen.len() > 1 {
-                    self.look_at_thieves_together(&steps(&arrived));
+                let is_found = self.cases.contains(&Case::VouchedByThief);
+                if is_honest && self.run.stolen.len() > 1 && !is_found {
+                    self.look_at_thieves_together(&arrived);
                 }
             }
             saves.push(arrived);
@@ -703,7 +762,7 @@ impl<'a> Replay<'a> {
         self.add_if(Case::RestoredWithNewLog, seq == 1 && had_a_log);
     }
 
-    fn look_at_author(&mut self, step: StepNo, held: &[StepNo]) {
+    fn look_at_author(&mut self, step: StepNo, held: &[StepNo], arrived: &[Arrival]) {
         let seen = self.seen.get(&step).cloned().unwrap_or_default();
         // What the author had seen being replaced, and the folder of each node.
         let mut replaced: BTreeSet<(NodeId, VersionId)> = BTreeSet::new();
@@ -744,6 +803,7 @@ impl<'a> Replay<'a> {
             }
         }
         self.look_at_repeated(step, &seen, held);
+        self.look_at_answers(step, &seen, held, arrived);
         self.look_at_settled(step, &seen, held);
         self.look_at_moved_folders(step, &seen);
         for op in self.ops(step).to_vec() {
@@ -1001,7 +1061,7 @@ impl<'a> Replay<'a> {
     /// What an author takes over from an entry that others have written, or that does not act.
     fn look_at_repeated(&mut self, step: StepNo, seen: &BTreeSet<StepNo>, held: &[StepNo]) {
         let author = self.authors[&step];
-        let (mut found, mut answers) = (Vec::new(), Vec::new());
+        let mut found = Vec::new();
         for old in held.iter().filter(|old| self.entry(**old).is_some()) {
             let other = self.inputs_author(*old);
             let is_removed = self.knows_removal(held, other);
@@ -1017,63 +1077,116 @@ impl<'a> Replay<'a> {
                         found.push((Case::WrittenAgain, other == author));
                         found.push((Case::BroughtBack, other != author && is_removed));
                     }
-                    // An entry that does not act asks nothing.
-                    if is_removed
-                        && seen.contains(old)
-                        && let Some(case) = self.answer(step, op, old_op)
-                    {
-                        found.push((case, true));
-                        answers.push(Answer {
-                            step,
-                            author,
-                            about: other,
-                            settles: false,
-                        });
-                    }
                 }
             }
         }
-        self.answers.append(&mut answers);
         for (case, is_there) in found {
             self.add_if(case, is_there);
         }
     }
 
-    /// What the user has decided about a deletion or an unpinning that has no effect.
-    fn answer(&self, step: StepNo, op: &Op, question: &Op) -> Option<Case> {
-        let has_new = |wanted: &dyn Fn(&Op) -> bool| {
-            let mut before = self.ops(step).iter().take_while(|other| *other != op);
-            before.any(wanted)
-        };
-        match (op, question) {
-            (Op::Delete { node, base }, Op::Delete { node: n, base: old })
-                if node == n && base.iter().any(|version| old.contains(version)) =>
-            {
-                let creates = |op: &Op| matches!(op, Op::Create { node: new, .. } if new == node);
-                Some(match has_new(&creates) {
-                    true => Case::KeptFolder,
-                    false => Case::DeletionConfirmed,
-                })
-            }
-            (Op::Put { node, base, .. }, Op::Delete { node: n, base: old }) if node == n => {
-                let mut asked = base.iter().filter(|version| old.contains(version));
-                let is_same = |version: &VersionId| {
-                    let old = self.operation(version);
-                    old.is_some_and(|old| is_same_content(op, old))
-                };
-                asked.any(is_same).then_some(Case::KeptFile)
-            }
-            (Op::Unpin { node, pins }, Op::Unpin { node: n, pins: old })
-                if node == n && pins.iter().any(|pin| old.contains(pin)) =>
-            {
-                let pins = |op: &Op| matches!(op, Op::Pin { node: new, .. } if new == node);
-                Some(match has_new(&pins) {
-                    true => Case::KeptPin,
-                    false => Case::UnpinConfirmed,
-                })
-            }
-            _ => None,
+    /// What the user has decided about deletions and unpinnings that have no effect. Only entries that
+    /// act ask something, and only about what is still there. An answer names nothing else.
+    fn look_at_answers(
+        &mut self,
+        step: StepNo,
+        seen: &BTreeSet<StepNo>,
+        held: &[StepNo],
+        arrived: &[Arrival],
+    ) {
+        let is_from_removed = |old: &StepNo| self.knows_removal(held, self.inputs_author(*old));
+        let before = || seen.iter().filter(|old| **old != step);
+        let takes_away = |op: &Op| matches!(op, Op::Delete { .. } | Op::Unpin { .. });
+        if !self.ops(step).iter().any(|op| !named_by(op).is_empty())
+            || !before().any(|old| is_from_removed(old) && self.ops(*old).iter().any(takes_away))
+        {
+            return;
         }
+        let inputs = self.inputs_of(arrived);
+        let known = Known::new(&inputs);
+        // By node, what waits, and whose entry it is.
+        let mut asked: BTreeMap<(NodeId, Named), DeviceId> = BTreeMap::new();
+        let mut gone: BTreeSet<(NodeId, Named)> = BTreeSet::new();
+        for old in before() {
+            let Some(entry) = self.entry(*old) else {
+                continue;
+            };
+            let may_delete = known.may_delete(entry);
+            for op in ops(entry) {
+                let Some(node) = node_of(op) else {
+                    continue;
+                };
+                let named = named_by(op).iter().filter_map(|v| self.named(*old, v));
+                let named = named.filter(|(old, _)| seen.contains(old));
+                match takes_away(op) && !may_delete {
+                    true => asked.extend(named.map(|id| ((node, id), entry.at.device))),
+                    false => gone.extend(named.map(|id| (node, id))),
+                }
+            }
+        }
+        asked.retain(|id, _| !gone.contains(id));
+
+        let (mut found, mut answers) = (Vec::new(), Vec::new());
+        let ops = self.ops(step);
+        for (i, op) in ops.iter().enumerate() {
+            let Some(node) = node_of(op) else {
+                continue;
+            };
+            let named: Vec<Option<Named>> =
+                named_by(op).iter().map(|v| self.named(step, v)).collect();
+            let about = named.iter().map(|id| asked.get(&(node, (*id)?)).copied());
+            let about: Option<Vec<DeviceId>> = about.collect();
+            let Some(about) = about.filter(|about| !about.is_empty()) else {
+                continue;
+            };
+            let earlier = &ops[..i];
+            let is_created = earlier
+                .iter()
+                .any(|op| matches!(op, Op::Create { node: new, .. } if *new == node));
+            let is_pinned = earlier
+                .iter()
+                .any(|op| matches!(op, Op::Pin { node: new, .. } if *new == node));
+            let case = match op {
+                Op::Delete { .. } if is_created => Case::KeptFolder,
+                Op::Delete { .. } => Case::DeletionConfirmed,
+                Op::Unpin { .. } if is_pinned => Case::KeptPin,
+                Op::Unpin { .. } => Case::UnpinConfirmed,
+                Op::Put { base, .. } => {
+                    let mut old = base.iter().map(|version| self.operation(version));
+                    match old.all(|old| old.is_some_and(|old| is_same_content(op, old))) {
+                        true => Case::KeptFile,
+                        // That is an ordinary change.
+                        false => continue,
+                    }
+                }
+                _ => continue,
+            };
+            found.push(case);
+            answers.extend(about.into_iter().map(|about| Answer {
+                step,
+                author: self.inputs_author(step),
+                about,
+                settles: false,
+            }));
+        }
+        self.cases.extend(found);
+        self.answers.append(&mut answers);
+    }
+
+    /// The operation that this name in an entry of `step` is about.
+    fn named(&self, step: StepNo, version: &VersionId) -> Option<Named> {
+        match *version {
+            VersionId::SameEntry { op } => Some((step, op)),
+            VersionId::OtherEntry { hash, op } => Some((self.find_entry(hash)?, op)),
+        }
+    }
+
+    /// What the rules get from a device with these arrivals.
+    fn inputs_of(&self, arrived: &[Arrival]) -> Vec<Input> {
+        let arrived = arrived.iter();
+        arrived
+            .map(|arrival| input_of(&self.inputs, *arrival))
+            .collect()
     }
 
     /// The operation of another entry that a version or a pin names.
@@ -1282,7 +1395,8 @@ impl<'a> Replay<'a> {
         })
     }
 
-    fn look_at_thieves_together(&mut self, held: &[StepNo]) {
+    fn look_at_thieves_together(&mut self, arrived: &[Arrival]) {
+        let held = &steps(arrived)[..];
         let is_there = held.iter().any(|step| {
             let Some(voucher) = self.entry(*step).map(|entry| entry.at.device) else {
                 return false;
@@ -1296,7 +1410,12 @@ impl<'a> Replay<'a> {
                         && named.is_some_and(|named| self.is_cut_off(named, held))
                 })
         });
-        self.add_if(Case::VouchedByThief, is_there);
+        // This takes long, and most of the time there is nothing to find.
+        if is_there {
+            let inputs = self.inputs_of(arrived);
+            let acts = Known::new(&inputs).acts_because_of(&self.run.stolen);
+            self.add_if(Case::VouchedByThief, acts);
+        }
     }
 
     fn inputs_author(&self, step: StepNo) -> DeviceId {
@@ -1502,6 +1621,24 @@ impl Replay<'_> {
 fn is_open(arrived: &[Arrival], step: StepNo) -> bool {
     let form = Form::Original;
     arrived.contains(&Arrival { step, form })
+}
+
+/// An operation of an entry.
+type Named = (StepNo, u16);
+
+/// The versions or pins that the operation takes away.
+fn named_by(op: &Op) -> &[VersionId] {
+    match op {
+        Op::Unpin { pins, .. } => pins,
+        _ => base(op),
+    }
+}
+
+fn node_of(op: &Op) -> Option<NodeId> {
+    match op {
+        Op::Put { node, .. } | Op::Delete { node, .. } | Op::Unpin { node, .. } => Some(*node),
+        _ => None,
+    }
 }
 
 fn base(op: &Op) -> &[VersionId] {
