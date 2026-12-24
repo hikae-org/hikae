@@ -347,7 +347,7 @@ fn shrink_entries(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
 fn shrink_counts(run: &mut Run, fails: &impl Fn(&Run) -> bool, step: StepNo) {
     for op in 0..ops(&run.story, step).len() {
         while let Op::Settle { count, .. } = ops(&run.story, step)[op] {
-            for new in [1, count / 2, count - 1] {
+            for new in [1, count / 2, count.saturating_sub(1)] {
                 if (1..count).contains(&new) {
                     keep_if(run, fails, |run| {
                         if let Op::Settle { count, .. } = &mut ops_mut(&mut run.story, step)[op] {

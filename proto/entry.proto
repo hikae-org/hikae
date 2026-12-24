@@ -400,24 +400,33 @@
 // - A lost Settle is written again with the same `last` and `count` if the author of the lost
 //   entries settles the entry that it is in, even if there is nothing else in it. In all other
 //   cases, it gets a `count` of 0, and is left out if its `last` entry is not here. Then the
-//   order stays, and the user decides about those entries separately.
+//   order stays, and the user decides about those entries separately. The order does not stay for
+//   a Settle that is left out.
+// - The author may not know what was in a damaged or missing entry. It also writes a Pin again
+//   that it remembers and that is not there any more. A Pin that it does not remember is lost.
 //
 // The first of the new entries already comes later in the order than everything that is written
 // again. For each entry that a later Settle of them names, it has a Settle with the same `last` and
 // a `count` of 0, unless it has another one with this `last`. The author of the lost entries also
 // adds one for the last entry of each of its branches that has stopped, even if that entry is
-// damaged or missing: only its number and hash are needed.
+// damaged or missing: only its number and hash are needed. If they do not fit, entries with nothing
+// but these come first. The order passes on only through the entry with the Settle: while it is
+// missing and its log is closed, entries that name it can come before the settled ones.
 //
 // The Move operations follow the tree that the author has now from the top down: first a directory,
 // then what is in it. Otherwise a Move could be skipped because of a place that a later one
 // changes. If they do not fit, they go on in the next entries of the same branch. There is also a
-// Move for each node that is in another place on the disk of the author than for the others,
-// because the missing entry may have moved it.
+// Move for each node that is in another place than the entries say that the author has already
+// applied to its disk, because the missing entry may have moved it. Differences that the device
+// knows about do not count: changes of others that it has not applied yet, a folder that only
+// sends or receives, a move that the system has refused, or a suffix. Otherwise a name that
+// somebody else has just given would be lost.
 //
 // A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
 // contents comes first, and the new Pin names this Put. The Put or Delete for the present state
-// comes after that and has the first Put in its `base`. If the contents are gone, the author does
-// not settle this entry and leaves it to the user.
+// comes after that and has the first Put in its `base`. Several such versions are written from the
+// oldest to the newest. If the contents are gone, the author does not settle this entry and leaves
+// it to the user.
 //
 // A name or place that is written again counts as concurrent with what others have done without
 // knowing of it. So an old name can win over a newer one, even if the author of the newer one had
