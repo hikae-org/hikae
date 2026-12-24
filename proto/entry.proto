@@ -393,6 +393,8 @@
 // that the lost ones do not come back if the entries are applied after all:
 //
 // - The `base` of a Put names the lost versions too.
+// - If the author had several versions of a file, for example from two branches, there is a Put for
+//   each of them, from the oldest to the newest. None of these has another one in its `base`.
 // - For a node that the lost entries create, there is a Create and a Move with the parent and
 //   name that it has now. For a directory, there is also a Delete of the lost Create operations.
 //   If the lost entries do not create the node, there is no Create.
@@ -418,7 +420,9 @@
 // number does not continue a branch, so the entry before it is the last one of a branch too. If
 // they do not fit, entries with nothing but these come first. The order passes on only through the
 // entry with the Settle: while it is missing and its log is closed, entries that name it can come
-// before the settled ones.
+// before the settled ones. If the author learns of such a branch only after it has written the
+// first of the new entries, it names it in the next one. Then the order holds only from there: an
+// old name can win, but the contents of both branches stay.
 //
 // The Move operations follow the tree that the author has now from the top down: first a directory,
 // then what is in it. Otherwise a Move could be skipped because of a place that a later one
@@ -429,9 +433,9 @@
 // sends or receives, a move that the system has refused, or a suffix. Otherwise a name that
 // somebody else has just given would be lost.
 //
-// A Pin of a lost version counts for this if the writing device knows it and nobody has cancelled
-// it, whichever device wrote it. Its entry can be applied, or wait, or be one that is written
-// again.
+// The writing device moves every Pin of a lost version that it knows and that nobody has cancelled,
+// whichever device wrote it. The entry with the Pin can be applied, or wait, or be one that is
+// written again.
 //
 // A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
 // contents comes first, and the new Pin names this Put. The Put or Delete for the present state
