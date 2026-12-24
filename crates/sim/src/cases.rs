@@ -219,6 +219,8 @@ cases! {
     SettledByThief,
     /// The `Settle` has a wrong number, so it names nothing.
     SettledWrongNumber,
+    /// One entry settles entries of two logs. So the logical time can depend on any `Settle` in it.
+    SettledInTwoLogs,
     /// An entry of a stolen device acts on an honest one only because another stolen device vouches
     /// for it, which was not removed yet.
     VouchedByThief,
@@ -1216,10 +1218,12 @@ impl<'a> Replay<'a> {
     fn look_at_settled(&mut self, step: StepNo, seen: &BTreeSet<StepNo>, held: &[StepNo]) {
         let mut settled: Vec<(usize, Vec<StepNo>)> = Vec::new();
         let mut is_wrong = false;
+        let mut logs = BTreeSet::new();
         for op in self.ops(step) {
             if let Op::Settle { last: name, count } = op
                 && let Some(last) = self.find_entry(name.hash)
             {
+                logs.insert(name.entry.log());
                 if self.entry(last).map(Entry::head) != Some(*name) {
                     is_wrong = true;
                     continue;
@@ -1229,6 +1233,7 @@ impl<'a> Replay<'a> {
             }
         }
         self.add_if(Case::SettledWrongNumber, is_wrong);
+        self.add_if(Case::SettledInTwoLogs, logs.len() > 1);
         let all: BTreeSet<StepNo> = settled.iter().flat_map(|(_, all)| all).copied().collect();
         let Some(last) = all.last().copied() else {
             return;

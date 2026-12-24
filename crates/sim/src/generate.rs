@@ -1484,6 +1484,11 @@ impl<'a> World<'a> {
                     false => vec![],
                 };
                 ops.extend(settles);
+                // Another log can reach further than the first one.
+                let other = self.random.pick(&others);
+                if let Some(other) = other.filter(|step| Some(*step) != named) {
+                    ops.push(settle(other, 1));
+                }
                 ops
             }
             0 | 5 => {

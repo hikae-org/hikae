@@ -143,7 +143,7 @@ fn random_numbers_match_the_reference() {
 
 /// Changes whenever anything about the first histories does. Then a seed from an old failure
 /// stands for another history, so this must not happen by accident.
-const FIRST_100_HISTORIES: u64 = 0x10a8_ea72_9b99_ef93;
+const FIRST_100_HISTORIES: u64 = 0x1890_0a53_9282_a68b;
 
 #[test]
 fn one_seed_gives_one_history() {
