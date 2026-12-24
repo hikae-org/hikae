@@ -395,8 +395,13 @@
 // - The `base` of a Put names the lost versions too.
 // - For a node that the lost entries create, there is a Create and a Move with the parent and
 //   name that it has now. For a directory, there is also a Delete of the lost Create operations.
+//   If the lost entries do not create the node, there is no Create.
+// - For a directory that the lost entries create and delete, there is a Create, and after it a
+//   Delete of the new and of the lost Create operations.
 // - For a node that the lost entries move, there is a Move, even if its place stays the same.
-// - After a new Pin, there is an Unpin of the lost ones.
+// - If a node has no place because of a circle, the root counts as the parent that it has now.
+// - If a Pin keeps a version of the lost entries, there is a new Pin of the new version, and after
+//   it an Unpin of the earlier ones. This is so for the Pin operations of all devices, see below.
 // - A lost Settle is written again with the same `last` and `count` if the author of the lost
 //   entries settles the entry that it is in, even if there is nothing else in it. In all other
 //   cases, it gets a `count` of 0, and is left out if its `last` entry is not here. Then the
@@ -408,10 +413,12 @@
 // The first of the new entries already comes later in the order than everything that is written
 // again. For each entry that a later Settle of them names, it has a Settle with the same `last` and
 // a `count` of 0, unless it has another one with this `last`. The author of the lost entries also
-// adds one for the last entry of each of its branches that has stopped, even if that entry is
-// damaged or missing: only its number and hash are needed. If they do not fit, entries with nothing
-// but these come first. The order passes on only through the entry with the Settle: while it is
-// missing and its log is closed, entries that name it can come before the settled ones.
+// adds one for the last entry of each of its earlier branches, if that entry is not applied: it is
+// damaged or missing, or it waits. Only its number and hash are needed. An entry with a wrong
+// number does not continue a branch, so the entry before it is the last one of a branch too. If
+// they do not fit, entries with nothing but these come first. The order passes on only through the
+// entry with the Settle: while it is missing and its log is closed, entries that name it can come
+// before the settled ones.
 //
 // The Move operations follow the tree that the author has now from the top down: first a directory,
 // then what is in it. Otherwise a Move could be skipped because of a place that a later one
@@ -422,15 +429,25 @@
 // sends or receives, a move that the system has refused, or a suffix. Otherwise a name that
 // somebody else has just given would be lost.
 //
+// A Pin of a lost version counts for this if the writing device knows it and nobody has cancelled
+// it, whichever device wrote it. Its entry can be applied, or wait, or be one that is written
+// again.
+//
 // A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
 // contents comes first, and the new Pin names this Put. The Put or Delete for the present state
 // comes after that and has the first Put in its `base`. Several such versions are written from the
 // oldest to the newest. If the contents are gone, the author does not settle this entry and leaves
 // it to the user.
 //
+// A Pin can also arrive after the changes were written again. Then nothing more is written: once
+// its entry is applied, the lost version has to be kept, see the message Pin. If somebody who has
+// not seen the new Pin cancels the earlier one at the same time, the new one stays until it is
+// cancelled too.
+//
 // A name or place that is written again counts as concurrent with what others have done without
 // knowing of it. So an old name can win over a newer one, even if the author of the newer one had
-// seen the lost entry. Only another Move changes this.
+// seen the lost entry. Only another Move changes this. In the same way, if there is a conflict,
+// another version than before can get the name of the file. No contents are lost.
 //
 // If the user does not need the changes, nothing is written again. So an old name or place can come
 // back if the entry is applied after all. A later Move that would close a circle with it is then
@@ -602,6 +619,12 @@ message Ack {
 }
 
 // Keeps a version in the history.
+//
+// For this, it is enough that the entry with the Pin is applied and that no Unpin has cancelled
+// it. The entry of the version can be lost or settled, and the Pin can arrive later than that.
+// Still, cleaning up must not remove this entry or the chunks of the version. The usual time for
+// which versions are kept begins with the Unpin. Only the limit of space for entries of a removed
+// device still applies, see "Ends of logs" above.
 message Pin {
   bytes node = 1; // 16 bytes, required
   VersionId version = 2; // required
@@ -664,7 +687,8 @@ message Settle {
 // A VersionId has an effect if it names an operation of the right kind, on the same node and
 // in an entry that is applied. That entry does not have to be in `deps` or before one that
 // is: whoever knows its hash has seen it. Any other VersionId has no effect. This is not an
-// error, even if both operations are in the same entry.
+// error, even if both operations are in the same entry. But a Pin can also keep a version of an
+// entry that is not applied, see the message Pin.
 message VersionId {
   // Hash of the entry, exactly 32 bytes. Absent if the operation is in the same entry as
   // this VersionId, because an entry cannot contain its own hash. Present but empty is
