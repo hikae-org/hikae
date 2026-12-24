@@ -41,6 +41,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - if: matrix.name == 'linux-x86_64'
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
       # The fuzz targets are a workspace of their own, so the steps above skip them.
       - if: matrix.name == 'linux-x86_64'
         run: |

@@ -87,6 +87,7 @@ The minimum supported Rust version is 1.100. Before opening a pull request, also
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 ```
 
