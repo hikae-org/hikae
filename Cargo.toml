@@ -42,6 +42,17 @@ zeroize = { version = "1.9", features = ["derive"] }
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# The tests of the model go through many histories. With a little optimization
+# they take a third of the time, and all checks for overflow stay.
+[profile.dev.package.hikae-model]
+opt-level = 1
+
+[profile.dev.package.hikae-sim]
+opt-level = 1
+
+[profile.dev.package.hikae-wire]
+opt-level = 1
+
 # Without optimization, tests that chunk and hash many megabytes take minutes.
 [profile.dev.package.blake3]
 opt-level = 3
