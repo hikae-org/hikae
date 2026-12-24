@@ -123,8 +123,7 @@ impl Nodes {
         self.children.range(children).map(|(_, child)| *child)
     }
 
-    /// The deleted nodes with a rename that nobody had seen who deleted them. A node can be there
-    /// several times.
+    /// The deleted nodes with a rename that nobody had seen who deleted them.
     pub(crate) fn unseen_renames(&self) -> impl Iterator<Item = NodeId> {
         let is_deleted = |id: &NodeId| self.nodes[id].versions.is_empty();
         self.renames.unseen().filter(is_deleted)
@@ -133,6 +132,11 @@ impl Nodes {
     /// Every `Move` that would have closed a circle.
     pub(crate) fn skipped_moves(&self) -> impl Iterator<Item = OpNo> {
         self.tree.skipped()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree(&self) -> &Tree {
+        &self.tree
     }
 
     fn node(&mut self, id: NodeId) -> &mut Node {
@@ -274,10 +278,10 @@ impl Nodes {
                 if matches!(op, Op::Put { .. }) {
                     return;
                 }
-                if !logs.acts(target.entry) {
+                if logs.acts(target.entry) {
+                    self.renames.add_deletion(logs, id, by.entry);
+                } else {
                     self.early_deletions.insert((target, by.entry));
-                } else if self.renames.add_deletion(logs, id, by.entry) {
-                    changed.insert(id);
                 }
             }
             Op::Pin { node, .. } if is_version(named, *node) => {
@@ -311,6 +315,7 @@ impl Nodes {
     /// file and gets another one does not go away in between, together with all folders around it.
     pub(crate) fn settle(&mut self, logs: &Logs, changed: &mut BTreeSet<NodeId>) {
         self.place_folders(logs, changed);
+        self.renames.settle(logs, changed);
         // Nodes that have changed an odd number of times.
         let mut switched = BTreeSet::new();
         let mut switch = |id| {

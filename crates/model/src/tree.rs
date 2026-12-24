@@ -164,6 +164,12 @@ impl Tree {
             .or_insert_with(|| self.folders.add(id))
     }
 
+    /// How often a folder was turned or passed on the way to the top of its tree.
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> usize {
+        self.folders.forest.steps
+    }
+
     /// Every `Move` that would have closed a circle.
     pub(crate) fn skipped(&self) -> impl Iterator<Item = OpNo> {
         let skipped = |step: &&Step| step.is_move && step.is_skipped;

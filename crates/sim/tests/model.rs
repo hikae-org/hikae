@@ -667,54 +667,120 @@ proptest! {
     #[test]
     fn unseen_renames_follow_from_their_definition(choices in choices(30)) {
         let entries = entries(&random_story(&choices));
-        let state = deliver(entries.clone());
-        let snapshot = state.snapshot();
-        let ops: BTreeMap<OpId, Op> = acting_ops(&state, &entries).into_iter().collect();
-        let by_hash: BTreeMap<Hash32, &Entry> = entries.iter().map(|e| (e.hash, e)).collect();
-        // Whether this entry or one before it is in the log and not below the number, or names
-        // such an entry.
-        let has_seen = |by: Hash32, rename: EntryRef| {
-            let mut branch =
-                std::iter::successors(by_hash.get(&by), |e| by_hash.get(&e.prev_hash));
-            branch.any(|entry| {
-                let Content::Opened(body) = &entry.content else { panic!("it acts") };
-                let mut seen = body.deps.iter().map(|dep| dep.entry).chain([entry.at]);
-                seen.any(|at| at.log() == rename.log() && at.seq >= rename.seq)
-            })
-        };
-        for (id, node) in &snapshot.nodes {
-            let mut deleted_by: BTreeSet<Hash32> = BTreeSet::new();
-            for (by, op) in &ops {
-                let Op::Delete { node, base } = op else { continue };
-                let closes_one = base.iter().any(|version| {
-                    let version = match *version {
-                        VersionId::SameEntry { op } => OpId { op, ..*by },
-                        VersionId::OtherEntry { hash, op } => OpId { entry: hash, op },
-                    };
-                    match ops.get(&version) {
-                        Some(Op::Put { node, .. }) => node == id,
-                        Some(Op::Create { node, .. }) => {
-                            node == id && id.kind() == Some(NodeKind::Dir)
-                        }
-                        _ => false,
-                    }
-                });
-                if node == id && closes_one {
-                    deleted_by.insert(by.entry);
-                }
-            }
-            let mut renames = ops.iter().filter(|(rename, op)| {
-                matches!(op, Op::Move { node, .. } if node == id)
-                    && !snapshot.notices.contains(&Notice::MoveSkipped(**rename))
-            });
-            let is_unseen = renames.any(|(rename, _)| {
-                let rename = by_hash[&rename.entry].at;
-                !deleted_by.iter().any(|by| has_seen(*by, rename))
-            });
-            let expected = node.versions.is_empty() && !deleted_by.is_empty() && is_unseen;
-            let notice = Notice::RenamedAndDeleted(*id);
-            prop_assert_eq!(snapshot.notices.contains(&notice), expected, "{:?}", id);
+        check_unseen_renames(&deliver(entries.clone()), &entries);
+    }
+
+    /// Many logs rename and delete the same nodes, and some of them fork. The folders can lie in
+    /// each other, so some of their moves are skipped.
+    #[test]
+    fn unseen_renames_of_many_logs(
+        logs in 1..16usize,
+        steps in prop::collection::vec(
+            (0..usize::MAX, any::<u8>(), 0..3usize, 0..8u8,
+             prop::collection::vec(0..usize::MAX, 0..3)), 40),
+        seed: u64,
+    ) {
+        let mut story = Story::default();
+        let nodes = [F, D, E];
+        let ops = nodes.map(|node| match node == F {
+            true => put(F, &[], 1),
+            false => create(node, ROOT),
+        });
+        let mut written = vec![(story.write(A, None, &[], ops.to_vec()), A)];
+        for (writer, prev, node, kind, deps) in steps {
+            let log = device(writer % logs);
+            let (own, others): (Vec<_>, Vec<_>) =
+                written.iter().copied().partition(|(_, other)| *other == log);
+            let prev = match prev {
+                0..64 => pick(&own, usize::from(prev)),
+                _ => own.last().copied(),
+            };
+            let deps = deps.iter().filter_map(|dep| pick(&others, *dep));
+            let deps: BTreeSet<StepNo> = deps.map(|(step, _)| step).collect();
+            let deps: Vec<StepNo> = deps.into_iter().collect();
+            let parent = match nodes[node] {
+                F => ROOT,
+                D => E,
+                _ => D,
+            };
+            let parent = if kind % 2 == 0 { ROOT } else { parent };
+            let name = format!("{}", written.len());
+            let rename = rename(nodes[node], parent, &name);
+            let delete = delete(nodes[node], &[version(written[0].0, node as u16)]);
+            let ops = match kind {
+                0..4 => vec![rename],
+                4..6 => vec![delete],
+                6 => vec![rename, delete],
+                _ => vec![delete, rename],
+            };
+            let step = story.write(log, prev.map(|(step, _)| step), &deps, ops);
+            written.push((step, log));
         }
+        let entries = entries(&story);
+        let mut state = new_state();
+        let mut before = state.snapshot();
+        for entry in shuffled(entries.clone(), seed) {
+            let changed = state.insert([entry]);
+            check_unseen_renames(&state, &entries);
+            let after = state.snapshot();
+            let (nodes, _) = different(&before, &after, &entries);
+            prop_assert!(changed.nodes.is_superset(&nodes), "{:?}, {:?}", nodes, changed.nodes);
+            before = after;
+        }
+        prop_assert_eq!(&deliver(entries).snapshot(), &before);
+    }
+}
+
+/// Finds the renames that nobody had seen who deleted the node once more, in the slow way that the
+/// rules describe.
+fn check_unseen_renames(state: &FolderState, entries: &[Entry]) {
+    let snapshot = state.snapshot();
+    let ops: BTreeMap<OpId, Op> = acting_ops(state, entries).into_iter().collect();
+    let by_hash: BTreeMap<Hash32, &Entry> = entries.iter().map(|e| (e.hash, e)).collect();
+    // Whether this entry or one before it is in the log and not below the number, or names such an
+    // entry.
+    let has_seen = |by: Hash32, rename: EntryRef| {
+        let mut branch = std::iter::successors(by_hash.get(&by), |e| by_hash.get(&e.prev_hash));
+        branch.any(|entry| {
+            let Content::Opened(body) = &entry.content else {
+                panic!("it acts")
+            };
+            let mut seen = body.deps.iter().map(|dep| dep.entry).chain([entry.at]);
+            seen.any(|at| at.log() == rename.log() && at.seq >= rename.seq)
+        })
+    };
+    for (id, node) in &snapshot.nodes {
+        let mut deleted_by: BTreeSet<Hash32> = BTreeSet::new();
+        for (by, op) in &ops {
+            let Op::Delete { node, base } = op else {
+                continue;
+            };
+            let closes_one = base.iter().any(|version| {
+                let version = match *version {
+                    VersionId::SameEntry { op } => OpId { op, ..*by },
+                    VersionId::OtherEntry { hash, op } => OpId { entry: hash, op },
+                };
+                match ops.get(&version) {
+                    Some(Op::Put { node, .. }) => node == id,
+                    Some(Op::Create { node, .. }) => node == id && id.kind() == Some(NodeKind::Dir),
+                    _ => false,
+                }
+            });
+            if node == id && closes_one {
+                deleted_by.insert(by.entry);
+            }
+        }
+        let mut renames = ops.iter().filter(|(rename, op)| {
+            matches!(op, Op::Move { node, .. } if node == id)
+                && !snapshot.notices.contains(&Notice::MoveSkipped(**rename))
+        });
+        let is_unseen = renames.any(|(rename, _)| {
+            let rename = by_hash[&rename.entry].at;
+            !deleted_by.iter().any(|by| has_seen(*by, rename))
+        });
+        let expected = node.versions.is_empty() && !deleted_by.is_empty() && is_unseen;
+        let notice = Notice::RenamedAndDeleted(*id);
+        assert_eq!(snapshot.notices.contains(&notice), expected, "{id:?}");
     }
 }
 
@@ -2207,11 +2273,47 @@ fn deleted_folders(story: &mut Story, log: LogId, depth: u32) -> (StepNo, NodeId
     (last.expect("there are folders"), folder(depth))
 }
 
-/// The usual time is a few milliseconds. If every operation went up to the root, it would be far
-/// above the limit.
-fn assert_fast(start: Instant) {
-    let time = start.elapsed();
-    assert!(time < Duration::from_secs(5), "{time:?}");
+/// Builds a state from the first entries and lets `run` go on with it. Together, this has to take
+/// less than five times as long as creating as many folders side by side.
+///
+/// How fast or how busy the machine is does not matter, because then both take longer. The load
+/// can change in between, so the test fails only if this happens every time.
+fn assert_fast<T>(
+    what: &str,
+    before: &[Entry],
+    run: impl Fn(&mut FolderState) -> T,
+) -> (FolderState, T) {
+    let ops = before.iter().map(|entry| match &entry.content {
+        Content::Opened(body) => body.ops.len() as u32,
+        _ => 0,
+    });
+    let mut flat = Story::default();
+    let mut last = None;
+    let count = ops.sum();
+    for start in (0..count).step_by(1000) {
+        let numbers = start + 1..=count.min(start + 1000);
+        let creates = numbers.map(|no| create(folder(no), ROOT));
+        last = Some(flat.write(A, last, &[], creates.collect()));
+    }
+    let flat = entries(&flat);
+
+    let mut usual = Duration::MAX;
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        deliver(flat.clone());
+        usual = usual.min(start.elapsed());
+        let start = Instant::now();
+        let mut state = deliver(before.to_vec());
+        let answer = run(&mut state);
+        let time = start.elapsed();
+        println!("{what}: {time:?} instead of {usual:?}");
+        if time < 5 * usual {
+            return (state, answer);
+        }
+        times.push(time);
+    }
+    panic!("{what} takes too long: {times:?} instead of {usual:?}");
 }
 
 /// One entry in which a file appears and disappears again and again.
@@ -2230,12 +2332,8 @@ fn files_deep_inside_come_and_go() {
     let mut entries = entries(&story);
     let shows = entries.pop().unwrap();
     let toggles = entries.pop().unwrap();
-    let mut state = new_state();
-    state.insert(entries);
-
-    let start = Instant::now();
-    let changed = state.insert([toggles]);
-    assert_fast(start);
+    let toggle = |state: &mut FolderState| state.insert([toggles.clone()]);
+    let (mut state, changed) = assert_fast("a file comes and goes", &entries, toggle);
     assert_eq!(changed.nodes, BTreeSet::from([F]));
     assert!(!node(&state, dir).shown);
 
@@ -2262,13 +2360,12 @@ fn replacing_a_file_deep_inside_is_fast() {
     }
     let mut all = entries(&story);
     let edits = all.split_off(before);
-    let mut state = new_state();
-    state.insert(all);
-    let start = Instant::now();
-    for edit in edits {
-        assert_eq!(state.insert([edit]).nodes, BTreeSet::from([F, G]));
-        assert_fast(start);
-    }
+    let replace = |state: &mut FolderState| {
+        for edit in edits.clone() {
+            assert_eq!(state.insert([edit]).nodes, BTreeSet::from([F, G]));
+        }
+    };
+    let (state, ()) = assert_fast("a file replaces another one", &all, replace);
     assert_eq!(
         [F, G, dir].map(|id| node(&state, id).shown),
         [true, false, true]
@@ -2441,6 +2538,31 @@ fn circle_is_found_at_any_depth() {
     let state = state_of(&story);
     assert_eq!(state.snapshot().notices, BTreeSet::from_iter(skipped));
     assert_eq!(place(&state, folder(1)), at(ROOT, "name"));
+}
+
+/// Whether the folders have a `Create`, and whether it comes before the moves or after them, does
+/// not matter.
+#[test]
+fn circle_is_found_whatever_is_known_about_the_folders() {
+    for (d, e) in (0..9).map(|no| (no / 3, no % 3)) {
+        let created = |when| {
+            let creates = [(D, d), (E, e)].into_iter();
+            let creates = creates.filter(move |(_, choice)| *choice == when);
+            creates.map(|(id, _)| create(id, ROOT)).collect()
+        };
+        let mut story = Story::default();
+        let a1 = story.write(A, None, &[], created(0));
+        let b1 = story.write(B, None, &[a1], vec![rename(D, E, "d")]);
+        let c1 = story.write(C, None, &[b1], vec![rename(E, D, "e")]);
+        story.write(A, Some(a1), &[c1], created(1));
+        let skipped = Notice::MoveSkipped(op_id(&story, c1, 0));
+        for entries in orders(&entries(&story)) {
+            let state = deliver(entries);
+            assert_eq!(place(&state, D), at(E, "d"), "{d}, {e}");
+            assert_ne!(place(&state, E), at(D, "e"), "{d}, {e}");
+            assert!(notices(&state).contains(&skipped), "{d}, {e}");
+        }
+    }
 }
 
 /// The larger hash wins, whichever branch arrives first.
@@ -2656,6 +2778,21 @@ fn every_unseen_rename_is_reported() {
     }
 }
 
+/// The names in `deps` are sorted. The log with the rename is the first, the second or the last.
+#[test]
+fn every_name_of_the_deletion_counts() {
+    for renamer in [device(1), device(3), device(5)] {
+        let mut story = Story::default();
+        let (a1, only) = new_node(&mut story, F);
+        let renamed = story.write(renamer, None, &[a1], vec![rename(F, ROOT, "f")]);
+        let mut deps = vec![renamed];
+        deps.extend([2, 4].map(|no| story.write(device(no), None, &[], vec![])));
+        deps.sort_by_key(|step| head(&story, *step));
+        story.write(X, None, &deps, vec![delete(F, &[only])]);
+        assert!(!is_reported(&story, F), "{renamer:?}");
+    }
+}
+
 /// The branches of the log with the rename are not told apart, those of the other log are.
 #[test]
 fn only_the_branch_of_the_deletion_counts() {
@@ -2687,6 +2824,48 @@ fn only_the_branch_of_the_deletion_counts() {
         let mut story = story.clone();
         story.write(C, Some(last), &[], vec![delete(F, &[only])]);
         assert_eq!(is_reported(&story, F), expected);
+    }
+}
+
+/// C deletes the file on many branches of its log. Only one of them had seen the rename.
+#[test]
+fn every_branch_of_the_deletions_counts() {
+    const BRANCHES: usize = 9;
+    for seen_on in 0..=BRANCHES {
+        let mut story = Story::default();
+        let (a1, only) = new_node(&mut story, F);
+        let b1 = story.write(B, None, &[a1], vec![rename(F, ROOT, "b")]);
+        let c1 = story.write(C, None, &[a1], vec![]);
+        for branch in 0..BRANCHES {
+            let deps: &[StepNo] = if branch == seen_on { &[b1] } else { &[] };
+            story.write(C, Some(c1), deps, vec![delete(F, &[only])]);
+        }
+        for seed in 0..10 {
+            let state = deliver(shuffled(entries(&story), seed));
+            let mut expected = vec![Notice::Forked(C)];
+            expected.extend((seen_on == BRANCHES).then_some(Notice::RenamedAndDeleted(F)));
+            assert_eq!(state.snapshot().notices, BTreeSet::from_iter(expected));
+        }
+    }
+}
+
+/// B moves D three times, but the last move would close a circle. X had seen the first one or two.
+#[test]
+fn move_before_a_skipped_one_counts() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT), create(E, ROOT)]);
+    story.write(C, None, &[a1], vec![rename(E, D, "e")]);
+    let b1 = story.write(B, None, &[a1], vec![rename(D, ROOT, "1")]);
+    let b2 = story.write(B, Some(b1), &[], vec![rename(D, ROOT, "2")]);
+    story.write(B, Some(b2), &[], vec![rename(D, E, "3")]);
+    for (seen, expected) in [(b1, true), (b2, false)] {
+        let mut story = story.clone();
+        story.write(X, None, &[seen], vec![delete(D, &[version(a1, 0)])]);
+        for seed in 0..100 {
+            let state = deliver(shuffled(entries(&story), seed));
+            let notice = Notice::RenamedAndDeleted(D);
+            assert_eq!(notices(&state).contains(&notice), expected, "{seed}");
+        }
     }
 }
 
@@ -2869,14 +3048,8 @@ fn deep_circles_are_found_fast() {
         ("moves to the bottom", moves_to_the_bottom()),
         ("late move", move_before_others(100_000)),
     ] {
-        let mut state = new_state();
-        let start = Instant::now();
-        state.insert(before);
-        println!("{what}, before: {:?}", start.elapsed());
-        let start = Instant::now();
-        let changed = state.insert(late);
-        println!("{what}: {:?}", start.elapsed());
-        assert_fast(start);
+        let insert = |state: &mut FolderState| state.insert(late.clone());
+        let (state, changed) = assert_fast(what, &before, insert);
         assert_eq!(changed.applied.len(), 1);
         assert_eq!(notices(&state), []);
     }

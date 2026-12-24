@@ -57,6 +57,11 @@ pub(crate) struct Logs {
     waiting: BTreeSet<(LogHead, EntryNo)>,
     /// What [`Accepted::seen`] stands for.
     seen: SeenNumbers,
+    /// The log and the number of each entry that acting entries name, and the log of these.
+    names: BTreeSet<(LogNo, u64, LogNo)>,
+    /// How often something was looked up in `seen` or `names`.
+    #[cfg(test)]
+    pub(crate) steps: std::cell::Cell<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,10 +268,13 @@ impl Logs {
 
     /// Notes the numbers that this entry names, and those that are known from the one before it.
     fn see(&mut self, no: EntryNo, deps: &[LogHead]) {
-        let before = self.accepted(no).before;
+        let Accepted {
+            before, log: own, ..
+        } = *self.accepted(no);
         let mut seen = before.map_or_else(Seen::default, |before| self.accepted(before).seen);
         for name in deps {
             let log = self.log_mut(name.entry.log()).no;
+            self.names.insert((log, name.entry.seq, own));
             seen = self.seen.raise(seen, log, name.entry.seq);
         }
         self.accepted_mut(no).seen = seen;
@@ -455,11 +463,27 @@ impl Logs {
     ///
     /// Only numbers count here, so the branches of the log are not told apart.
     pub(crate) fn last_seen(&self, by: EntryNo, log: LogNo) -> u64 {
+        self.count_step();
         match self.number(by) {
             // An entry never names its own log.
             (own, seq) if own == log => seq,
             _ => self.seen.get(self.accepted(by).seen, log),
         }
+    }
+
+    /// The logs with an acting entry that names this number of a log or a larger one. A log can be
+    /// there several times.
+    pub(crate) fn naming(&self, log: LogNo, seq: u64) -> impl Iterator<Item = LogNo> {
+        let names = (log, seq, LogNo::MIN)..=(log, u64::MAX, LogNo::MAX);
+        self.names.range(names).map(|(.., by)| {
+            self.count_step();
+            *by
+        })
+    }
+
+    fn count_step(&self) {
+        #[cfg(test)]
+        self.steps.update(|steps| steps + 1);
     }
 
     /// The log and the number of an entry.

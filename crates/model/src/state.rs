@@ -555,6 +555,24 @@ mod tests {
         }
     }
 
+    fn put(no: u16) -> Op {
+        Op::Put {
+            node: node(no),
+            base: vec![],
+            manifest: Manifest::Inline(vec![]),
+            mtime: Mtime { secs: 0, nanos: 0 },
+            exec: false,
+        }
+    }
+
+    fn rename(no: u16) -> Op {
+        Op::Move {
+            node: node(no),
+            parent: NodeId::ROOT,
+            name: "moved".to_owned(),
+        }
+    }
+
     /// Two bytes in an entry can name an operation. If all such names were kept, a few entries
     /// would fill the memory of every device.
     #[test]
@@ -580,13 +598,6 @@ mod tests {
 
         // A pin of another node, and a version of another node in a pin.
         let same = |op| VersionId::SameEntry { op };
-        let put = Op::Put {
-            node: node(1),
-            base: vec![],
-            manifest: Manifest::Inline(vec![]),
-            mtime: Mtime { secs: 0, nanos: 0 },
-            exec: false,
-        };
         let pin = |no, version| Op::Pin {
             node: node(no),
             version,
@@ -595,7 +606,7 @@ mod tests {
             node: node(2),
             pins: vec![same(1)],
         };
-        let ops = vec![put, pin(1, same(0)), pin(2, same(0)), unpin];
+        let ops = vec![put(1), pin(1, same(0)), pin(2, same(0)), unpin];
         let mut other = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
         other.insert([entry(1, ops)]);
         assert_eq!(stored(&other), (0, 1));
@@ -649,6 +660,218 @@ mod tests {
             for state in [state, batch] {
                 assert_eq!(state.rejected().len(), 1);
                 assert_eq!(state.unknown.len(), 0);
+            }
+        }
+    }
+
+    /// All operations of one entry come before those of another one, which is here already. If
+    /// each of them undid the later ones, there would be thousands of steps for each.
+    #[test]
+    fn later_moves_are_undone_only_once() {
+        const LEN: u16 = 300;
+        let dir = |no: u16| {
+            let mut id = [2; 16];
+            id[..2].copy_from_slice(&no.to_be_bytes());
+            NodeId(id)
+        };
+        let moves = |log: u8| {
+            let into = |no| Op::Move {
+                node: dir(no),
+                parent: dir(LEN + u16::from(log)),
+                name: "moved".to_owned(),
+            };
+            entry(log, (0..LEN).map(into).collect())
+        };
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        state.insert([moves(2)]);
+        let first = state.nodes.tree().steps();
+        state.insert([moves(1)]);
+        let steps = state.nodes.tree().steps() - first;
+        assert!(steps < 100 * usize::from(LEN), "{steps} steps");
+        // The later moves are carried out again.
+        let place = state.node(dir(0)).and_then(|node| node.place);
+        assert_eq!(place, Some((dir(LEN + 2), "moved".to_owned())));
+    }
+
+    /// Entries of many logs. The place of an entry in the list is its number.
+    #[derive(Default)]
+    struct History(Vec<Entry>);
+
+    impl History {
+        fn write(
+            &mut self,
+            log: usize,
+            prev: Option<usize>,
+            deps: &[usize],
+            ops: Vec<Op>,
+        ) -> usize {
+            let no = self.0.len();
+            let mut entry = entry(1, ops);
+            entry.at.device.0[..8].copy_from_slice(&log.to_be_bytes());
+            entry.hash.0[..8].copy_from_slice(&no.to_be_bytes());
+            if let Some(prev) = prev {
+                entry.at.seq = self.0[prev].at.seq + 1;
+                entry.prev_hash = self.0[prev].hash;
+            }
+            if let Content::Opened(body) = &mut entry.content {
+                body.deps = deps.iter().map(|dep| self.0[*dep].head()).collect();
+                body.deps.sort_unstable();
+            }
+            self.0.push(entry);
+            no
+        }
+    }
+
+    /// Many logs delete a file, and then they name the end of a branch. The file is renamed again
+    /// and again on another branch with smaller numbers. The last deletion had seen the larger
+    /// one, and it is enough to find this out once.
+    #[test]
+    fn known_deletions_are_not_compared_again() {
+        const LEN: usize = 100;
+        let mut history = History::default();
+        let puts = history.write(0, None, &[], vec![put(1)]);
+        let hash = history.0[puts].hash;
+        let version = VersionId::OtherEntry { hash, op: 0 };
+        let deletion = || vec![delete(1, std::iter::once(version))];
+        let first = history.write(1, None, &[puts], vec![]);
+        let end = (0..LEN).fold(first, |last, _| history.write(1, Some(last), &[], vec![]));
+        for log in 2..LEN + 2 {
+            let deleted = history.write(log, None, &[puts], deletion());
+            let named = history.write(log, Some(deleted), &[end], vec![]);
+            if log == LEN + 1 {
+                history.write(log, Some(named), &[], deletion());
+            }
+        }
+        let before = history.0.len();
+        (0..LEN).fold(first, |last, _| {
+            history.write(1, Some(last), &[], vec![rename(1)])
+        });
+
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        state.insert(history.0[..before].iter().cloned());
+        state.logs.steps.set(0);
+        for entry in &history.0[before..] {
+            assert_eq!(state.insert([entry.clone()]).applied.len(), 1);
+            assert_eq!(
+                state.snapshot().notices,
+                [Notice::Forked(entry.at.log())].into()
+            );
+        }
+        let steps = state.logs.steps.get();
+        assert!(steps < 10 * LEN, "{steps} steps");
+    }
+
+    /// How `len` entries delete `len` files, and `len` logs rename all of them.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Deletions {
+        /// All in one log. Nobody there had seen a rename.
+        OneLog,
+        /// Each in another log. Nobody there had seen a rename.
+        ManyLogs,
+        /// Each in another log. Everybody knew the logs with the renames, but not the renames.
+        Behind,
+        /// All in one log. In every entry, one more rename had been seen.
+        OneMoreSeen,
+        /// Each in another log, after a single one of the renames.
+        OneSeen,
+        /// Each in another log, after five of the renames.
+        FiveSeen,
+        /// The same, but everybody knew the logs with the other renames.
+        OneSeenOthersBehind,
+        /// Each in another log, after all renames.
+        AllSeen,
+        /// Each in another log. Everybody had seen one number, and the renames arrive later. They
+        /// have the same numbers, but are on other branches.
+        OtherBranch,
+    }
+
+    /// The first entries, and those that arrive after them.
+    fn renames_and_deletions(len: usize, deletions: Deletions) -> (Vec<Entry>, Vec<Entry>) {
+        let mut history = History::default();
+        let files = 0..len as u16;
+        let puts = history.write(0, None, &[], files.clone().map(put).collect());
+        let first: Vec<usize> = (1..=len)
+            .map(|log| history.write(log, None, &[], vec![]))
+            .collect();
+        let renames: Vec<Op> = files.clone().map(rename).collect();
+        let branches = |history: &mut History, ops: &[Op]| -> Vec<usize> {
+            let write = |log| history.write(log, Some(first[log - 1]), &[puts], ops.to_vec());
+            (1..=len).map(write).collect()
+        };
+        let is_late = deletions == Deletions::OtherBranch;
+        let seen = branches(&mut history, if is_late { &[] } else { &renames });
+        let mut before = history.0.len();
+        let hash = history.0[puts].hash;
+        let version = |op| std::iter::once(VersionId::OtherEntry { hash, op });
+        let mut last = None;
+        for no in 0..len {
+            let (log, prev) = match deletions {
+                Deletions::OneLog | Deletions::OneMoreSeen => (len + 1, last),
+                _ => (len + 1 + no, None),
+            };
+            let mut deps = match deletions {
+                Deletions::OneLog | Deletions::ManyLogs => vec![],
+                Deletions::Behind => first.clone(),
+                Deletions::OneMoreSeen | Deletions::OneSeen | Deletions::OtherBranch => {
+                    vec![seen[no]]
+                }
+                Deletions::FiveSeen => (no..no + 5).map(|other| seen[other % len]).collect(),
+                Deletions::OneSeenOthersBehind => {
+                    let mut deps = first.clone();
+                    deps[no] = seen[no];
+                    deps
+                }
+                Deletions::AllSeen => seen.clone(),
+            };
+            deps.push(puts);
+            let ops = files.clone().map(|file| delete(file, version(file)));
+            last = Some(history.write(log, prev, &deps, ops.collect()));
+        }
+        if is_late {
+            before = history.0.len();
+            branches(&mut history, &renames);
+        }
+        let late = history.0.split_off(before);
+        (history.0, late)
+    }
+
+    /// If every deletion were compared with every rename of the file, there would be a hundred
+    /// steps for each operation.
+    #[test]
+    fn deletions_are_compared_with_few_renames() {
+        const LEN: usize = 100;
+        for (deletions, is_reported) in [
+            (Deletions::OneLog, true),
+            (Deletions::ManyLogs, true),
+            (Deletions::Behind, true),
+            (Deletions::OneMoreSeen, false),
+            (Deletions::OneSeen, false),
+            (Deletions::FiveSeen, false),
+            (Deletions::OneSeenOthersBehind, false),
+            (Deletions::AllSeen, false),
+            (Deletions::OtherBranch, false),
+        ] {
+            let (before, late) = renames_and_deletions(LEN, deletions);
+            for at_once in [1, LEN] {
+                let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+                state.insert(before.clone());
+                state.logs.steps.set(0);
+                for part in late.chunks(at_once) {
+                    let changed = state.insert(part.to_vec());
+                    assert_eq!(changed.applied.len(), at_once);
+                }
+                let steps = state.logs.steps.get() as f64 / (LEN * LEN) as f64;
+                println!("{deletions:?}, {at_once} at once: {steps} steps for each operation");
+                assert!(
+                    steps < 25.0,
+                    "{deletions:?}, {at_once} at once: {steps} steps"
+                );
+
+                let mut notices = state.snapshot().notices;
+                notices.retain(|notice| !matches!(notice, Notice::Forked(_)));
+                let files = (0..LEN as u16).filter(|_| is_reported);
+                let expected = files.map(|no| Notice::RenamedAndDeleted(node(no)));
+                assert_eq!(notices, expected.collect());
             }
         }
     }
