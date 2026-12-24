@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use wire::{NodeId, NodeKind, Op};
 
-use crate::log::{Logs, OpNo};
+use crate::log::{EntryNo, Logs, OpNo};
+use crate::renames::Renames;
+use crate::tree::{Moved, Tree};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Node {
@@ -15,6 +17,7 @@ pub(crate) struct Node {
     is_known: bool,
     /// The smallest `Create`.
     created: Option<OpNo>,
+    place: Option<Place>,
     /// The versions that nothing has closed.
     versions: BTreeSet<OpNo>,
     /// The pins that nothing has cancelled, each with its version. That one may be closed, and
@@ -23,18 +26,18 @@ pub(crate) struct Node {
     /// The versions that are closed and the pins that are cancelled. Their entries do not have to
     /// act yet.
     closed: BTreeSet<OpNo>,
-    /// The parent in the smallest `Create`. The node does not lie there if that would close a
-    /// circle.
-    parent: Option<NodeId>,
-    has_place: bool,
-    /// The nodes with this parent, also the one that has no place because of a circle. This node
-    /// itself can be unknown.
-    children: BTreeSet<NodeId>,
     is_shown: bool,
     /// The parent that counts this node among the shown ones.
     counted_in: Option<NodeId>,
     /// How many nodes that lie in this one are shown.
     shown_inside: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// The operation that has the parent and the name.
+    by: OpNo,
+    parent: NodeId,
 }
 
 impl Node {
@@ -46,8 +49,9 @@ impl Node {
         self.created
     }
 
-    pub(crate) fn has_place(&self) -> bool {
-        self.has_place
+    /// The operation that places the node.
+    pub(crate) fn placed_by(&self) -> Option<OpNo> {
+        self.place.map(|place| place.by)
     }
 
     /// In the order of arrival.
@@ -70,11 +74,6 @@ impl Node {
         self.closed.len() + self.pins.len()
     }
 
-    /// Where the node lies.
-    fn place(&self) -> Option<NodeId> {
-        self.parent.filter(|_| self.has_place)
-    }
-
     /// Whether the node has to be shown. Only [`Nodes::settle`] brings `is_shown` up to date.
     fn should_be_shown(&self) -> bool {
         // Only folders have something inside.
@@ -91,31 +90,62 @@ fn is_version(op: &Op, id: NodeId) -> bool {
     }
 }
 
-/// The nodes that operations name, also as a parent.
+/// All nodes that operations name.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Nodes(BTreeMap<NodeId, Node>);
+pub(crate) struct Nodes {
+    nodes: BTreeMap<NodeId, Node>,
+    /// Every node that has a place, after its parent. The parent itself can be unknown.
+    children: BTreeSet<(NodeId, NodeId)>,
+    tree: Tree,
+    /// Operations that place folders, but have not come to the [`Tree`] yet.
+    folder_ops: Vec<OpNo>,
+    renames: Renames,
+    /// Versions of entries that do not act yet, each with an entry whose `Delete` closes it.
+    early_deletions: BTreeSet<(OpNo, EntryNo)>,
+}
 
 /// `changed` gets every node that may look different now. After the last operation, [`settle`]
-/// has to be called.
+/// has to be called. Until then, folders are where they were before.
 ///
 /// [`settle`]: Self::settle
 impl Nodes {
     pub(crate) fn get(&self, id: NodeId) -> Option<&Node> {
-        self.0.get(&id)
+        self.nodes.get(&id)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (NodeId, &Node)> {
-        self.0.iter().map(|(id, node)| (*id, node))
+        self.nodes.iter().map(|(id, node)| (*id, node))
     }
 
     /// The nodes that lie in this one, shown or not.
     pub(crate) fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
-        let children = self.0.get(&id).into_iter().flat_map(|node| &node.children);
-        children.copied().filter(|child| self.0[child].has_place)
+        let children = (id, NodeId([0; 16]))..=(id, NodeId([0xff; 16]));
+        self.children.range(children).map(|(_, child)| *child)
+    }
+
+    /// The deleted nodes with a rename that nobody had seen who deleted them.
+    pub(crate) fn unseen_renames(&self) -> impl Iterator<Item = NodeId> {
+        let is_deleted = |id: &NodeId| self.nodes[id].versions.is_empty();
+        self.renames.unseen().filter(is_deleted)
+    }
+
+    /// Every `Move` that would have closed a circle.
+    pub(crate) fn skipped_moves(&self) -> impl Iterator<Item = OpNo> {
+        self.tree.skipped()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renames(&self) -> &Renames {
+        &self.renames
     }
 
     fn node(&mut self, id: NodeId) -> &mut Node {
-        self.0.entry(id).or_default()
+        self.nodes.entry(id).or_default()
     }
 
     /// Adds an operation without the names of versions and pins in it.
@@ -127,11 +157,103 @@ impl Nodes {
         changed.insert(id);
         let node = self.node(id);
         node.is_known = true;
-        if is_version(op, id) && !node.closed.contains(&no) {
-            node.versions.insert(no);
+        if is_version(op, id) {
+            if node.closed.contains(&no) {
+                self.add_early_deletions(logs, id, no);
+            } else {
+                node.versions.insert(no);
+            }
         }
-        if let Op::Create { parent, .. } = op {
-            self.create(logs, id, no, *parent, changed);
+        let parent = match op {
+            Op::Create { parent, .. } => {
+                self.add_create(logs, id, no, changed);
+                *parent
+            }
+            Op::Move { parent, .. } => {
+                // If it turns out that the move is skipped, this is taken back.
+                self.renames.add(logs, id, no);
+                *parent
+            }
+            _ => return,
+        };
+        if id.kind() == Some(NodeKind::Dir) {
+            self.folder_ops.push(no);
+        } else {
+            self.place_file(logs, id, Place { by: no, parent });
+        }
+    }
+
+    fn add_create(&mut self, logs: &Logs, id: NodeId, no: OpNo, changed: &mut BTreeSet<NodeId>) {
+        let node = self.node(id);
+        let smallest = node.created;
+        if smallest.is_none_or(|smallest| logs.order(no) < logs.order(smallest)) {
+            node.created = Some(no);
+        }
+        if smallest.is_none() {
+            // Until now, the nodes in this folder were shown as if they had no parent.
+            changed.extend(self.children(id));
+        }
+    }
+
+    /// The deletions that had named this version before its entry acted.
+    fn add_early_deletions(&mut self, logs: &Logs, id: NodeId, version: OpNo) {
+        let range = (version, 0)..=(version, EntryNo::MAX);
+        let deletions: Vec<_> = self.early_deletions.range(range).copied().collect();
+        for deletion in deletions {
+            self.early_deletions.remove(&deletion);
+            self.renames.add_deletion(logs, id, deletion.1);
+        }
+    }
+
+    /// The last `Move` places a file. If there is none, the first `Create` does.
+    fn place_file(&mut self, logs: &Logs, id: NodeId, place: Place) {
+        let is_move = |place: Place| matches!(logs.op(place.by), Some(Op::Move { .. }));
+        let wins = self.node(id).place.is_none_or(|old| {
+            let is_later = logs.order(old.by) < logs.order(place.by);
+            match (is_move(old), is_move(place)) {
+                (true, true) => is_later,
+                (false, false) => !is_later,
+                (_, is_move) => is_move,
+            }
+        });
+        if wins {
+            self.put(id, Some(place));
+        }
+    }
+
+    fn put(&mut self, id: NodeId, place: Option<Place>) {
+        let old = std::mem::replace(&mut self.node(id).place, place);
+        let [old, new] = [old, place].map(|place| place.map(|place| place.parent));
+        if old == new {
+            return;
+        }
+        if let Some(parent) = old {
+            self.children.remove(&(parent, id));
+        }
+        if let Some(parent) = new {
+            self.children.insert((parent, id));
+        }
+    }
+
+    /// Places the folders that the new operations name, and all others that have to move
+    /// because of that.
+    fn place_folders(&mut self, logs: &Logs, changed: &mut BTreeSet<NodeId>) {
+        let ops = std::mem::take(&mut self.folder_ops);
+        let Moved { places, skipped } = self.tree.insert(logs, ops);
+        for (id, place) in places {
+            self.put(id, place.map(|(by, parent)| Place { by, parent }));
+            changed.insert(id);
+        }
+        for (no, is_skipped) in skipped {
+            let Some(Op::Move { node, .. }) = logs.op(no) else {
+                continue;
+            };
+            changed.insert(*node);
+            if is_skipped {
+                self.renames.remove(logs, *node, no);
+            } else {
+                self.renames.add(logs, *node, no);
+            }
         }
     }
 
@@ -158,20 +280,32 @@ impl Nodes {
                 if node.versions.remove(&target) {
                     changed.insert(id);
                 }
+                if matches!(op, Op::Put { .. }) {
+                    return;
+                }
+                if logs.acts(target.entry) {
+                    self.renames.add_deletion(logs, id, by.entry);
+                } else {
+                    self.early_deletions.insert((target, by.entry));
+                }
             }
             Op::Pin { node, .. } if is_version(named, *node) => {
                 let id = *node;
                 let node = self.node(id);
                 if !node.closed.contains(&by) {
                     node.pins.insert(by, target);
-                    changed.insert(id);
+                    // Otherwise the pin cannot be seen until the version is there.
+                    if logs.acts(target.entry) {
+                        changed.insert(id);
+                    }
                 }
             }
             Op::Unpin { node, .. } if matches!(named, Op::Pin { node: id, .. } if id == node) => {
                 let id = *node;
                 let node = self.node(id);
                 node.closed.insert(target);
-                if node.pins.remove(&target).is_some() {
+                let version = node.pins.remove(&target);
+                if version.is_some_and(|version| logs.acts(version.entry)) {
                     changed.insert(id);
                 }
             }
@@ -179,83 +313,14 @@ impl Nodes {
         }
     }
 
-    /// Adds a `Create`. Only the smallest one of a node gives a place.
-    ///
-    /// Every node wants to lie in one other node, so it is in at most one circle. If the places
-    /// are given in the order of the operations, it is the largest `Create` of a circle that
-    /// closes it. So this one gets no place, and all others do. It does not matter whether all
-    /// folders of the circle are created: the rest can come later.
-    fn create(
-        &mut self,
-        logs: &Logs,
-        id: NodeId,
-        no: OpNo,
-        parent: NodeId,
-        changed: &mut BTreeSet<NodeId>,
-    ) {
-        let smallest = self.node(id).created;
-        if smallest.is_some_and(|smallest| logs.order(smallest) < logs.order(no)) {
-            return;
-        }
-        if smallest.is_none() {
-            // Until now, the nodes in this folder were shown as if they had no parent.
-            changed.extend(self.children(id).collect::<Vec<_>>());
-        }
-
-        // The circle that this node was in is open now.
-        let mut placed: BTreeSet<NodeId> = self.circle(id).into_iter().collect();
-        placed.retain(|id| !self.0[id].has_place);
-        placed.insert(id);
-        let node = self.node(id);
-        node.created = Some(no);
-        if let Some(old) = node.parent.replace(parent) {
-            self.node(old).children.remove(&id);
-        }
-        self.node(parent).children.insert(id);
-
-        let circle = self.circle(id).into_iter();
-        let order = |id: &NodeId| self.0[id].created.map(|created| logs.order(created));
-        if let Some(last) = circle.max_by_key(order) {
-            self.node(last).has_place = false;
-            changed.insert(last);
-            placed.remove(&last);
-        }
-        for id in placed {
-            self.node(id).has_place = true;
-            changed.insert(id);
-        }
-    }
-
-    /// The nodes of the circle that this node is in, if all of them were where they want to be.
-    fn circle(&self, start: NodeId) -> Vec<NodeId> {
-        // Nothing wants to lie in a new node. This saves a walk up to the root for each one.
-        if self.0[&start].children.is_empty() {
-            return vec![];
-        }
-        let mut circle = vec![start];
-        let mut seen = BTreeSet::from([start]);
-        let mut id = start;
-        loop {
-            let Some(parent) = self.0.get(&id).and_then(|node| node.parent) else {
-                return vec![];
-            };
-            if parent == start {
-                return circle;
-            }
-            // The walk has come to another circle.
-            if !seen.insert(parent) {
-                return vec![];
-            }
-            circle.push(parent);
-            id = parent;
-        }
-    }
-
-    /// Finds out which nodes are shown now. All that `changed` has been collecting are looked at.
+    /// Finds out where the folders are and which nodes are shown now. All that `changed` has been
+    /// collecting are looked at.
     ///
     /// First everything appears, then the rest disappears. So a deep folder that loses its last
     /// file and gets another one does not go away in between, together with all folders around it.
-    pub(crate) fn settle(&mut self, changed: &mut BTreeSet<NodeId>) {
+    pub(crate) fn settle(&mut self, logs: &Logs, changed: &mut BTreeSet<NodeId>) {
+        self.place_folders(logs, changed);
+        self.renames.settle(logs, changed);
         // Nodes that have changed an odd number of times.
         let mut switched = BTreeSet::new();
         let mut switch = |id| {
@@ -275,7 +340,7 @@ impl Nodes {
                 node.is_shown = true;
                 switch(id);
             }
-            let place = node.place();
+            let place = node.place.map(|place| place.parent);
             if node.counted_in == place {
                 continue;
             }
