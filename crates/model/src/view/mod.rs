@@ -139,7 +139,7 @@ mod tests {
 
     /// The operations of every entry, by device from 1.
     fn state<const N: usize>(entries: [Vec<Op>; N]) -> FolderState {
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         for (device, ops) in (1..).zip(entries) {
             state.insert([entry(device, ops)]);
         }
@@ -523,7 +523,7 @@ mod tests {
         #[test]
         fn every_active_version_is_visible_once(entries in any_entries(), size in 1..5usize) {
             let all = &entries;
-            let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+            let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
             for entries in entries.chunks(size) {
                 state.insert(entries.to_vec());
                 let snapshot = state.snapshot();

@@ -4,5 +4,7 @@
 //! weakness is closed. To see all of them, run
 //! `cargo test -p hikae-tests -- --ignored`.
 
+mod answers;
+mod cuts;
 mod format;
 mod support;

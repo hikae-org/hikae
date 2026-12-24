@@ -250,8 +250,7 @@ pub enum Notice {
     UnconfirmedUnpin(OpId),
     /// Two versions of the node have the same contents, but only one is executable.
     ExecDiffers(NodeId),
-    /// Changes are lost and can be restored. A readable entry that does not act is lost in two
-    /// cases:
+    /// Changes are lost. A readable entry that does not act is lost in two cases:
     ///
     /// - Its device was removed, and it does not count.
     /// - Its log is closed, and an entry before it on its branch is damaged or missing. It does not

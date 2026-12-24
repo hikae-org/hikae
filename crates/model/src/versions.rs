@@ -9,7 +9,8 @@ use wire::{NodeId, NodeKind, Op};
 
 use crate::log::{EntryNo, Logs, OpNo};
 use crate::renames::Renames;
-use crate::tree::{Moved, Tree};
+use crate::snapshot::Order;
+use crate::tree::{Late, Moved, Tree};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Node {
@@ -68,6 +69,15 @@ impl Node {
         self.is_shown
     }
 
+    pub(crate) fn has_version(&self, no: OpNo) -> bool {
+        self.versions.contains(&no)
+    }
+
+    /// The version that this pin keeps. `None` if the pin is cancelled.
+    pub(crate) fn pinned_by(&self, pin: OpNo) -> Option<OpNo> {
+        self.pins.get(&pin).copied()
+    }
+
     /// How many names of versions and pins are kept.
     #[cfg(test)]
     pub(crate) fn names(&self) -> usize {
@@ -90,6 +100,19 @@ fn is_version(op: &Op, id: NodeId) -> bool {
     }
 }
 
+/// The node that an operation is about.
+pub(crate) fn node_of(op: &Op) -> Option<NodeId> {
+    match op {
+        Op::Create { node, .. }
+        | Op::Put { node, .. }
+        | Op::Move { node, .. }
+        | Op::Delete { node, .. }
+        | Op::Pin { node, .. }
+        | Op::Unpin { node, .. } => Some(*node),
+        Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => None,
+    }
+}
+
 /// All nodes that operations name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Nodes {
@@ -99,6 +122,10 @@ pub(crate) struct Nodes {
     tree: Tree,
     /// Operations that place folders, but have not come to the [`Tree`] yet.
     folder_ops: Vec<OpNo>,
+    /// Operations that are in the [`Tree`], but at a wrong place.
+    late: Late,
+    /// Moves of folders that are in the [`Tree`], but not in `renames`.
+    moves_again: Vec<OpNo>,
     renames: Renames,
     /// Versions of entries that do not act yet, each with an entry whose `Delete` closes it.
     early_deletions: BTreeSet<(OpNo, EntryNo)>,
@@ -148,12 +175,125 @@ impl Nodes {
         self.nodes.entry(id).or_default()
     }
 
+    /// Forgets what the operations said about these nodes. Those that still act have to be
+    /// [added again](Self::add_again), with the names in them.
+    ///
+    /// Nothing is said here about places of folders. If an operation on a folder does not act any
+    /// more, it also has to be [taken back](Self::take_back).
+    pub(crate) fn forget(
+        &mut self,
+        logs: &Logs,
+        ids: &BTreeSet<NodeId>,
+        changed: &mut BTreeSet<NodeId>,
+    ) {
+        for id in ids {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            changed.insert(*id);
+            // The rest says how the node is shown now, and `settle` needs to know that.
+            node.is_known = false;
+            node.versions.clear();
+            node.pins.clear();
+            node.closed.clear();
+            if node.created.take().is_some() {
+                changed.extend(self.children(*id));
+            }
+            if id.kind() != Some(NodeKind::Dir) {
+                self.put(*id, None);
+            }
+        }
+        self.early_deletions.retain(|(version, _)| {
+            let node = logs.op(*version).and_then(node_of);
+            node.is_none_or(|node| !ids.contains(&node))
+        });
+        self.renames.forget_nodes(ids);
+    }
+
+    /// Takes back an operation on a folder that does not act any more. It has to be added before.
+    pub(crate) fn take_back(&mut self, order: Order) {
+        self.late.gone.push(order);
+    }
+
+    /// Changes the places that operations have in the order. All of them have to be added before.
+    /// `reordered` are those of entries with another logical time, each with its old place, and
+    /// `known` are all entries whose operations are here.
+    ///
+    /// Which versions and pins are there does not depend on the order, and neither does what a
+    /// deletion had seen.
+    pub(crate) fn reorder(
+        &mut self,
+        logs: &Logs,
+        reordered: impl IntoIterator<Item = (OpNo, Order)>,
+        known: &[EntryNo],
+        changed: &mut BTreeSet<NodeId>,
+    ) {
+        let mut placed = BTreeSet::new();
+        for (no, old) in reordered {
+            let Some(Op::Create { node, .. } | Op::Put { node, .. } | Op::Move { node, .. }) =
+                logs.op(no)
+            else {
+                continue;
+            };
+            changed.insert(*node);
+            if matches!(logs.op(no), Some(Op::Put { .. })) {
+                continue;
+            }
+            placed.insert(*node);
+            if node.kind() == Some(NodeKind::Dir) {
+                self.late.reordered.push((old, logs.order(no)));
+            }
+        }
+        if placed.is_empty() {
+            return;
+        }
+        // The operations that were chosen until now are among these too.
+        for (no, op) in known.iter().flat_map(|entry| logs.ops(*entry)) {
+            let (Op::Create { node, parent, .. } | Op::Move { node, parent, .. }) = op else {
+                continue;
+            };
+            if !placed.contains(node) {
+                continue;
+            }
+            if matches!(op, Op::Create { .. }) {
+                self.add_create(logs, *node, no);
+            }
+            if node.kind() != Some(NodeKind::Dir) {
+                let parent = *parent;
+                self.place_file(logs, *node, Place { by: no, parent });
+            }
+        }
+    }
+
     /// Adds an operation without the names of versions and pins in it.
     pub(crate) fn add(&mut self, logs: &Logs, no: OpNo, op: &Op, changed: &mut BTreeSet<NodeId>) {
+        self.add_op(logs, no, op, true, changed);
+    }
+
+    /// The same for an operation that acted before, after its node was [forgotten](Self::forget).
+    pub(crate) fn add_again(
+        &mut self,
+        logs: &Logs,
+        no: OpNo,
+        op: &Op,
+        changed: &mut BTreeSet<NodeId>,
+    ) {
+        self.add_op(logs, no, op, false, changed);
+    }
+
+    fn add_op(
+        &mut self,
+        logs: &Logs,
+        no: OpNo,
+        op: &Op,
+        is_new: bool,
+        changed: &mut BTreeSet<NodeId>,
+    ) {
         let (Op::Create { node, .. } | Op::Put { node, .. } | Op::Move { node, .. }) = op else {
             return;
         };
         let id = *node;
+        let is_dir = id.kind() == Some(NodeKind::Dir);
         changed.insert(id);
         let node = self.node(id);
         node.is_known = true;
@@ -166,33 +306,40 @@ impl Nodes {
         }
         let parent = match op {
             Op::Create { parent, .. } => {
-                self.add_create(logs, id, no, changed);
+                if self.add_create(logs, id, no) {
+                    // Until now, the nodes in this folder were shown as if they had no parent.
+                    changed.extend(self.children(id));
+                }
                 *parent
             }
             Op::Move { parent, .. } => {
-                // If it turns out that the move is skipped, this is taken back.
-                self.renames.add(logs, id, no);
+                if is_dir && !is_new {
+                    self.moves_again.push(no);
+                } else {
+                    // If it turns out that the move is skipped, this is taken back.
+                    self.renames.add(logs, id, no);
+                }
                 *parent
             }
             _ => return,
         };
-        if id.kind() == Some(NodeKind::Dir) {
-            self.folder_ops.push(no);
+        if is_dir {
+            if is_new {
+                self.folder_ops.push(no);
+            }
         } else {
             self.place_file(logs, id, Place { by: no, parent });
         }
     }
 
-    fn add_create(&mut self, logs: &Logs, id: NodeId, no: OpNo, changed: &mut BTreeSet<NodeId>) {
+    /// `true` if this is the first one.
+    fn add_create(&mut self, logs: &Logs, id: NodeId, no: OpNo) -> bool {
         let node = self.node(id);
         let smallest = node.created;
         if smallest.is_none_or(|smallest| logs.order(no) < logs.order(smallest)) {
             node.created = Some(no);
         }
-        if smallest.is_none() {
-            // Until now, the nodes in this folder were shown as if they had no parent.
-            changed.extend(self.children(id));
-        }
+        smallest.is_none()
     }
 
     /// The deletions that had named this version before its entry acted.
@@ -239,7 +386,8 @@ impl Nodes {
     /// because of that.
     fn place_folders(&mut self, logs: &Logs, changed: &mut BTreeSet<NodeId>) {
         let ops = std::mem::take(&mut self.folder_ops);
-        let Moved { places, skipped } = self.tree.insert(logs, ops);
+        let late = std::mem::take(&mut self.late);
+        let Moved { places, skipped } = self.tree.change(logs, late, ops);
         for (id, place) in places {
             self.put(id, place.map(|(by, parent)| Place { by, parent }));
             changed.insert(id);
@@ -252,6 +400,13 @@ impl Nodes {
             if is_skipped {
                 self.renames.remove(logs, *node, no);
             } else {
+                self.renames.add(logs, *node, no);
+            }
+        }
+        for no in std::mem::take(&mut self.moves_again) {
+            if let Some(Op::Move { node, .. }) = logs.op(no)
+                && !self.tree.is_skipped(logs.order(no))
+            {
                 self.renames.add(logs, *node, no);
             }
         }

@@ -1,26 +1,30 @@
 //! The state of a folder, kept up to date as entries arrive.
 
+mod answers;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use wire::{ChunkRef, DeviceId, EntryRef, Hash32, LogHead, Manifest, NodeId, Op, VersionId};
+use wire::{
+    ChunkRef, DeviceId, EntryRef, Hash32, LogHead, Manifest, NodeId, NodeKind, Op, VersionId,
+};
 
-use crate::input::{Entry, LogId};
-use crate::log::{Arrival, EntryNo, Logs, OpNo};
+use crate::input::{Cut, Entry, LogId};
+use crate::log::{Arrival, EntryNo, Logs, OpNo, deletes};
+use crate::lost;
 use crate::snapshot::{
     FileVersion, LogView, Misplaced, NodeView, Notice, OpId, Order, Snapshot, VersionView,
 };
-use crate::versions::{Node, Nodes};
+use crate::versions::{Node, Nodes, node_of};
+use crate::vouch::Applied;
 
 /// A folder as this device knows it.
 ///
 /// Entries can arrive in any order. Those that have to wait are kept until they can act.
 #[derive(Debug, Clone)]
 pub struct FolderState {
-    #[expect(dead_code, reason = "matters only once devices can be removed")]
     own: DeviceId,
-    #[expect(dead_code, reason = "matters only once devices can be removed")]
-    applied: BTreeSet<LogHead>,
+    applied: Applied,
     logs: Logs,
     nodes: Nodes,
     /// Names of versions and pins in entries that cannot be read yet or have not arrived, each
@@ -38,14 +42,16 @@ pub struct FolderState {
 /// every entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changed {
-    /// Entries that act now. Every entry comes after those that it follows.
+    /// Entries that act now, in the [order](crate::snapshot::Order) that decides which operation wins:
+    /// if two of them rename a file, the later one gives the name. So every entry comes after those
+    /// that it follows.
     pub applied: Vec<LogHead>,
-    /// Entries that do not act any more. A new entry never causes this.
+    /// Entries that do not act any more. Only the removal of a device causes this.
     pub dropped: Vec<LogHead>,
     /// Entries that turned out to be in a wrong place.
     pub rejected: Vec<LogHead>,
-    /// All nodes with another [`NodeView`], other pins or other messages. A message about a skipped
-    /// `Move` belongs to the node that it would have moved.
+    /// All nodes with another [`NodeView`], other pins or other messages. A message about an operation
+    /// belongs to the node that the operation names.
     ///
     /// If a node is here, the [names](FolderState::list) of others can change too: of those in its
     /// folder, and after a move of those in the folder where it was before. They are not here for
@@ -58,17 +64,30 @@ pub struct Changed {
 impl FolderState {
     /// The state without any entries.
     ///
-    /// `own` is this device. `applied` are the last entries of all branches that it had applied
-    /// before the program was started again. Neither changes the [snapshot](Self::snapshot).
-    pub fn new(own: DeviceId, applied: BTreeSet<LogHead>) -> Self {
-        Self {
+    /// `own` is this device. `applied` are the last entries of all branches that it had
+    /// [applied](Self::applied) before the program was started again. Neither changes the
+    /// [snapshot](Self::snapshot).
+    ///
+    /// `cuts` are all cuts that this device knows, in any order. If one of them came after the
+    /// entries, some entries that it had stopped would act until then. The device would take them for
+    /// applied and [vouch](Self::to_vouch) for them, also for those of a thief.
+    pub fn new(
+        own: DeviceId,
+        applied: BTreeSet<LogHead>,
+        cuts: impl IntoIterator<Item = Cut>,
+    ) -> Self {
+        let mut state = Self {
             own,
-            applied,
+            applied: Applied::new(applied),
             logs: Logs::default(),
             nodes: Nodes::default(),
             unknown: BTreeSet::new(),
             homeless: BTreeSet::new(),
+        };
+        for cut in cuts {
+            state.cut(cut);
         }
+        state
     }
 
     /// Takes entries, whatever arrived before them.
@@ -79,6 +98,18 @@ impl FolderState {
     /// names. And if a call brings old operations on folders, all later ones are carried out
     /// again, once for the whole call.
     ///
+    /// A thief can name an entry that nobody has, with a huge number. Everything that is written after
+    /// it has to come after all entries of the named log. So as long as the name is here, every call
+    /// with a new entry of that log can move the whole folder in the [order](crate::snapshot::Order),
+    /// however small the entry is. For 100,000 files this takes about 0.1 seconds on a laptop, for
+    /// 500,000 about 0.6 seconds, and with 60,000 such names up to 2.5 seconds. One call does this
+    /// once, whatever the number of entries in it. The caller has to collect entries, and to limit how
+    /// often it makes a call for one device.
+    ///
+    /// If another device sends entries and cuts together, pass the [cuts](Self::cut) first. Otherwise
+    /// entries that a cut stops would act until then, and this device would have to
+    /// [vouch](Self::to_vouch) for them.
+    ///
     /// An entry that is here already changes nothing, unless more is known about its
     /// [`content`](Entry::content) now. An entry in a wrong place may be noticed only when the
     /// one before it arrives.
@@ -87,9 +118,61 @@ impl FolderState {
         for entry in entries {
             self.logs.insert(entry, &mut arrival);
         }
+        self.update(arrival)
+    }
+
+    /// Takes a record that says where logs end. One that is here already changes nothing.
+    ///
+    /// What has acted until now was applied, and this device [vouches](Self::to_vouch) for it. So pass a
+    /// cut before the entries that arrive together with it, and pass those that are known when the
+    /// program starts to [`new`](Self::new).
+    ///
+    /// If entries stop acting, this takes about as long as it took when all entries arrived.
+    pub fn cut(&mut self, cut: Cut) -> Changed {
+        let mut arrival = Arrival::default();
+        self.logs.cut(cut, &mut arrival);
+        self.update(arrival)
+    }
+
+    /// The last entry of every branch that this device has ever applied, whether it still acts or
+    /// not. The caller has to keep this, and pass it to [`new`](Self::new) when the program starts
+    /// again.
+    pub fn applied(&self) -> &BTreeSet<LogHead> {
+        self.applied.ends()
+    }
+
+    /// The entries that this device has to vouch for: entries of removed devices that it has applied
+    /// and that do not act any more, whatever the reason. Only the last one of each branch is here.
+    /// Empty as long as no device is removed, and if this device is removed itself.
+    ///
+    /// To vouch for them, the caller writes entries with [`deps_for`](Self::deps_for) until this is
+    /// empty. Only then it changes files on the disk. It can wait with this while
+    /// [`missing_ends`](LogView::missing_ends) of a removed device is not empty. If its own log
+    /// [cannot go on](Self::can_continue), it begins a new one.
+    ///
+    /// The caller has to look at this after every change and every start: a vouching that is written
+    /// already can get lost, or its device can be removed.
+    pub fn to_vouch(&self) -> BTreeSet<LogHead> {
+        let names = self.logs.to_vouch(self.own, self.applied.ends());
+        names.into_iter().collect()
+    }
+
+    /// Brings the nodes up to date.
+    fn update(&mut self, mut arrival: Arrival) -> Changed {
+        self.logs.finish(&mut arrival);
+        self.applied.update(&self.logs, &arrival);
         let mut nodes = BTreeSet::new();
         for refused in &arrival.rejected {
             self.take_names_of(refused.hash);
+        }
+        let Arrival {
+            dropped,
+            retimed,
+            switched,
+            ..
+        } = &arrival;
+        if !dropped.is_empty() || !retimed.is_empty() || !switched.is_empty() {
+            self.change_old(&arrival, &mut nodes);
         }
         for entry in arrival.opened {
             let hash = self.logs.head(entry).hash;
@@ -99,7 +182,16 @@ impl FolderState {
             }
         }
         for entry in &arrival.applied {
-            self.apply(*entry, &mut nodes);
+            for (no, op) in self.logs.ops(*entry) {
+                self.nodes.add(&self.logs, no, op, &mut nodes);
+                add_names(
+                    &self.logs,
+                    &mut self.nodes,
+                    &mut self.unknown,
+                    (no, op),
+                    &mut nodes,
+                );
+            }
         }
         self.nodes.settle(&self.logs, &mut nodes);
         for id in &nodes {
@@ -109,13 +201,77 @@ impl FolderState {
                 self.homeless.remove(id);
             }
         }
-        let applied = arrival.applied.iter();
+        // The nodes take the entries as if they had come one by one. So nothing is named only because
+        // an entry was undone by another one that began to act before it.
+        let mut applied = arrival.applied;
+        applied.sort_unstable_by_key(|entry| {
+            let first = OpNo {
+                entry: *entry,
+                op: 0,
+            };
+            self.logs.order(first)
+        });
+        let heads = |entries: &[EntryNo]| entries.iter().map(|no| self.logs.head(*no)).collect();
+        let dropped: Vec<EntryNo> = arrival.dropped.iter().map(|(no, _)| *no).collect();
         Changed {
-            applied: applied.map(|entry| self.logs.head(*entry)).collect(),
-            dropped: vec![],
+            applied: heads(&applied),
+            dropped: heads(&dropped),
             rejected: arrival.rejected,
             nodes,
             logs: arrival.logs,
+        }
+    }
+
+    /// Brings the operations up to date that are here already.
+    fn change_old(&mut self, arrival: &Arrival, changed: &mut BTreeSet<NodeId>) {
+        let new: BTreeSet<EntryNo> = arrival.applied.iter().copied().collect();
+        let known = self.logs.acting_entries().filter(|no| !new.contains(no));
+        let known: Vec<EntryNo> = known.collect();
+        if !arrival.dropped.is_empty() || !arrival.switched.is_empty() {
+            self.take_back(arrival, &known, changed);
+        }
+        let logs = &self.logs;
+        let reordered = arrival.retimed.iter().flat_map(|(entry, time)| {
+            let ops = logs.ops(*entry);
+            ops.map(|(no, _)| (no, logs.order_at(no, *time)))
+        });
+        self.nodes.reorder(logs, reordered, &known, changed);
+    }
+
+    /// Takes back what entries did that do not act any more, or that can delete something only now or
+    /// not any more. For the nodes in their operations, everything is computed once more from the
+    /// `known` entries.
+    fn take_back(&mut self, arrival: &Arrival, known: &[EntryNo], changed: &mut BTreeSet<NodeId>) {
+        let dropped = arrival.dropped.iter().map(|(no, _)| *no);
+        let entries: BTreeSet<EntryNo> = dropped.chain(arrival.switched.iter().copied()).collect();
+        self.unknown.retain(|(_, by)| !entries.contains(&by.entry));
+        let switched = arrival.switched.iter().flat_map(|no| self.logs.ops(*no));
+        let mut ids: BTreeSet<NodeId> = switched.filter_map(|(_, op)| node_of(op)).collect();
+        for (entry, time) in &arrival.dropped {
+            for (no, op) in self.logs.ops(*entry) {
+                let Some(id) = node_of(op) else {
+                    continue;
+                };
+                ids.insert(id);
+                if id.kind() == Some(NodeKind::Dir)
+                    && matches!(op, Op::Create { .. } | Op::Move { .. })
+                {
+                    self.nodes.take_back(self.logs.order_at(no, *time));
+                }
+            }
+        }
+        self.nodes.forget(&self.logs, &ids, changed);
+        for (no, op) in known.iter().flat_map(|entry| self.logs.ops(*entry)) {
+            if node_of(op).is_some_and(|id| ids.contains(&id)) {
+                self.nodes.add_again(&self.logs, no, op, changed);
+                add_names(
+                    &self.logs,
+                    &mut self.nodes,
+                    &mut self.unknown,
+                    (no, op),
+                    changed,
+                );
+            }
         }
     }
 
@@ -132,31 +288,6 @@ impl FolderState {
         names
     }
 
-    /// Carries out the operations of an entry that has begun to act.
-    fn apply(&mut self, entry: EntryNo, changed: &mut BTreeSet<NodeId>) {
-        let Some(body) = self.logs.body(entry) else {
-            return;
-        };
-        for (op_no, op) in (0..).zip(&body.ops) {
-            let no = OpNo { entry, op: op_no };
-            self.nodes.add(&self.logs, no, op, changed);
-            for name in names(op) {
-                let target = match *name {
-                    VersionId::SameEntry { op } => OpNo { entry, op },
-                    VersionId::OtherEntry { hash, op } => match self.logs.readable(hash) {
-                        Some(entry) => OpNo { entry, op },
-                        None if self.logs.is_refused(hash) => continue,
-                        None => {
-                            self.unknown.insert((OpId { entry: hash, op }, no));
-                            continue;
-                        }
-                    },
-                };
-                self.nodes.add_name(&self.logs, no, target, changed);
-            }
-        }
-    }
-
     /// One log of the [snapshot](Self::snapshot).
     pub fn log(&self, log: LogId) -> Option<LogView> {
         self.logs.view(log)
@@ -170,6 +301,9 @@ impl FolderState {
     /// The entries to ask other devices for. They are not here, but another entry has them in
     /// `deps` or as the one before it.
     ///
+    /// The ends of all cuts are here too, and the entries of removed devices that somebody vouches for.
+    /// What an entry names that does not count is left out, because a thief can make up names.
+    ///
     /// Entries that are named only in `base`, `Pin` or `Unpin` are left out. Such a name is only a
     /// hash, so nobody knows the log and the number.
     pub fn missing(&self) -> Vec<LogHead> {
@@ -181,11 +315,16 @@ impl FolderState {
     ///
     /// There are never more than fit into an entry without operations. The rest comes once an
     /// entry with these is here.
+    ///
+    /// If this device has to [vouch](Self::to_vouch) for entries, they are here too, before all others.
+    /// No other entry is here that does not act, because this device would vouch for it.
     pub fn deps_for(&self, log: LogId) -> Vec<LogHead> {
-        self.logs.deps_for(log)
+        let vouch = self.logs.to_vouch(self.own, self.applied.ends());
+        self.logs.deps_for(log, vouch)
     }
 
-    /// `false` if the log has a fork or has stopped. Then its device has to begin a new log.
+    /// `false` if the log has a fork or has stopped, and if there is a cut of it, even when its ends
+    /// have not arrived. Then its device has to begin a new log.
     ///
     /// This looks only at entries that are here. After this device was restored from a copy, others
     /// can have more entries of its log, and the next one would make a fork. So before writing, the
@@ -229,6 +368,9 @@ impl FolderState {
         snapshot
             .notices
             .extend(unseen.map(Notice::RenamedAndDeleted));
+        snapshot.notices.extend(self.unconfirmed());
+        let lost = lost::chains(&self.logs).into_iter();
+        snapshot.notices.extend(lost.map(Notice::Recoverable));
         for (id, node) in self.nodes.iter() {
             let pins = node
                 .pins()
@@ -245,6 +387,44 @@ impl FolderState {
             }
         }
         snapshot
+    }
+
+    /// Every `Delete` and `Unpin` of a removed device about which the user has to decide.
+    fn unconfirmed(&self) -> impl Iterator<Item = Notice> {
+        let ops = self.logs.powerless().flat_map(|no| self.logs.ops(no));
+        ops.filter_map(|(no, op)| {
+            self.undecided(no, op).next()?;
+            let id = self.logs.id(no);
+            match op {
+                Op::Delete { .. } => Some(Notice::UnconfirmedDelete(id)),
+                Op::Unpin { .. } => Some(Notice::UnconfirmedUnpin(id)),
+                _ => None,
+            }
+        })
+    }
+
+    /// The versions that this `Delete` would close now, or the pins that this `Unpin` would cancel,
+    /// each with the version that is closed or pinned.
+    fn undecided(&self, no: OpNo, op: &Op) -> impl Iterator<Item = (OpNo, OpNo)> {
+        let node = node_of(op).and_then(|id| self.nodes.get(id));
+        let names = if deletes(op) { names(op) } else { &[] };
+        let is_unpin = matches!(op, Op::Unpin { .. });
+        names.iter().filter_map(move |name| {
+            let node = node?;
+            let target = match *name {
+                VersionId::SameEntry { op } => OpNo { op, ..no },
+                VersionId::OtherEntry { hash, op } => OpNo {
+                    entry: self.logs.readable(hash)?,
+                    op,
+                },
+            };
+            if is_unpin {
+                let version = node.pinned_by(target)?;
+                self.logs.acts(version.entry).then_some((target, version))
+            } else {
+                node.has_version(target).then_some((target, target))
+            }
+        })
     }
 
     fn view(&self, id: NodeId, node: &Node) -> Option<NodeView> {
@@ -342,6 +522,36 @@ impl FolderState {
     }
 }
 
+/// Adds the versions and pins that an operation names, if it has an effect. If the entry of a name
+/// cannot be read yet, it goes to `unknown`.
+fn add_names(
+    logs: &Logs,
+    nodes: &mut Nodes,
+    unknown: &mut BTreeSet<(OpId, OpNo)>,
+    (no, op): (OpNo, &Op),
+    changed: &mut BTreeSet<NodeId>,
+) {
+    if !logs.has_effect(no, op) {
+        // But the user has to know about it.
+        changed.extend(node_of(op));
+        return;
+    }
+    for name in names(op) {
+        let target = match *name {
+            VersionId::SameEntry { op } => OpNo { op, ..no },
+            VersionId::OtherEntry { hash, op } => match logs.readable(hash) {
+                Some(entry) => OpNo { entry, op },
+                None if logs.is_refused(hash) => continue,
+                None => {
+                    unknown.insert((OpId { entry: hash, op }, no));
+                    continue;
+                }
+            },
+        };
+        nodes.add_name(logs, no, target, changed);
+    }
+}
+
 /// The versions and pins that an operation names.
 fn names(op: &Op) -> &[VersionId] {
     match op {
@@ -381,10 +591,16 @@ fn exec_differs(versions: &[VersionView]) -> bool {
     let mut known: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
     let mut files = versions.iter().filter_map(|version| version.file.as_ref());
     files.any(|file| {
-        let mut manifest = Encoder::default();
-        manifest.manifest(&file.manifest);
-        *known.entry(manifest.0).or_insert(file.exec) != file.exec
+        let manifest = manifest_key(&file.manifest);
+        *known.entry(manifest).or_insert(file.exec) != file.exec
     })
+}
+
+/// Only equal contents have equal keys.
+fn manifest_key(manifest: &Manifest) -> Vec<u8> {
+    let mut key = Encoder::default();
+    key.manifest(manifest);
+    key.0
 }
 
 impl Snapshot {
@@ -586,7 +802,7 @@ mod tests {
             (state.unknown.len(), in_nodes.sum::<usize>())
         };
         let nothing = |no| delete(no, std::iter::empty());
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
 
         // Operations of the same entry, but on other nodes.
         let mut ops: Vec<Op> = (0..127).map(nothing).collect();
@@ -611,7 +827,7 @@ mod tests {
             pins: vec![same(1)],
         };
         let ops = vec![put(1), pin(1, same(0)), pin(2, same(0)), unpin];
-        let mut other = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut other = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         other.insert([entry(1, ops)]);
         assert_eq!(stored(&other), (0, 1));
         assert_eq!(other.nodes.iter().count(), 1);
@@ -652,7 +868,7 @@ mod tests {
             [&names, &first, &refused],
         ];
         for order in one_by_one {
-            let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+            let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
             let mut batch = state.clone();
             for entry in order {
                 state.insert([entry.clone()]);
@@ -666,6 +882,145 @@ mod tests {
                 assert_eq!(state.unknown.len(), 0);
             }
         }
+    }
+
+    /// Names in `Settle` that somebody has made up are never found. A new entry of their log is
+    /// another replacement for them, but only until its author has seen them.
+    #[test]
+    fn made_up_names_do_not_change_times_forever() {
+        const OWN: u8 = 1;
+        const THIEF: u8 = 2;
+        let name = |log: u8, seq: u64| {
+            let mut hash = [log; 32];
+            hash[..8].copy_from_slice(&seq.to_be_bytes());
+            LogHead {
+                entry: EntryRef {
+                    device: DeviceId([log; 32]),
+                    incarnation: 1,
+                    seq,
+                },
+                hash: Hash32(hash),
+            }
+        };
+        let write = |log, seq, deps, ops| {
+            let mut entry = entry(log, ops);
+            let LogHead { entry: at, hash } = name(log, seq);
+            (entry.at, entry.hash) = (at, hash);
+            if seq > 1 {
+                entry.prev_hash = name(log, seq - 1).hash;
+            }
+            if let Content::Opened(body) = &mut entry.content {
+                body.deps = deps;
+            }
+            entry
+        };
+        let mut state = FolderState::new(DeviceId([OWN; 32]), BTreeSet::new(), []);
+        let mut recounts = |entries: Vec<Entry>| {
+            let before = state.logs.recounts;
+            state.insert(entries);
+            state.logs.recounts - before
+        };
+
+        let own =
+            |seqs: std::ops::RangeInclusive<u64>| seqs.map(|seq| write(OWN, seq, vec![], vec![]));
+        assert_eq!(recounts(own(1..=5).collect()), 0);
+        let made_up = (1000..1100).map(|seq| Op::Settle {
+            last: name(OWN, seq),
+            count: 1,
+        });
+        // The entry with the names is the last one, so nothing depends on it yet.
+        assert_eq!(
+            recounts(vec![write(THIEF, 1, vec![], made_up.collect())]),
+            0
+        );
+        assert_eq!(recounts(own(6..=6).collect()), 1);
+        assert_eq!(recounts(own(7..=20).collect()), 1);
+
+        let seen = vec![name(THIEF, 1)];
+        assert_eq!(recounts(vec![write(OWN, 21, seen, vec![])]), 0);
+        for seq in 22..=50 {
+            assert_eq!(recounts(own(seq..=seq).collect()), 0);
+        }
+        // Another branch has not seen the names.
+        let mut fork = write(OWN, 21, vec![], vec![]);
+        fork.hash = Hash32([9; 32]);
+        assert_eq!(recounts(vec![fork]), 1);
+        assert_eq!(recounts(own(51..=51).collect()), 0);
+    }
+
+    /// The last entry before a number can be far back on its branch. It is not searched for one entry
+    /// at a time.
+    #[test]
+    fn long_branches_are_searched_in_large_steps() {
+        const LEN: u16 = 2000;
+        let hash = |seq: u16| {
+            let mut hash = [1; 32];
+            hash[..2].copy_from_slice(&seq.to_be_bytes());
+            Hash32(hash)
+        };
+        let own = |seq: u16| {
+            let mut entry = entry(1, vec![]);
+            entry.at.seq = seq.into();
+            entry.hash = hash(seq);
+            entry.prev_hash = if seq == 1 {
+                Hash32([0; 32])
+            } else {
+                hash(seq - 1)
+            };
+            entry
+        };
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
+        state.insert((1..=LEN).map(own));
+        for (log, seq) in (2..).zip([1, 2, 3, 500, 1000, LEN - 1, LEN, LEN + 1]) {
+            // Nobody has another entry with this number.
+            let last = LogHead {
+                entry: EntryRef {
+                    seq: seq.into(),
+                    ..own(1).at
+                },
+                hash: Hash32([0xee; 32]),
+            };
+            state.logs.steps.set(0);
+            state.insert([entry(log, vec![Op::Settle { last, count: 1 }])]);
+            let tips = state.log((DeviceId([log; 32]), 1)).unwrap().tips;
+            assert_eq!(tips.into_values().collect::<Vec<_>>(), [u64::from(seq)]);
+            // The length of the branch has 11 bits.
+            assert!(state.logs.steps.get() <= 3 * 11, "{seq}");
+        }
+    }
+
+    /// The name of an entry has its hash, so two entries cannot name each other. If they do anyway,
+    /// nothing goes wrong, and an entry still comes after the one before it.
+    #[test]
+    fn entries_that_name_each_other() {
+        let chain = |log: u8, other: u8| {
+            (1..=3).map(move |seq| {
+                let last = LogHead {
+                    entry: EntryRef {
+                        device: DeviceId([other; 32]),
+                        incarnation: 1,
+                        seq: 2,
+                    },
+                    hash: Hash32([other + 1; 32]),
+                };
+                let mut entry = entry(log, vec![put(seq.into()), Op::Settle { last, count: 1 }]);
+                entry.at.seq = seq.into();
+                entry.hash = Hash32([log + seq - 1; 32]);
+                let before = if seq == 1 { 0 } else { log + seq - 2 };
+                entry.prev_hash = Hash32([before; 32]);
+                entry
+            })
+        };
+        let entries: Vec<Entry> = chain(10, 20).chain(chain(20, 10)).collect();
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
+        let mut other = state.clone();
+        state.insert(entries.iter().rev().cloned());
+        for entry in entries {
+            other.insert([entry]);
+        }
+        assert_eq!(state.snapshot(), other.snapshot());
+        let time = |no| state.node(node(no)).unwrap().versions[1].order.time;
+        assert!(time(1) < time(2) && time(2) < time(3));
     }
 
     /// All operations of one entry come before those of another one, which is here already. If
@@ -686,7 +1041,7 @@ mod tests {
             };
             entry(log, (0..LEN).map(into).collect())
         };
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         state.insert([moves(2)]);
         let first = state.nodes.tree().steps();
         state.insert([moves(1)]);
@@ -751,7 +1106,7 @@ mod tests {
             history.write(1, Some(last), &[], vec![rename(1)])
         });
 
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         state.insert(history.0[..before].iter().cloned());
         state.logs.steps.set(0);
         for entry in &history.0[before..] {
@@ -857,7 +1212,7 @@ mod tests {
         ] {
             let (before, late) = renames_and_deletions(LEN, deletions);
             for at_once in [1, LEN] {
-                let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+                let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
                 state.insert(before.clone());
                 state.logs.steps.set(0);
                 for part in late.chunks(at_once) {
@@ -966,7 +1321,7 @@ mod tests {
         let end = history.0.len();
         history.write(LOGS + 4, None, &last, deletes);
 
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         let reported = |state: &FolderState| {
             let notices = state.snapshot().notices.into_iter();
             let is_unseen = |notice: &Notice| matches!(notice, Notice::RenamedAndDeleted(_));
@@ -1037,7 +1392,7 @@ mod tests {
         let end = history.0.len();
         history.write(5, None, &[first, second], vec![delete()]);
 
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         state.insert(history.0[..before].iter().cloned());
         let steps = steps_of_each(&mut state, &history.0[before..end]);
         let (first, others) = steps.split_at(steps.len() / ROUNDS);
@@ -1076,7 +1431,7 @@ mod tests {
             deleted = Some(history.write(1, deleted, &[puts], ops));
             renamed = Some(history.write(2, renamed, &[], vec![rename(1)]));
         }
-        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new());
+        let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), []);
         for entry in &history.0 {
             state.insert([entry.clone()]);
         }

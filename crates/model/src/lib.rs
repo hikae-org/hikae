@@ -5,18 +5,24 @@
 //! order they arrive. [`FolderState::list`] tells what to call the files and folders on a disk with
 //! certain [rules for names](NameRules).
 //!
-//! One part of the rules is still missing. There is no way yet to pass in [cuts](input::Cut), so
-//! the entries of all devices count, and no log is ever closed.
+//! After a [cut](input::Cut), some changes can be lost, and some deletions need the consent of the user.
+//! For the answers of the user to these [messages](snapshot::Notice), there are methods that give the
+//! operations that this device has to write, like [`FolderState::keep_deleted`]. There is none yet that
+//! writes lost changes again.
 
+mod cuts;
 pub mod input;
 mod log;
+mod lost;
 mod renames;
 mod seen;
 pub mod snapshot;
 mod state;
+mod time;
 mod tree;
 mod versions;
 mod view;
+mod vouch;
 
 pub use state::{Changed, FolderState};
 pub use view::{NameRules, Shown, Suffix};
