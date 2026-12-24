@@ -338,7 +338,8 @@
 //
 // LOST ENTRIES
 //
-// This part is a draft too. So far, only the reference model applies it.
+// This part is a draft too. So far, only the reference model applies it, and only the generator of
+// test histories writes changes again.
 //
 // An entry is lost if it can be read, but is not applied and will not be applied by itself any
 // more:
@@ -393,13 +394,15 @@
 // that the lost ones do not come back if the entries are applied after all:
 //
 // - The `base` of a Put names the lost versions too.
-// - If the author had several versions of a file, for example from two branches, there is a Put for
-//   each of them, from the oldest to the newest. None of these has another one in its `base`.
+// - If the author had several versions of a file at the same time, none of which had replaced
+//   another, for example from two branches, there is a Put for each of them, from the oldest to the
+//   newest. None of these Puts has another of them in its `base`. A pinned version that was already
+//   replaced is not one of them, see below.
 // - For a node that the lost entries create, there is a Create and a Move with the parent and
 //   name that it has now. For a directory, there is also a Delete of the lost Create operations.
 //   If the lost entries do not create the node, there is no Create.
-// - For a directory that the lost entries create and delete, there is a Create, and after it a
-//   Delete of the new and of the lost Create operations.
+// - For a directory that the lost entries create and delete, there is also a Create with a Move.
+//   After the Create, there is a Delete of the new and of the lost Create operations.
 // - For a node that the lost entries move, there is a Move, even if its place stays the same.
 // - If a node has no place because of a circle, the root counts as the parent that it has now.
 // - If a Pin keeps a version of the lost entries, there is a new Pin of the new version, and after
@@ -415,14 +418,15 @@
 // The first of the new entries already comes later in the order than everything that is written
 // again. For each entry that a later Settle of them names, it has a Settle with the same `last` and
 // a `count` of 0, unless it has another one with this `last`. The author of the lost entries also
-// adds one for the last entry of each of its earlier branches, if that entry is not applied: it is
-// damaged or missing, or it waits. Only its number and hash are needed. An entry with a wrong
-// number does not continue a branch, so the entry before it is the last one of a branch too. If
-// they do not fit, entries with nothing but these come first. The order passes on only through the
-// entry with the Settle: while it is missing and its log is closed, entries that name it can come
-// before the settled ones. If the author learns of such a branch only after it has written the
-// first of the new entries, it names it in the next one. Then the order holds only from there: an
-// old name can win, but the contents of both branches stay.
+// adds one for the last entry of each of its earlier branches, if that entry is not applied,
+// whatever the reason: it or an entry before it is damaged or missing, or it waits. Only its number
+// and hash are needed. An entry with a wrong number does not continue a branch, so the entry before
+// it is the last one of a branch too. If they do not fit, entries with nothing but these come
+// first. The order passes on only through the entry with the Settle: while it is missing and its
+// log is closed, entries that name it can come before the settled ones. If the author learns of
+// such a branch only after it has written the first of the new entries, it names it in the next
+// one. Then the order holds only from there: an old name can win, but the contents of both branches
+// stay.
 //
 // The Move operations follow the tree that the author has now from the top down: first a directory,
 // then what is in it. Otherwise a Move could be skipped because of a place that a later one
@@ -438,10 +442,10 @@
 // written again.
 //
 // A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
-// contents comes first, and the new Pin names this Put. The Put or Delete for the present state
-// comes after that and has the first Put in its `base`. Several such versions are written from the
-// oldest to the newest. If the contents are gone, the author does not settle this entry and leaves
-// it to the user.
+// contents comes first, and the new Pin names this Put. If there are several such versions, there
+// is one such Put for each, from the oldest to the newest. Each Put for a present version, or the
+// Delete, comes after all of them and has all of them in its `base`. If the contents are gone, the
+// author does not settle this entry and leaves it to the user.
 //
 // A Pin can also arrive after the changes were written again. Then nothing more is written: once
 // its entry is applied, the lost version has to be kept, see the message Pin. If somebody who has
@@ -626,9 +630,12 @@ message Ack {
 //
 // For this, it is enough that the entry with the Pin is applied and that no Unpin has cancelled
 // it. The entry of the version can be lost or settled, and the Pin can arrive later than that.
-// Still, cleaning up must not remove this entry or the chunks of the version. The usual time for
+// Still, cleaning up must not remove the entry of the version or its chunks. The usual time for
 // which versions are kept begins with the Unpin. Only the limit of space for entries of a removed
 // device still applies, see "Ends of logs" above.
+//
+// Until the entry of the version is applied, such a Pin is not in force in the state of the folder.
+// It only holds back cleaning up. This is a draft too: nothing is cleaned up yet.
 message Pin {
   bytes node = 1; // 16 bytes, required
   VersionId version = 2; // required
