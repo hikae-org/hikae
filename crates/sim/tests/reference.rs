@@ -218,7 +218,7 @@ fn recoverable(state: &Snapshot) -> BTreeSet<LogHead> {
 #[test]
 fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), 110);
+    assert_eq!(names.len(), 111);
     let names: Vec<&str> = names.into_iter().collect();
     scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
 }
@@ -734,6 +734,34 @@ mod corners_without_a_scenario {
         let head = head(&s, c1);
         assert_eq!(times(&state_of(&s))[&head], 4);
         assert_eq!(covered(&s.build(), head.hash), hashes(&s, &[a1, c1]));
+    }
+
+    /// B:2 stands in for no entry that Y:1 has made up, because it follows Y:1 through C:1 and B:1. So
+    /// B:2 is still later than X:1, which stands in for the missing X:2. The same with a made-up name
+    /// in `deps`: it does not make Y:1 wait, because the log of B is closed.
+    #[test]
+    fn entry_that_follows_does_not_stand_in() {
+        for in_deps in [false, true] {
+            let mut s = Story::default();
+            let missing = s.write(B, None, &[], vec![]);
+            s.set_number(missing, 9);
+            s.lose(missing);
+            let y1 = if in_deps {
+                s.write(Y, None, &[missing], vec![])
+            } else {
+                s.write(Y, None, &[], vec![settle(missing, 1)])
+            };
+            let c1 = s.write(C, None, &[y1], vec![]);
+            let b1 = s.write(B, None, &[c1], vec![]);
+            let x1 = s.write(X, None, &[y1, b1], vec![]);
+            let x2 = s.write(X, Some(x1), &[], vec![]);
+            let b2 = s.write(B, Some(b1), &[], vec![settle(x2, 1)]);
+            s.lose(x2);
+            s.cut_log(B, None);
+            let expected = [(y1, 1), (c1, 2), (x1, 4), (b2, 5)];
+            let expected = expected.map(|(step, time)| (head(&s, step), time));
+            assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
+        }
     }
 
     /// X has a fork. X:3a cannot act, and all entries of X with smaller numbers would stand in for

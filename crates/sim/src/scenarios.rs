@@ -12,7 +12,9 @@ use model::input::{Content, Cut, Entry, Input, LogId};
 use model::snapshot::{
     FileVersion, LogEnd, LogView, NodeView, Notice, OpId, Order, Snapshot, Stop, VersionView,
 };
-use wire::{ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId};
+use wire::{
+    ChunkRef, DeviceId, EntryRef, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
+};
 
 use crate::random::Random;
 use crate::story::{StepNo, Story, node_id, settle, version};
@@ -177,6 +179,9 @@ pub fn all() -> Vec<Scenario> {
         settle_of_a_removed_device_orders_too(),
         settle_orders_without_its_last_entry(),
         settle_orders_after_its_last_entry(),
+        made_up_name_does_not_undo_later_order(),
+        made_up_name_does_nothing_without_the_last_entry(),
+        made_up_name_undoes_the_order_of_an_unseen_entry(),
     ]
 }
 
@@ -3205,4 +3210,62 @@ fn settle_orders_after_its_last_entry() -> Scenario {
     let (s, steps) = two_renames_written_again();
     let [_, _, _, x3, _] = steps;
     after_two_renames(&s, steps, x3, 5)
+}
+
+/// Y:1 settles an entry of C that does not exist. X has seen Y:1. Its X:3 never acts, and C:1
+/// settles it. `seen` has what C has seen, given A:1 and Y:1.
+fn made_up_name(seen: impl Fn(StepNo, StepNo) -> Vec<StepNo>) -> (Story, [StepNo; 5]) {
+    let (mut s, a1) = start();
+    let last = LogHead {
+        entry: EntryRef {
+            device: C.0,
+            incarnation: C.1,
+            seq: 9,
+        },
+        hash: Hash32([1; 32]),
+    };
+    let y1 = s.write(Y, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+    let x1 = s.write(X, None, &[a1, y1], vec![rename(F, ROOT, "b.txt")]);
+    let x2 = s.unreadable(X, Some(x1), Content::Damaged);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "y.txt")]);
+    s.cut_log(X, Some(x1));
+    let again = vec![rename(F, ROOT, "c.txt"), settle(x3, 1)];
+    let c1 = s.write(C, None, &seen(a1, y1), again);
+    (s, [a1, y1, x1, x3, c1])
+}
+
+fn after_made_up_name(
+    s: &Story,
+    [a1, y1, x1, _, c1]: [StepNo; 5],
+    time: u64,
+    name: &str,
+) -> Scenario {
+    let mut e = Expected::new(s, &[(a1, 1), (y1, 2), (x1, 3), (c1, time)]);
+    e.log(A, &[a1]);
+    e.log(C, &[c1]);
+    e.closed(X, &[x1]);
+    e.log(Y, &[y1]);
+    e.file(F, (a1, 0), name, &[(a1, 1)]);
+    e.done("made_up_name_does_not_undo_later_order")
+}
+
+/// C has seen Y:1, so C:1 cannot stand in for the made-up entry. X:1 stands in for X:3.
+fn made_up_name_does_not_undo_later_order() -> Scenario {
+    let (s, steps) = made_up_name(|a1, y1| vec![a1, y1]);
+    after_made_up_name(&s, steps, 4, "c.txt")
+}
+
+/// It does not matter that X:3 is missing.
+fn made_up_name_does_nothing_without_the_last_entry() -> Scenario {
+    let (mut s, steps) = made_up_name(|a1, y1| vec![a1, y1]);
+    let [_, _, _, x3, _] = steps;
+    s.lose(x3);
+    after_made_up_name(&s, steps, 4, "c.txt")
+}
+
+/// This is as far as the rule goes. C had not seen Y:1, so C:1 stands in for the made-up entry, and
+/// X:1 for X:3. X:1 follows Y:1, so this is a circle, and neither does.
+fn made_up_name_undoes_the_order_of_an_unseen_entry() -> Scenario {
+    let (s, steps) = made_up_name(|a1, _| vec![a1]);
+    after_made_up_name(&s, steps, 2, "b.txt")
 }

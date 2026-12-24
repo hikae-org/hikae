@@ -32,7 +32,14 @@ pub(crate) fn times(logs: &Logs) -> BTreeMap<Hash32, u64> {
         }
     }
 
-    // A replacement is left out if it leads back to the entry itself through any links, those of
+    // First, an entry is no replacement for a name in an entry that it follows, nor for one in
+    // itself. This looks only at the real links. Otherwise a made-up name could close a circle with
+    // everything that comes after it.
+    for (hash, targets) in &mut replaced {
+        targets.retain(|target| !leads_to(&real, *target, *hash));
+    }
+
+    // Then a replacement is left out if it leads back to the entry itself through any links, those of
     // other replacements too. All such replacements are found first and left out together.
     let all = union(&real, &replaced);
     let mut kept = replaced;

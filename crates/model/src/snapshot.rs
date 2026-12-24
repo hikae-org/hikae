@@ -55,14 +55,18 @@ pub struct Order {
     /// follows, and 1 if there are none. It follows the entry before it, those in its `deps`, and
     /// the `last` entry of each [`Settle`](wire::Op::Settle) in it, whether its device was removed
     /// or not. If a named entry does not act or is not here, the acting entries of its log with
-    /// smaller numbers stand in.
+    /// smaller numbers stand in, except this entry itself and those that follow it by real names.
+    /// It makes no difference which entries that do not act are here.
     ///
     /// So an acting entry has a larger time than all acting entries that its author had seen. There
     /// is one exception: the entries that stand in for others would make a circle together with real
     /// names. Those are left out, and an older name or place can win. For this, some entries must not
     /// act here, because they are missing, cannot be read or do not count, and there has to be a fork
-    /// or a made-up name. Once the entries that did not act do, the order is right. This does not
-    /// change which versions are closed.
+    /// or a made-up name. Without a fork, a made-up name does this only if another entry of the
+    /// circle needs one to stand in, and its author had not seen the entry with the made-up name.
+    ///
+    /// The order is right once the entries that were really named act. A new name for the node helps
+    /// too. None of this changes which versions are closed.
     pub time: u64,
     pub at: EntryRef,
     /// Decides between two branches of one log.
