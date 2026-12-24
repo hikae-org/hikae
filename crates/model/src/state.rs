@@ -46,6 +46,10 @@ pub struct Changed {
     pub rejected: Vec<LogHead>,
     /// All nodes with another [`NodeView`], other pins or other messages. A message about a skipped
     /// `Move` belongs to the node that it would have moved.
+    ///
+    /// If a node is here, the [names](FolderState::list) of others can change too: of those in its
+    /// folder, and after a move of those in the folder where it was before. They are not here for
+    /// that.
     pub nodes: BTreeSet<NodeId>,
     /// All logs with another [`LogView`] or other messages.
     pub logs: BTreeSet<LogId>,

@@ -8,7 +8,7 @@ use hikae_sim::scenarios;
 use hikae_sim::story::{StepNo, Story, version};
 use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{LogView, Misplaced, NodeView, Notice, OpId, Order, Snapshot, Stop};
-use model::{Changed, FolderState};
+use model::{Changed, FolderState, NameRules};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
@@ -167,6 +167,12 @@ fn place(state: &FolderState, id: NodeId) -> Option<(NodeId, String)> {
     node(state, id).place
 }
 
+/// The names on a disk in one folder.
+fn names_in(state: &FolderState, dir: &[NodeId]) -> Vec<String> {
+    let shown = state.list(dir, &NameRules::LINUX, &|_| "device".to_owned());
+    shown.into_iter().map(|shown| shown.name).collect()
+}
+
 fn at(parent: NodeId, name: &str) -> Option<(NodeId, String)> {
     Some((parent, name.to_owned()))
 }
@@ -213,6 +219,7 @@ fn scenarios_without_moves_and_cuts() {
         "branch_stays_in_its_log",
         "every_create_of_a_folder_is_a_version",
         "smallest_create_in_a_circle_gives_no_place",
+        "settle_leaves_the_stop",
     ]);
 }
 
@@ -229,7 +236,35 @@ fn scenarios_with_moves() {
         "node_without_a_create_keeps_its_folder",
         "folder_without_a_create_is_not_a_parent",
         "circle_through_a_folder_without_create_is_skipped",
+        "renamed_folder_lives_again",
     ]);
+}
+
+/// The names on a disk in the scenarios where a `Move` places something that nothing creates.
+#[test]
+fn moved_nodes_without_a_create_are_listed() {
+    let state = |name: &str| {
+        let scenarios = scenarios::all().into_iter();
+        let mut scenarios = scenarios.filter(|scenario| scenario.name == name);
+        let story = scenarios.next().expect("there is such a scenario").story;
+        assert!(scenarios.next().is_none());
+        state_of(&story)
+    };
+    // The scenarios have a file `a.txt` in the root.
+    let state_with_a_name = state("node_without_create_is_reported");
+    let names = names_in(&state_with_a_name, &[ROOT]);
+    assert_eq!(names, ["a.txt", "f3f3f3f3", "g.txt"]);
+
+    let state_in_a_folder = state("node_without_a_create_keeps_its_folder");
+    let names = names_in(&state_in_a_folder, &[ROOT]);
+    assert_eq!(names, ["a.txt", "d"]);
+    assert_eq!(names_in(&state_in_a_folder, &[D]), ["g.txt"]);
+
+    // Nothing creates the folder, so everything in it is in the root.
+    let state_without_a_folder = state("folder_without_a_create_is_not_a_parent");
+    let names = names_in(&state_without_a_folder, &[ROOT]);
+    assert_eq!(names, ["a.txt", "g.~f2f2f2f2.txt", "h.~f3f3f3f3.txt"]);
+    assert_eq!(names_in(&state_without_a_folder, &[P]), [""; 0]);
 }
 
 // Random histories
@@ -2727,6 +2762,115 @@ fn move_shows_and_hides_folders() {
     assert_eq!(changed, BTreeSet::from([E, P, F]));
     assert_eq!(shown, [false, false, false, true]);
     assert_eq!(inside, [vec![], vec![P], vec![]]);
+}
+
+/// F and G want the same name in D, and F was there first. Then F moves to E, where another node
+/// has this name already, but was created later.
+#[test]
+fn move_changes_the_names_in_both_folders() {
+    let mut story = Story::default();
+    let ops = vec![
+        rename(D, ROOT, "d"),
+        create(D, ROOT),
+        rename(E, ROOT, "e"),
+        create(E, ROOT),
+        create(F, D),
+        put(F, &[], 1),
+        create(G, D),
+        put(G, &[], 2),
+        create(L, E),
+        put(L, &[], 3),
+    ];
+    let a1 = story.write(A, None, &[], ops);
+    let b1 = story.write(B, None, &[a1], vec![rename(F, E, "name")]);
+    let b2 = story.write(B, Some(b1), &[], vec![rename(F, E, "other")]);
+    let b3 = story.write(B, Some(b2), &[], vec![rename(F, D, "name")]);
+
+    let mut state = deliver([entry(&story, a1)]);
+    let in_d = ["name", "name.~f2f2f2f2"];
+    assert_eq!(names_in(&state, &[ROOT]), ["d", "e"]);
+    assert_eq!(names_in(&state, &[D]), in_d);
+    assert_eq!(names_in(&state, &[E]), ["name"]);
+    let moves: [(_, &[&str], &[&str]); 3] = [
+        (b1, &["name"], &["name", "name.~f3f3f3f3"]),
+        (b2, &["name"], &["name", "other"]),
+        (b3, &in_d, &["name"]),
+    ];
+    for (step, in_d, in_e) in moves {
+        // The size of the folders does not matter: only F has to be read again.
+        let changed = state.insert([entry(&story, step)]);
+        assert_eq!(changed.nodes, BTreeSet::from([F]));
+        assert_eq!(names_in(&state, &[D]), in_d);
+        assert_eq!(names_in(&state, &[E]), in_e);
+    }
+}
+
+/// A move is skipped until an earlier one arrives, or works until then.
+#[test]
+fn names_follow_a_move_that_begins_or_ends_to_work() {
+    let names = |state: &FolderState| [ROOT, D, E].map(|dir| names_in(state, &[dir]));
+
+    // E lies in D, so D cannot move into it until E is out.
+    let mut story = Story::default();
+    let ops = vec![create(D, ROOT), rename(E, D, "e"), create(E, D)];
+    let a1 = story.write(A, None, &[], ops);
+    let b1 = story.write(B, None, &[a1], vec![rename(E, ROOT, "out")]);
+    let c1 = story.write(C, None, &[a1], vec![rename(D, E, "d")]);
+    let mut state = deliver([entry(&story, a1), entry(&story, c1)]);
+    assert_eq!(names(&state), [vec!["name"], vec!["e"], vec![]]);
+    state.insert([entry(&story, b1)]);
+    assert_eq!(names(&state), [vec!["out"], vec![], vec!["d"]]);
+
+    // Both move into the other one, and the earlier move arrives last.
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, ROOT), create(E, ROOT)]);
+    let b1 = story.write(B, None, &[a1], vec![rename(D, E, "d")]);
+    let c1 = story.write(C, None, &[a1], vec![rename(E, D, "e")]);
+    let mut state = deliver([entry(&story, a1), entry(&story, c1)]);
+    assert_eq!(names(&state), [vec!["name"], vec!["e"], vec![]]);
+    state.insert([entry(&story, b1)]);
+    assert_eq!(names(&state), [vec!["name"], vec![], vec!["d"]]);
+    assert_eq!(place(&state, E), at(ROOT, "name"));
+}
+
+/// Nothing creates P at first, so what is moved there is shown in the root. The same is true for a
+/// folder whose `Create` would close a circle, until something moves it.
+#[test]
+fn nodes_without_a_parent_are_listed_in_the_root() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let a2 = story.write(A, Some(a1), &[], vec![rename(F, P, "f")]);
+    let b1 = story.write(B, None, &[a2], vec![rename(P, ROOT, "p")]);
+    let b2 = story.write(B, Some(b1), &[], vec![create(P, ROOT)]);
+    let mut state = new_state();
+    for (step, in_root, in_p) in [
+        (a1, "name", None),
+        (a2, "f.~f1f1f1f1", None),
+        (b1, "f.~f1f1f1f1", None),
+        (b2, "p", Some("f")),
+    ] {
+        state.insert([entry(&story, step)]);
+        assert_eq!(names_in(&state, &[ROOT]), [in_root]);
+        assert_eq!(names_in(&state, &[P]), Vec::from_iter(in_p));
+    }
+
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(D, E)]);
+    let b1 = story.write(B, None, &[], vec![rename(E, D, "e"), create(E, D)]);
+    let c1 = story.write(C, None, &[a1, b1], vec![rename(E, ROOT, "moved")]);
+    let mut state = deliver([entry(&story, a1), entry(&story, b1)]);
+    assert_eq!(notices(&state).len(), 2);
+    assert_eq!(names_in(&state, &[ROOT]), ["name.~d2d2d2d2"]);
+    assert_eq!(
+        [D, E].map(|id| names_in(&state, &[id])),
+        [vec![], vec!["name"]]
+    );
+    state.insert([entry(&story, c1)]);
+    assert_eq!(names_in(&state, &[ROOT]), ["moved"]);
+    assert_eq!(
+        [D, E].map(|id| names_in(&state, &[id])),
+        [vec![], vec!["name"]]
+    );
 }
 
 /// Delivers the entries in every order, and says whether the message is there.
