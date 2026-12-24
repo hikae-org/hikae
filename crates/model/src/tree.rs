@@ -70,6 +70,16 @@ impl Folder {
     }
 }
 
+/// Operations that are carried out already, but have to be taken back or have another place in the
+/// order now.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Late {
+    /// The operations of entries that do not act any more, where they were in the order.
+    pub(crate) gone: Vec<Order>,
+    /// Where an operation was, and where it is now.
+    pub(crate) reordered: Vec<(Order, Order)>,
+}
+
 /// What new operations have changed.
 #[derive(Debug, Default)]
 pub(crate) struct Moved {
@@ -90,13 +100,18 @@ struct Before {
 }
 
 impl Tree {
-    /// Adds operations on folders. Each `Create` or `Move` of an acting entry has to come here
-    /// once. However many there are, the later operations are undone only once.
-    pub(crate) fn insert(&mut self, logs: &Logs, ops: Vec<OpNo>) -> Moved {
+    /// Adds operations on folders, and changes others. Each `Create` or `Move` of an acting entry
+    /// has to come here once, and again whenever its place in the order changes. However many there
+    /// are, the later operations are undone only once.
+    ///
+    /// For those that are gone, the answer does not tell whether they were skipped.
+    pub(crate) fn change(&mut self, logs: &Logs, old: Late, ops: Vec<OpNo>) -> Moved {
         let mut ops: Vec<(Order, OpNo)> = ops.into_iter().map(|no| (logs.order(no), no)).collect();
         ops.sort_unstable();
         let mut before = Before::default();
         let mut late: Vec<(Order, Step)> = Vec::new();
+        let reordered = old.reordered.iter().flat_map(|(old, new)| [old, new]);
+        let first_old = old.gone.iter().chain(reordered).min().copied();
         for (order, op) in ops {
             let (id, parent, is_move) = match logs.op(op) {
                 Some(Op::Create { node, parent, .. }) => (*node, *parent, false),
@@ -114,7 +129,7 @@ impl Tree {
                 is_skipped: false,
             };
             // After the first late step, all others would be undone anyway.
-            if is_known || !late.is_empty() {
+            if is_known || !late.is_empty() || first_old.is_some() {
                 late.push((order, step));
             } else {
                 // No step names this folder, so for them it does not matter when it gets here.
@@ -122,12 +137,29 @@ impl Tree {
                 self.steps.insert(order, step);
             }
         }
-        if let Some(&(first, _)) = late.first() {
+        let first_late = late.first().map(|(order, _)| *order);
+        if let Some(first) = first_late.into_iter().chain(first_old).min() {
             self.undo_from(first, &mut before);
+            for order in &old.gone {
+                self.take_out(order);
+            }
+            // All of them go before the first one comes back: it can get the place of another one.
+            let reordered = old.reordered.iter();
+            let reordered = reordered.map(|(old, new)| (*new, self.take_out(old)));
+            let reordered: Vec<_> = reordered.collect();
+            let steps = reordered.into_iter();
+            late.extend(steps.filter_map(|(order, step)| Some((order, step?))));
             self.steps.extend(late);
             self.carry_out_from(first, &mut before);
         }
         self.compare(before)
+    }
+
+    /// Takes out a step that is undone.
+    fn take_out(&mut self, order: &Order) -> Option<Step> {
+        let step = self.steps.remove(order);
+        debug_assert!(step.is_some(), "no step has this place: {order:?}");
+        step
     }
 
     /// Undoes this step and all after it. They stay in [`steps`](Self::steps), where some can be
@@ -168,6 +200,10 @@ impl Tree {
     #[cfg(test)]
     pub(crate) fn steps(&self) -> usize {
         self.folders.forest.steps
+    }
+
+    pub(crate) fn is_skipped(&self, order: Order) -> bool {
+        self.steps.get(&order).is_some_and(|step| step.is_skipped)
     }
 
     /// Every `Move` that would have closed a circle.

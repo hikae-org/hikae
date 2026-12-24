@@ -142,6 +142,16 @@ impl Renames {
         }
     }
 
+    /// Forgets everything about these nodes. What still counts has to be added again.
+    pub(crate) fn forget_nodes(&mut self, ids: &BTreeSet<NodeId>) {
+        self.unseen.retain(|(id, ..)| !ids.contains(id));
+        self.compared.retain(|(id, ..), _| !ids.contains(id));
+        self.seen.retain(|(id, _), _| !ids.contains(id));
+        self.deletions.of_node.retain(|id, _| !ids.contains(id));
+        self.deletions.by_log.retain(|(id, ..)| !ids.contains(id));
+        self.changed.extend(ids);
+    }
+
     /// Has to be called when all renames and deletions of a call are here. `changed` gets every
     /// node that [`unseen`](Self::unseen) has now and did not have before, or the other way round.
     pub(crate) fn settle(&mut self, logs: &Logs, changed: &mut BTreeSet<NodeId>) {
@@ -264,7 +274,7 @@ impl Deletions {
         let all = (id, log, EntryNo::MIN)..=(id, log, EntryNo::MAX);
         let mut all = self.by_log.range(all).rev().map(|(.., by)| *by);
         let last = all.next();
-        let is_forked = last.is_some_and(|by| logs.is_forked(logs.head(by).entry.log()));
+        let is_forked = last.is_some_and(|by| logs.has_fork(logs.head(by).entry.log()));
         let others = all.take(if is_forked { usize::MAX } else { 0 });
         last.into_iter().chain(others)
     }

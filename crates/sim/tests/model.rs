@@ -5,9 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hikae_sim::scenarios;
-use hikae_sim::story::{StepNo, Story, version};
-use model::input::{Content, Entry, Input, LogId};
-use model::snapshot::{LogView, Misplaced, NodeView, Notice, OpId, Order, Snapshot, Stop};
+use hikae_sim::story::{StepNo, Story, settle, version};
+use model::input::{Content, Cut, Entry, Input, LogId};
+use model::snapshot::{LogEnd, LogView, Misplaced, NodeView, Notice, OpId, Order, Snapshot, Stop};
 use model::{Changed, FolderState, NameRules};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -21,6 +21,8 @@ const A: LogId = (DeviceId([0x0a; 32]), 1);
 const B: LogId = (DeviceId([0x0b; 32]), 1);
 const C: LogId = (DeviceId([0x0c; 32]), 1);
 const X: LogId = (DeviceId([0x0f; 32]), 1);
+/// Another device that is removed sometimes.
+const Y: LogId = (DeviceId([0x1f; 32]), 1);
 /// Another log of device X.
 const X_NEW: LogId = (DeviceId([0x0f; 32]), 2);
 
@@ -129,7 +131,7 @@ fn entries(story: &Story) -> Vec<Entry> {
 }
 
 fn new_state() -> FolderState {
-    FolderState::new(B.0, BTreeSet::new())
+    FolderState::new(B.0, BTreeSet::new(), [])
 }
 
 fn deliver(entries: impl IntoIterator<Item = Entry>) -> FolderState {
@@ -141,7 +143,23 @@ fn deliver(entries: impl IntoIterator<Item = Entry>) -> FolderState {
 }
 
 fn state_of(story: &Story) -> FolderState {
-    deliver(entries(story))
+    let mut state = new_state();
+    for input in story.build() {
+        give(&mut state, input);
+    }
+    state
+}
+
+/// Entries and cuts come the same way.
+fn give(state: &mut FolderState, input: Input) -> Changed {
+    match input {
+        Input::Entry(entry) => state.insert([entry]),
+        Input::Cut(cut) => state.cut(cut),
+    }
+}
+
+fn input(story: &Story, step: StepNo) -> Input {
+    story.numbered()[&step].clone()
 }
 
 fn log(state: &FolderState, log: LogId) -> LogView {
@@ -191,7 +209,6 @@ fn check_scenarios(names: &[&str]) {
     });
 }
 
-// `settle_leaves_the_stop` has no cuts, but the model does not order entries by `Settle` yet.
 #[test]
 fn scenarios_without_moves_and_cuts() {
     check_scenarios(&[
@@ -220,6 +237,7 @@ fn scenarios_without_moves_and_cuts() {
         "branch_stays_in_its_log",
         "every_create_of_a_folder_is_a_version",
         "smallest_create_in_a_circle_gives_no_place",
+        "settle_leaves_the_stop",
     ]);
 }
 
@@ -286,7 +304,7 @@ struct Choice {
 fn choices(len: usize) -> impl Strategy<Value = Vec<Choice>> {
     let any = 0..usize::MAX;
     let op = (
-        0..23u8,
+        0..24u8,
         any.clone(),
         any.clone(),
         prop::collection::vec(any.clone(), 0..4),
@@ -296,7 +314,7 @@ fn choices(len: usize) -> impl Strategy<Value = Vec<Choice>> {
         0..24u8,
         any.clone(),
         prop::collection::vec(any, 0..4),
-        prop::collection::vec(op, 0..6),
+        prop::collection::vec(op, 0..7),
         0..160u8,
     );
     let choice = choice.prop_map(|(log, prev, any, deps, ops, mistake)| Choice {
@@ -414,8 +432,24 @@ fn random_story(choices: &[Choice]) -> Story {
                     },
                     None => continue,
                 },
-                _ if base.is_empty() => continue,
-                _ => Op::Unpin { node, pins: base },
+                21 | 22 if base.is_empty() => continue,
+                21 | 22 => Op::Unpin { node, pins: base },
+                // Some names are made up, also in the log of the entry itself.
+                _ if number % 3 == 0 => Op::Settle {
+                    last: LogHead {
+                        entry: EntryRef {
+                            device: [A, B, X, X, log][other % 5].0,
+                            incarnation: [1, 1, 1, 2, log.1][other % 5],
+                            seq: (other % 9) as u64 + 1,
+                        },
+                        hash: Hash32([(other % 251) as u8; 32]),
+                    },
+                    count: 1,
+                },
+                _ => match pick(&steps, *number) {
+                    Some((last, _)) => settle(last, (number / 7 % 5) as u32),
+                    None => continue,
+                },
             };
             if !matches!(op, Op::Move { .. } | Op::Delete { .. } | Op::Unpin { .. }) {
                 named.entry(node).or_default().push((step, place));
@@ -539,6 +573,7 @@ proptest! {
                 prop_assert!(applied.insert(*head), "applied twice");
             }
             prop_assert_eq!(&acting(&state, &entries), &applied);
+            check_order(&changed, &state, &entries);
 
             // Whatever looks different is named.
             let after = state.snapshot();
@@ -569,7 +604,10 @@ proptest! {
             let after = state.snapshot();
             prop_assert_eq!(&after, &one_by_one.snapshot());
             prop_assert_eq!(state.missing(), one_by_one.missing());
-            prop_assert_eq!(&changed.applied, &expected.applied);
+            let [applied, expected_applied] = [&changed, &expected]
+                .map(|changed| changed.applied.iter().copied().collect::<BTreeSet<_>>());
+            prop_assert_eq!(applied, expected_applied);
+            check_order(&changed, &state, &entries);
             prop_assert_eq!(&changed.rejected, &expected.rejected);
             prop_assert!(changed.nodes.is_subset(&expected.nodes));
             prop_assert!(changed.logs.is_subset(&expected.logs));
@@ -819,35 +857,128 @@ fn check_unseen_renames(state: &FolderState, entries: &[Entry]) {
     }
 }
 
+/// Computes the logical times of the acting entries, in the slow way that the rules describe.
+fn logical_times(acting: &BTreeSet<LogHead>, entries: &[Entry]) -> BTreeMap<Hash32, u64> {
+    let mut real: BTreeMap<LogHead, BTreeSet<LogHead>> = BTreeMap::new();
+    let mut missing: Vec<(LogHead, LogHead)> = Vec::new();
+    for entry in entries.iter().filter(|e| acting.contains(&e.head())) {
+        let Content::Opened(body) = &entry.content else {
+            panic!("it acts")
+        };
+        let settled = body.ops.iter().filter_map(|op| match op {
+            Op::Settle { last, .. } => Some(last),
+            _ => None,
+        });
+        let names = body.deps.iter().chain(settled).copied();
+        let (named, others): (Vec<_>, Vec<_>) = names.partition(|name| acting.contains(name));
+        let before = acting.iter().filter(|head| head.hash == entry.prev_hash);
+        let follows = named.into_iter().chain(before.copied()).collect();
+        real.insert(entry.head(), follows);
+        missing.extend(others.into_iter().map(|name| (entry.head(), name)));
+    }
+    let replacements = missing.into_iter().flat_map(|(by, name)| {
+        let others = acting.iter().filter(move |head| {
+            head.entry.log() == name.entry.log() && head.entry.seq < name.entry.seq
+        });
+        others.map(move |head| (by, *head))
+    });
+    let mut replacements: Vec<(LogHead, LogHead)> = replacements.collect();
+    // Leaves out those that lead back to the entry with the name.
+    let mut leave_out = |links: &BTreeMap<LogHead, BTreeSet<LogHead>>| {
+        let mut back: BTreeMap<LogHead, Vec<LogHead>> = BTreeMap::new();
+        for (from, targets) in links {
+            for to in targets {
+                back.entry(*to).or_default().push(*from);
+            }
+        }
+        let leading_to = |by: LogHead| {
+            let mut found = BTreeSet::from([by]);
+            let mut queue = vec![by];
+            while let Some(head) = queue.pop() {
+                let before = back.get(&head).into_iter().flatten();
+                queue.extend(before.filter(|before| found.insert(**before)));
+            }
+            found
+        };
+        let owners: BTreeSet<LogHead> = replacements.iter().map(|(by, _)| *by).collect();
+        let circles = owners.into_iter().map(|by| (by, leading_to(by)));
+        let circles: BTreeMap<LogHead, BTreeSet<LogHead>> = circles.collect();
+        replacements.retain(|(by, other)| !circles[by].contains(other));
+        replacements.clone()
+    };
+    let mut all = real.clone();
+    for (by, other) in leave_out(&real) {
+        all.get_mut(&by).unwrap().insert(other);
+    }
+    let replacements = leave_out(&all);
+    for (by, other) in replacements {
+        real.get_mut(&by).unwrap().insert(other);
+    }
+    let mut times: BTreeMap<Hash32, u64> = BTreeMap::new();
+    while times.len() < real.len() {
+        let known = times.len();
+        for (head, follows) in &real {
+            let last = follows.iter().map(|head| times.get(&head.hash).copied());
+            if let Some(last) = last.collect::<Option<Vec<u64>>>() {
+                times.insert(head.hash, last.into_iter().max().unwrap_or(0) + 1);
+            }
+        }
+        assert!(times.len() > known, "there is a circle");
+    }
+    times
+}
+
+/// Whoever takes over the new entries one after another has to end with the same state.
+fn check_order(changed: &Changed, state: &FolderState, entries: &[Entry]) {
+    if changed.applied.len() < 2 {
+        return;
+    }
+    let times = logical_times(&acting(state, entries), entries);
+    let order = |head: &LogHead| (times[&head.hash], head.entry, head.hash);
+    assert!(changed.applied.is_sorted_by_key(order), "{changed:?}");
+}
+
+/// The entry with a pin has to wait. When it begins to act, another device has cancelled the pin
+/// already. So nobody has to look at the file again, although the pin comes first in the order.
+#[test]
+fn cancelled_pin_changes_nothing() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let b1 = story.write(B, None, &[], vec![]);
+    let pin = Op::Pin {
+        node: F,
+        version: version(a1, 1),
+    };
+    let b2 = story.write(B, Some(b1), &[], vec![pin]);
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let unpin = Op::Unpin {
+        node: F,
+        pins: vec![version(b2, 0)],
+    };
+    let x2 = story.write(X, Some(x1), &[], vec![unpin]);
+    let input = |step| entry(&story, step);
+    for (calls, count) in [(vec![vec![x2], vec![b1]], 2), (vec![vec![x2, b1]], 3)] {
+        let mut state = new_state();
+        state.insert([a1, b2, x1].map(input));
+        let changed = calls.into_iter().map(|steps| {
+            let changed = state.insert(steps.into_iter().map(input));
+            assert_eq!(changed.nodes, [].into());
+            changed.applied
+        });
+        let applied = changed.last().unwrap();
+        let expected = [b1, b2, x2].map(|step| head(&story, step));
+        assert_eq!(applied, expected[..count]);
+        assert_eq!(state.snapshot(), deliver(entries(&story)).snapshot());
+    }
+}
+
 /// Computes the logical times, the places and what is shown once more, in the slow way that the
 /// rules describe.
 fn check_places_and_times(state: &FolderState, entries: &[Entry]) {
     let snapshot = state.snapshot();
     let acting = acting(state, entries);
 
-    let mut times: BTreeMap<Hash32, u64> = BTreeMap::new();
-    // Each round finds at least one more, unless one follows an entry that does not act.
-    for _ in 0..acting.len() {
-        for entry in entries
-            .iter()
-            .filter(|entry| acting.contains(&entry.head()))
-        {
-            let Content::Opened(body) = &entry.content else {
-                panic!("it acts")
-            };
-            let is_first = entry.at.seq == 1;
-            let follows = body
-                .deps
-                .iter()
-                .map(|dep| dep.hash)
-                .chain((!is_first).then_some(entry.prev_hash));
-            let known = follows.map(|hash| times.get(&hash).copied());
-            let known: Option<Vec<u64>> = known.collect();
-            if let Some(known) = known {
-                times.insert(entry.hash, 1 + known.into_iter().max().unwrap_or(0));
-            }
-        }
-    }
+    let times = logical_times(&acting, entries);
     assert_eq!(times.len(), acting.len());
     for (tip, time) in snapshot.logs.values().flat_map(|log| &log.tips) {
         assert_eq!(*time, times[&tip.hash]);
@@ -938,25 +1069,29 @@ fn different(
             | Notice::ExecDiffers(id) => {
                 nodes.insert(*id);
             }
-            Notice::MoveSkipped(id) => {
-                nodes.insert(moved_node(entries, *id));
+            Notice::MoveSkipped(id)
+            | Notice::UnconfirmedDelete(id)
+            | Notice::UnconfirmedUnpin(id) => {
+                nodes.insert(node_of(entries, *id));
             }
             Notice::Forked(id) => {
                 logs.insert(*id);
             }
-            other => panic!("nothing here can cause {other:?}"),
+            Notice::Recoverable(end) => {
+                logs.insert(end.entry.log());
+            }
         }
     }
     (nodes, logs)
 }
 
-/// The node that this `Move` moves.
-fn moved_node(entries: &[Entry], id: OpId) -> NodeId {
+/// The node that this operation is about.
+fn node_of(entries: &[Entry], id: OpId) -> NodeId {
     let entry = entries.iter().find(|entry| entry.hash == id.entry);
     match entry.map(|entry| &entry.content) {
         Some(Content::Opened(body)) => match &body.ops[usize::from(id.op)] {
-            Op::Move { node, .. } => *node,
-            other => panic!("not a move: {other:?}"),
+            Op::Move { node, .. } | Op::Delete { node, .. } | Op::Unpin { node, .. } => *node,
+            other => panic!("there is no message about {other:?}"),
         },
         _ => panic!("the entry cannot be read"),
     }
@@ -1080,6 +1215,112 @@ fn random_histories_reach_the_rules() {
     }
 }
 
+/// The same for the histories with cuts.
+#[test]
+fn random_cuts_reach_the_rules() {
+    let mut runner = TestRunner::deterministic();
+    let mut found: BTreeMap<&str, usize> = BTreeMap::new();
+    let histories = 300;
+    for seed in 0..histories {
+        let choices = choices(30).new_tree(&mut runner).unwrap().current();
+        let cuts = cut_choices().new_tree(&mut runner).unwrap().current();
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let removed = story.removed();
+        let mut state = new_state();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut before: BTreeMap<LogId, LogView> = BTreeMap::new();
+        for input in random_order(&story, seed) {
+            let is_cut = matches!(input, Input::Cut(_));
+            let changed = give(&mut state, input);
+            let Snapshot { logs, notices, .. } = state.snapshot();
+            // The end of a branch is the same, but its time is not.
+            let old = before.iter().flat_map(|(id, log)| {
+                let tips = log.tips.iter();
+                tips.map(move |(tip, time)| (id, tip, time))
+            });
+            let mut times = old.filter_map(|(id, tip, old)| {
+                let new = logs.get(id)?.tips.get(tip)?;
+                Some((*old, *new))
+            });
+            let acting = acting(&state, &entries);
+            let named = |entry: &Entry| match &entry.content {
+                Content::Opened(body) => body.deps.clone(),
+                _ => vec![],
+            };
+            for (what, is_there) in [
+                (
+                    "a removal ends entries",
+                    is_cut && !changed.dropped.is_empty(),
+                ),
+                (
+                    "a cut lets entries act",
+                    is_cut && !changed.applied.is_empty(),
+                ),
+                (
+                    "a cut changes the time of an entry that stays",
+                    is_cut && times.clone().any(|(old, new)| old != new),
+                ),
+                (
+                    "an entry changes the time of another one",
+                    !is_cut && times.any(|(old, new)| old != new),
+                ),
+                (
+                    "ends are missing",
+                    logs.values().any(|log| !log.missing_ends.is_empty()),
+                ),
+                (
+                    "a log waits for its end",
+                    logs.values().any(|log| log.end == LogEnd::Waiting),
+                ),
+                (
+                    "a closed log stops",
+                    logs.values()
+                        .any(|log| log.end == LogEnd::Closed && !log.stops.is_empty()),
+                ),
+                (
+                    "an entry of a removed device acts",
+                    acting
+                        .iter()
+                        .any(|head| removed.contains(&head.entry.device)),
+                ),
+                (
+                    "an acting entry names one that does not",
+                    entries
+                        .iter()
+                        .filter(|entry| acting.contains(&entry.head()))
+                        .any(|entry| named(entry).iter().any(|name| !acting.contains(name))),
+                ),
+                (
+                    "there is something to vouch for",
+                    !state.to_vouch().is_empty(),
+                ),
+                (
+                    "a deletion has to be confirmed",
+                    notices
+                        .iter()
+                        .any(|n| matches!(n, Notice::UnconfirmedDelete(_))),
+                ),
+                (
+                    "an unpin has to be confirmed",
+                    notices
+                        .iter()
+                        .any(|n| matches!(n, Notice::UnconfirmedUnpin(_))),
+                ),
+            ] {
+                found.entry(what).or_default();
+                if is_there && seen.insert(what) {
+                    *found.entry(what).or_default() += 1;
+                }
+            }
+            before = logs;
+        }
+    }
+    println!("of {histories}: {found:#?}");
+    for (what, count) in found {
+        assert!(count as u64 * 30 >= histories, "{what}: only {count}");
+    }
+}
+
 #[test]
 fn own_device_does_not_change_the_snapshot() {
     let mut story = Story::default();
@@ -1093,7 +1334,7 @@ fn own_device_does_not_change_the_snapshot() {
     ];
     for own in [A.0, B.0, X.0, C.0] {
         for applied in &applied {
-            let mut state = FolderState::new(own, applied.clone());
+            let mut state = FolderState::new(own, applied.clone(), []);
             state.insert(entries(&story));
             assert_eq!(state.snapshot(), expected);
         }
@@ -3342,4 +3583,1678 @@ fn time_per_entry_hardly_grows() {
     let few = (0..20).map(|_| measure(10_000)).min().unwrap();
     let many = (0..5).map(|_| measure(100_000)).min().unwrap();
     assert!(many < 2 * few, "{few:?}, {many:?}");
+}
+
+// Cuts
+
+/// Everything but the messages about lost entries.
+fn without_lost(mut snapshot: Snapshot) -> Snapshot {
+    let is_lost = |notice: &Notice| matches!(notice, Notice::Recoverable(_));
+    snapshot.notices.retain(|notice| !is_lost(notice));
+    snapshot
+}
+
+#[test]
+fn all_scenarios() {
+    for scenario in scenarios::all() {
+        let expected = scenario.expected;
+        let few = scenario.inputs.len() < 7;
+        let every = if few {
+            orders(&scenario.inputs)
+        } else {
+            vec![]
+        };
+        let some = (0..100).map(|seed| shuffled(scenario.inputs.clone(), seed));
+        for order in every.into_iter().chain(some) {
+            let mut state = new_state();
+            for input in order.iter().cloned() {
+                give(&mut state, input);
+            }
+            assert_eq!(state.snapshot(), expected, "{}, {order:#?}", scenario.name);
+            if let Some(vouch) = &scenario.vouch {
+                assert_eq!(state.to_vouch(), *vouch, "{}, {order:#?}", scenario.name);
+            }
+        }
+    }
+}
+
+/// X:2a and X:2b edit the file that X:1 creates. `removals` says which of X:2a and X:2b each
+/// removal of X names.
+fn fork_and_removals(removals: &[&[usize]]) -> (Story, [StepNo; 3], Vec<StepNo>) {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let base = [version(x1, 1)];
+    let a = story.write(X, Some(x1), &[], vec![put(F, &base, 2)]);
+    let b = story.write(X, Some(x1), &[], vec![put(F, &base, 3)]);
+    let ends = |named: &&[usize]| named.iter().map(|no| [a, b][*no]).collect::<Vec<_>>();
+    let cuts = removals
+        .iter()
+        .map(|named| story.cut_device(X.0, &ends(named)));
+    let cuts = cuts.collect();
+    (story, [x1, a, b], cuts)
+}
+
+#[test]
+fn removals_intersect_in_any_order() {
+    // Which removals there are, and which versions act then.
+    let cases: [(&[&[usize]], &[usize]); 7] = [
+        (&[&[0]], &[1]),
+        (&[&[1]], &[2]),
+        (&[&[0], &[1]], &[0]),
+        (&[&[0, 1]], &[1, 2]),
+        (&[&[0, 1], &[0]], &[1]),
+        (&[&[0, 1], &[1], &[0]], &[0]),
+        (&[&[0, 1], &[]], &[]),
+    ];
+    for (removals, left) in cases {
+        let (story, steps, _) = fork_and_removals(removals);
+        let expected: BTreeSet<OpId> = left
+            .iter()
+            .map(|no| op_id(&story, steps[*no], u16::from(*no == 0)))
+            .collect();
+        for order in orders(&story.build()) {
+            let mut state = new_state();
+            for input in order {
+                give(&mut state, input);
+            }
+            let found = state.node(F).map_or(vec![], |node| node.versions);
+            let found: BTreeSet<OpId> = found.iter().map(|version| version.id).collect();
+            assert_eq!(found, expected, "{removals:?}");
+        }
+    }
+
+    // An end that has not arrived keeps nothing, not even the entries before it.
+    let (story, [x1, a, b], cuts) = fork_and_removals(&[&[0]]);
+    let mut state = new_state();
+    for step in [x1, b, cuts[0]] {
+        give(&mut state, input(&story, step));
+    }
+    assert_eq!(state.node(F), None);
+    let view = log(&state, X);
+    assert_eq!(view.end, LogEnd::Waiting);
+    assert_eq!(view.missing_ends, [head(&story, a)].into());
+    assert_eq!((view.tips.len(), view.stops.len()), (0, 0));
+    assert_eq!(state.missing(), [head(&story, a)]);
+    let changed = give(&mut state, input(&story, a));
+    assert_eq!(changed.applied, [head(&story, x1), head(&story, a)]);
+    assert_eq!(versions(&state, F), [op_id(&story, a, 0)]);
+    assert_eq!(log(&state, X).end, LogEnd::Closed);
+    assert_eq!(state.missing(), []);
+}
+
+/// B:1 waits for X:2, which is lost. It goes on once the log of X is closed.
+#[test]
+fn closing_drops_nothing() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let x3 = story.write(X, Some(x2), &[], file(G));
+    let b1 = story.write(B, None, &[x3], file(L));
+    story.lose(x2);
+    let mut state = state_of(&story);
+    assert_eq!(log(&state, B).tips, BTreeMap::new());
+    assert_eq!(log(&state, X).stops.len(), 1);
+
+    let end = story.cut_log(X, Some(x1));
+    let changed = give(&mut state, input(&story, end));
+    assert_eq!(changed.applied, [head(&story, b1)]);
+    assert_eq!(changed.dropped, []);
+    assert_eq!(changed.logs, [B, X].into());
+    assert_eq!(changed.nodes, [L].into());
+    let view = log(&state, X);
+    assert_eq!(view.end, LogEnd::Closed);
+    assert_eq!((view.tips.len(), view.stops.len()), (1, 0));
+    // The same cut again says nothing new.
+    let again = give(&mut state, input(&story, end));
+    assert_eq!(again, Changed::default());
+
+    // Even if the log ends before its first entry, all of it still counts.
+    let end = story.cut_log(X, None);
+    let changed = give(&mut state, input(&story, end));
+    assert_eq!((changed.applied, changed.dropped), (vec![], vec![]));
+    assert!(node(&state, F).shown);
+}
+
+/// The removal of X closes both logs at once. X_NEW:1 waits for the one, and A:1 for the other.
+#[test]
+fn removal_ends_the_waiting_in_a_chain() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let new = story.write(X_NEW, None, &[x1], file(F));
+    let a1 = story.write(A, None, &[new], file(G));
+    story.lose(x1);
+    let mut state = state_of(&story);
+    let removal = story.cut_device(X.0, &[new]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.applied, [head(&story, new), head(&story, a1)]);
+}
+
+#[test]
+fn closed_log_takes_late_entries() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    story.cut_log(X, Some(x1));
+    let mut state = state_of(&story);
+    assert!(!state.can_continue(X));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let changed = give(&mut state, input(&story, x2));
+    assert_eq!(changed.applied, [head(&story, x2)]);
+    assert!(node(&state, G).shown);
+}
+
+/// The removal of X takes back all that X did, and what waited for it in another log.
+#[test]
+fn removal_takes_everything_back() {
+    let mut story = Story::default();
+    let mut ops = file(F);
+    ops.extend([create(D, ROOT), create(E, ROOT)]);
+    let a1 = story.write(A, None, &[], ops);
+    let pin = Op::Pin {
+        node: F,
+        version: version(a1, 1),
+    };
+    let a2 = story.write(A, Some(a1), &[], vec![pin]);
+    let before = state_of(&story).snapshot();
+
+    // X moves folders into each other, so that a later move of its own is skipped.
+    let mut ops = vec![
+        rename(D, E, "d"),
+        rename(E, D, "skipped"),
+        rename(F, D, "f"),
+        put(F, &[version(a1, 1)], 2),
+        create(P, D),
+        delete(E, &[version(a1, 3)]),
+        Op::Unpin {
+            node: F,
+            pins: vec![version(a2, 0)],
+        },
+    ];
+    ops.extend(file(G));
+    let x1 = story.write(X, None, &[a2], ops);
+    let again = Op::Pin {
+        node: F,
+        version: version(x1, 3),
+    };
+    let x2 = story.write(X, Some(x1), &[], vec![delete(D, &[version(a1, 2)]), again]);
+    let mut state = state_of(&story);
+    let skipped = Notice::MoveSkipped(op_id(&story, x1, 1));
+    assert_eq!(notices(&state), [skipped]);
+    let with_x = state.snapshot();
+
+    let removal = story.cut_device(X.0, &[]);
+    let changed = give(&mut state, input(&story, removal));
+    let dropped = [head(&story, x1), head(&story, x2)];
+    assert_eq!(
+        (&changed.applied, &changed.dropped),
+        (&vec![], &dropped.to_vec())
+    );
+    assert_eq!(changed.logs, [X].into());
+    let after = state.snapshot();
+    assert_eq!(after.nodes, before.nodes);
+    assert_eq!(after.pins, before.pins);
+    assert_eq!(after.logs, before.logs);
+    let (nodes, _) = different(&with_x, &after, &entries(&story.without(removal)));
+    assert!(changed.nodes.is_superset(&nodes), "{nodes:?}, {changed:?}");
+    // The names on a disk are those from before, too.
+    assert_eq!(
+        names_in(&state, &[ROOT]),
+        names_in(&state_of(&story), &[ROOT])
+    );
+}
+
+/// After Y is removed, its entry still acts, but earlier than before: it does not vouch for X any
+/// more. The last removal has to find its operations where they are now.
+#[test]
+fn removals_one_after_another_take_everything_back() {
+    let mut story = Story::default();
+    let ops = [file(F), vec![create(D, ROOT), create(E, ROOT)]].concat();
+    let a1 = story.write(A, None, &[], ops);
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let ops = vec![rename(D, E, "d"), rename(F, E, "f"), create(P, ROOT)];
+    let y1 = story.write(Y, None, &[a1, x2], ops);
+    let before = deliver([entry(&story, a1)]).snapshot();
+    let mut state = state_of(&story);
+
+    let removal = story.cut_device(X.0, &[]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.dropped, []);
+    let removal = story.cut_device(Y.0, &[y1]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.dropped, [head(&story, x1), head(&story, x2)]);
+    assert_eq!(log(&state, Y).tips, [(head(&story, y1), 2)].into());
+    assert_eq!(changed.logs, [X, Y].into());
+    assert_eq!(place(&state, D), at(E, "d"));
+    let removal = story.cut_device(Y.0, &[]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.dropped, [head(&story, y1)]);
+    assert_eq!(lost(&state), heads(&story, &[y1]));
+    assert_eq!(without_lost(state.snapshot()), before);
+}
+
+/// The removals make Y:1 earlier than C:2. Both still act, but now the moves of C:2 are the last
+/// ones, and the `Create` in Y:1 is the first one.
+#[test]
+fn removal_changes_the_order_of_what_stays() {
+    let mut story = Story::default();
+    let ops = [file(F), vec![create(E, ROOT)]].concat();
+    let a1 = story.write(A, None, &[], ops);
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let ops = |name: &str| {
+        vec![
+            rename(F, ROOT, name),
+            rename(E, ROOT, name),
+            create(D, ROOT),
+        ]
+    };
+    let y1 = story.write(Y, None, &[a1, x2], [ops("y"), file(G)].concat());
+    let c1 = story.write(C, None, &[a1], vec![]);
+    let c2 = story.write(C, Some(c1), &[], ops("c"));
+    let removal = story.cut_device(Y.0, &[y1]);
+    let mut state = state_of(&story);
+    for id in [F, E] {
+        assert_eq!(place(&state, id), at(ROOT, "y"));
+    }
+    assert_eq!(node(&state, D).created.unwrap().at, head(&story, c2).entry);
+    let before = state.snapshot();
+
+    let last = story.cut_device(X.0, &[]);
+    let changed = give(&mut state, input(&story, last));
+    for id in [F, E] {
+        assert_eq!(place(&state, id), at(ROOT, "c"));
+    }
+    assert_eq!(node(&state, D).created.unwrap().at, head(&story, y1).entry);
+    assert_eq!(node(&state, G).versions[0].order.time, 2);
+    assert_eq!(changed.nodes, [F, E, D, G].into());
+    assert_eq!(changed.logs, [X, Y].into());
+    let after = state.snapshot();
+    let entries = entries(&story.without(removal).without(last));
+    let (nodes, logs) = different(&before, &after, &entries);
+    assert_eq!((nodes, logs), (changed.nodes, changed.logs));
+
+    // The same if the removals come first.
+    let mut other = new_state();
+    give(&mut other, input(&story, removal));
+    give(&mut other, input(&story, last));
+    for entry in entries {
+        other.insert([entry]);
+    }
+    assert_eq!(after, other.snapshot());
+}
+
+/// B:1 settles X:3, which arrives last. Until then X:1 stands for it, and then B:1 is later than C:3.
+/// So everything that B:1 does moves in the order, without any cut.
+#[test]
+fn settled_entry_that_arrives_changes_the_order() {
+    let mut story = Story::default();
+    let ops = |name: &str| {
+        vec![
+            rename(F, ROOT, name),
+            rename(E, ROOT, name),
+            create(D, ROOT),
+        ]
+    };
+    let ops_before = [file(F), vec![create(E, ROOT)]].concat();
+    let x1 = story.write(X, None, &[], ops_before);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let own = [ops("b"), file(G), vec![settle(x3, 1)]].concat();
+    let b1 = story.write(B, None, &[], own);
+    let c1 = story.write(C, None, &[x1], vec![]);
+    let c2 = story.write(C, Some(c1), &[], ops("c"));
+    let mut state = new_state();
+    for step in [x1, b1, c1, c2] {
+        give(&mut state, input(&story, step));
+    }
+    let time = |state: &FolderState| node(state, G).versions[0].order.time;
+    assert_eq!((time(&state), place(&state, F)), (2, at(ROOT, "c")));
+    assert_eq!(state.missing(), []);
+
+    // X:3 does not act yet, so it does not matter that it is here.
+    let before = state.snapshot();
+    let mut early = state.clone();
+    give(&mut early, input(&story, x3));
+    assert_eq!(early.snapshot().nodes, before.nodes);
+
+    // X:2 can stand for it too.
+    let changed = give(&mut state, input(&story, x2));
+    assert_eq!((changed.applied.len(), time(&state)), (1, 3));
+    assert_eq!(changed.logs, [X, B].into());
+    let changed = give(&mut state, input(&story, x3));
+    assert_eq!((changed.applied.len(), time(&state)), (1, 4));
+    for id in [F, E] {
+        assert_eq!(place(&state, id), at(ROOT, "b"));
+    }
+    assert_eq!(node(&state, D).created.unwrap().at, head(&story, c2).entry);
+    assert_eq!(changed.nodes, [F, E, D, G].into());
+    assert_eq!(state.snapshot(), state_of(&story).snapshot());
+}
+
+/// How many entries a `Settle` settles does not matter for the order, and neither does it if the count
+/// is zero.
+#[test]
+fn settle_sets_the_order_with_any_count() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    let ops = vec![rename(F, ROOT, "c.txt"), settle(x2, 1)];
+    let new = story.write(X_NEW, None, &[a1], ops);
+    story.cut_log(X, None);
+    for counted in 0..3 {
+        for (lost, time) in [(None, 4), (Some(x1), 2)] {
+            let mut state = new_state();
+            for (step, mut input) in story.numbered() {
+                if let Input::Entry(entry) = &mut input
+                    && let Content::Opened(body) = &mut entry.content
+                    && let Some(Op::Settle { count, .. }) = body.ops.last_mut()
+                {
+                    *count = counted;
+                }
+                if Some(step) != lost {
+                    give(&mut state, input);
+                }
+            }
+            assert_eq!(place(&state, F), at(ROOT, "c.txt"));
+            let tips = log(&state, X_NEW).tips;
+            assert_eq!(tips, [(head(&story, new), time)].into(), "{counted}");
+        }
+    }
+}
+
+/// Random histories are small. Here many entries name one that never arrives, and its log has many
+/// branches. Each branch goes on after one of these entries, so there are circles too.
+#[test]
+fn many_names_and_many_branches() {
+    const NAMES: usize = 70;
+    const BRANCHES: usize = 270;
+    let mut story = Story::default();
+    let mut lost = vec![story.write(X, None, &[], vec![])];
+    for no in 0..7 {
+        lost.push(story.write(X, Some(lost[no]), &[], vec![]));
+    }
+    let mut names = Vec::new();
+    for log in [B, C] {
+        let mut last = None;
+        for _ in 0..NAMES {
+            let ops = vec![put(F, &[], 1), settle(lost[names.len() % 7 + 1], 1)];
+            last = Some(story.write(log, last, &[], ops));
+            names.extend(last);
+        }
+    }
+    for no in 0..BRANCHES {
+        let mut last = story.write(X, None, &[], vec![]);
+        for _ in 0..(no + 5).saturating_sub(BRANCHES) {
+            last = story.write(X, Some(last), &[], vec![]);
+        }
+        story.write(X, Some(last), &[names[no * 3 % names.len()]], vec![]);
+    }
+    let entries = entries(&story).split_off(lost.len());
+
+    let mut state = new_state();
+    state.insert(entries.clone());
+    let times = logical_times(&acting(&state, &entries), &entries);
+    assert_eq!(times.len(), entries.len());
+    let versions = node(&state, F).versions;
+    assert_eq!(versions.len(), 2 * NAMES);
+    for order in versions.iter().map(|version| version.order) {
+        assert_eq!(order.time, times[&order.entry], "{order:?}");
+    }
+    let tips = log(&state, X).tips;
+    assert_eq!(tips.len(), BRANCHES);
+    for (tip, time) in tips {
+        assert_eq!(time, times[&tip.hash], "{tip:?}");
+    }
+    let mut other = new_state();
+    other.insert(entries.into_iter().rev());
+    assert_eq!(other.snapshot(), state.snapshot());
+}
+
+/// All three parts of the name have to fit. Otherwise the entries before the number stand for it.
+#[test]
+fn settle_with_a_wrong_number_names_another_entry() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let b1 = story.write(B, None, &[], vec![settle(x2, 1)]);
+    let time = |seq| {
+        let mut entries = entries(&story);
+        let Content::Opened(body) = &mut entries[2].content else {
+            unreachable!()
+        };
+        let Op::Settle { last, .. } = &mut body.ops[0] else {
+            unreachable!()
+        };
+        last.entry.seq = seq;
+        log(&deliver(entries), B).tips[&head(&story, b1)]
+    };
+    assert_eq!([1, 2, 3, u64::MAX].map(time), [1, 3, 3, 3]);
+}
+
+/// The rename and the deletion of a file, and the rename of a folder, all count for the message.
+/// A removal takes them away one after another.
+#[test]
+fn removed_renames_and_deletions_are_not_reported() {
+    for (id, removed, is_reported) in [
+        (F, None, true),
+        (F, Some(X), false),
+        (F, Some(C), false),
+        (D, None, true),
+        (D, Some(X), false),
+        (D, Some(C), false),
+    ] {
+        let mut story = Story::default();
+        let ops = if id == F {
+            file(F)
+        } else {
+            vec![create(D, ROOT)]
+        };
+        let is_file = u16::from(id == F);
+        let a1 = story.write(A, None, &[], ops);
+        story.write(X, None, &[a1], vec![rename(id, ROOT, "x")]);
+        story.write(C, None, &[a1], vec![delete(id, &[version(a1, is_file)])]);
+        if let Some(log) = removed {
+            story.cut_device(log.0, &[]);
+        }
+        let mut state = state_of(&story);
+        let expected = Notice::RenamedAndDeleted(id);
+        let found = notices(&state).contains(&expected);
+        assert_eq!(found, is_reported, "{id:?}, {removed:?}");
+        assert_eq!(
+            node(&state, id).versions.len(),
+            usize::from(removed == Some(C))
+        );
+
+        // What the deletion was compared with is not kept.
+        if removed == Some(C) {
+            let b1 = story.write(B, None, &[a1], vec![delete(id, &[version(a1, is_file)])]);
+            let changed = give(&mut state, input(&story, b1));
+            assert_eq!(changed.nodes, [id].into());
+            assert!(notices(&state).contains(&expected));
+        }
+    }
+}
+
+/// What one random cut does: its kind, a log, and entries of it.
+type CutChoice = (u8, usize, Vec<usize>);
+
+fn cut_choices() -> impl Strategy<Value = Vec<CutChoice>> {
+    let ends = prop::collection::vec(0..usize::MAX, 0..5);
+    prop::collection::vec((0..16u8, 0..usize::MAX, ends), 1..5)
+}
+
+/// A random history with closed logs and removed devices, and its entries. Some ends are lost.
+fn story_with_cuts(choices: &[Choice], cuts: &[CutChoice]) -> (Story, Vec<Entry>) {
+    let mut story = random_story(choices);
+    let entries = story.numbered().into_iter();
+    let entries = entries.filter_map(|(step, input)| match input {
+        Input::Entry(entry) => Some((step, entry.at.log())),
+        Input::Cut(_) => None,
+    });
+    let entries: Vec<(StepNo, LogId)> = entries.collect();
+    for (kind, log, ends) in cuts {
+        let log = [A, B, X, X_NEW][log % 4];
+        let is_device = *kind >= 8;
+        let is_own = |(_, other): &&(StepNo, LogId)| match is_device {
+            true => other.0 == log.0,
+            false => *other == log,
+        };
+        let own: Vec<StepNo> = entries
+            .iter()
+            .filter(is_own)
+            .map(|(step, _)| *step)
+            .collect();
+        let late = &own[own.len() / 2..];
+        let from = |end: &usize| if end.is_multiple_of(4) { &own } else { late };
+        let ends = ends.iter().filter_map(|end| pick(from(end), end / 4));
+        let ends: Vec<StepNo> = ends.collect::<BTreeSet<_>>().into_iter().collect();
+        let cut = if is_device {
+            story.cut_device(log.0, &ends)
+        } else {
+            story.cut_log(log, ends.first().copied())
+        };
+        match (kind % 8, ends.first()) {
+            (0, Some(end)) => story.lose(*end),
+            (1, Some(end)) => story.misnumber(cut, *end, 1),
+            _ => {}
+        }
+    }
+    let inputs = story.build().into_iter();
+    let entries = inputs.filter_map(|input| match input {
+        Input::Entry(entry) => Some(entry),
+        Input::Cut(_) => None,
+    });
+    let entries = entries.collect();
+    (story, entries)
+}
+
+/// Half of the time, the cuts come after all entries. Otherwise they end only a few of them.
+fn random_order(story: &Story, seed: u64) -> Vec<Input> {
+    let mut inputs = shuffled(story.build(), seed);
+    if seed.is_multiple_of(2) {
+        inputs.sort_by_key(|input| matches!(input, Input::Cut(_)));
+    }
+    inputs
+}
+
+/// Some entries come once or twice more, each time at another place before the last one, and cannot be
+/// read then.
+fn with_unreadable(inputs: Vec<Input>, seed: u64) -> Vec<Input> {
+    let contents = [Content::Locked, Content::NewerFormat, Content::Damaged];
+    let mut random = seed;
+    let mut below = |end: usize| {
+        // Good enough to choose from a few.
+        random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        (random >> 33) as usize % end
+    };
+    let mut all: Vec<Input> = Vec::new();
+    for input in inputs {
+        if let Input::Entry(entry) = &input {
+            for _ in 0..below(4).saturating_sub(1) {
+                let content = contents[below(3)].clone();
+                let unreadable = Entry {
+                    content,
+                    ..entry.clone()
+                };
+                all.insert(below(all.len() + 1), Input::Entry(unreadable));
+            }
+        }
+        all.push(input);
+    }
+    all
+}
+
+/// Everything that a device can be asked. What it has to vouch for depends on the order in which it
+/// got the entries, and so do their names in `deps_for`.
+fn answers(state: &FolderState, entries: &[Entry]) -> impl PartialEq + std::fmt::Debug + use<> {
+    let logs = [A, B, C, X, X_NEW];
+    let covered = entries.iter().map(|entry| state.covered(entry.hash));
+    let vouch = state.to_vouch();
+    let deps_for = |log| {
+        let mut deps = state.deps_for(log);
+        deps.retain(|name| !vouch.contains(name));
+        deps
+    };
+    (
+        (state.snapshot(), state.state_hash(), state.missing()),
+        state.rejected().clone(),
+        logs.map(|log| (deps_for(log), state.can_continue(log))),
+        covered.collect::<Vec<_>>(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    #[test]
+    fn cut_before_and_after_gives_one_hash(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+    ) {
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let expected = answers(&state_of(&story), &entries);
+        for order in 0..20 {
+            let mut inputs = story.build();
+            // Some entries come first without the secret, or damaged on the way.
+            for (no, entry) in entries.iter().enumerate() {
+                let content = [Content::Locked, Content::NewerFormat, Content::Damaged];
+                if let Some(content) = content.get((seed as usize ^ no ^ order) % 8)
+                    && matches!(entry.content, Content::Opened(_))
+                {
+                    let entry = Entry { content: content.clone(), ..entry.clone() };
+                    inputs.push(Input::Entry(entry));
+                }
+            }
+            let mut state = new_state();
+            for input in shuffled(inputs, seed.wrapping_add(order as u64)) {
+                give(&mut state, input);
+            }
+            prop_assert_eq!(&answers(&state, &entries), &expected);
+        }
+    }
+
+    /// The program starts again and again, and each time the entries arrive in another order. What it
+    /// has applied stays known.
+    #[test]
+    fn applied_entries_are_never_forgotten(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+    ) {
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let removed = story.removed();
+        let before: BTreeMap<LogHead, Hash32> =
+            entries.iter().map(|entry| (entry.head(), entry.prev_hash)).collect();
+        let mut ever: BTreeSet<LogHead> = BTreeSet::new();
+        let mut applied = BTreeSet::new();
+        for start in 0..4 {
+            let mut state = FolderState::new(B.0, applied, []);
+            let inputs = random_order(&story, seed.wrapping_add(start));
+            // The first time, only some of them arrive.
+            let len = if start == 0 { inputs.len() / 2 } else { inputs.len() };
+            for input in inputs.into_iter().take(len) {
+                ever.extend(give(&mut state, input).applied);
+            }
+            let followed: BTreeSet<Hash32> = ever.iter().map(|head| before[head]).collect();
+            let ends = ever.iter().filter(|head| !followed.contains(&head.hash));
+            let ends: BTreeSet<LogHead> = ends.copied().collect();
+            prop_assert_eq!(state.applied(), &ends);
+            if start > 0 && !removed.contains(&B.0) {
+                let acting = acting(&state, &entries);
+                let mut vouch = ends.clone();
+                vouch.retain(|end| removed.contains(&end.entry.device) && !acting.contains(end));
+                prop_assert_eq!(state.to_vouch(), vouch);
+            }
+            applied = ends;
+        }
+    }
+
+    /// The program starts again at any time, and gets the entries in another order. For the user and for
+    /// other devices, nothing has happened.
+    #[test]
+    fn restart_changes_nothing(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+        size in 1..12usize,
+    ) {
+        let (story, _) = story_with_cuts(&choices, &cuts);
+        let inputs = with_unreadable(random_order(&story, seed), seed);
+        for own in [A.0, B.0, X.0] {
+            let mut state = FolderState::new(own, BTreeSet::new(), []);
+            for no in 0..inputs.len() {
+                give(&mut state, inputs[no].clone());
+                if !(no as u64 ^ seed).is_multiple_of(4) {
+                    continue;
+                }
+                let (mut cuts, mut entries) = (vec![], vec![]);
+                for input in shuffled(inputs[..=no].to_vec(), seed ^ no as u64) {
+                    match input {
+                        Input::Cut(cut) => cuts.push(cut),
+                        Input::Entry(entry) => entries.push(entry),
+                    }
+                }
+                let mut again = FolderState::new(own, state.applied().clone(), cuts);
+                for part in entries.chunks(size) {
+                    again.insert(part.to_vec());
+                }
+                prop_assert_eq!(again.to_vouch(), state.to_vouch());
+                prop_assert_eq!(again.applied(), state.applied());
+                prop_assert_eq!(again.snapshot(), state.snapshot());
+                state = again;
+            }
+        }
+    }
+
+    /// Every answer says what changed, and only a cut ends what an entry did.
+    #[test]
+    fn insert_cancels_nothing_after_a_cut(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+    ) {
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let mut state = new_state();
+        let mut applied = BTreeSet::new();
+        let mut before = Snapshot::default();
+        for input in random_order(&story, seed) {
+            let changed = give(&mut state, input.clone());
+            for head in &changed.dropped {
+                prop_assert!(applied.remove(head), "dropped, but did not act");
+            }
+            for head in &changed.applied {
+                prop_assert!(applied.insert(*head), "applied twice");
+            }
+            prop_assert_eq!(&acting(&state, &entries), &applied);
+            check_order(&changed, &state, &entries);
+            if matches!(input, Input::Entry(_)) {
+                prop_assert_eq!(&changed.dropped, &[]);
+            }
+            check_places_and_times(&state, &entries);
+            let after = state.snapshot();
+            let (nodes, logs) = different(&before, &after, &entries);
+            prop_assert!(changed.nodes.is_superset(&nodes), "{:?}, {:?}", nodes, changed);
+            prop_assert!(changed.logs.is_superset(&logs), "{:?}, {:?}", logs, changed);
+            before = after;
+            prop_assert_eq!(give(&mut state, input), Changed::default());
+        }
+    }
+
+    /// After every step. What has to be vouched for also depends on the order. Some entries come first
+    /// without the secret, or damaged on the way.
+    #[cfg(feature = "reference")]
+    #[test]
+    fn random_cuts_are_like_in_the_reference(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+    ) {
+        use hikae_sim::reference;
+
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let inputs = with_unreadable(random_order(&story, seed), seed);
+        let devices = [A.0, B.0, X.0];
+        let mut states = devices.map(|own| FolderState::new(own, BTreeSet::new(), []));
+        let mut before = Snapshot::default();
+        for (no, input) in inputs.iter().enumerate() {
+            let inputs = &inputs[..=no];
+            let after = reference::run(inputs);
+            let (nodes, logs) = different(&before, &after, &entries);
+            for (own, state) in devices.into_iter().zip(&mut states) {
+                let changed = give(state, input.clone());
+                prop_assert_eq!(&state.snapshot(), &after);
+                prop_assert!(changed.nodes.is_superset(&nodes), "{:?}, {:?}", nodes, changed);
+                prop_assert!(changed.logs.is_superset(&logs), "{:?}, {:?}", logs, changed);
+                prop_assert_eq!(state.to_vouch(), reference::to_vouch(inputs, own));
+            }
+            before = after;
+        }
+    }
+}
+
+// Lost entries
+
+/// The last entry of every chain that the user is told about.
+fn lost(state: &FolderState) -> BTreeSet<LogHead> {
+    let notices = state.snapshot().notices.into_iter();
+    let ends = notices.filter_map(|notice| match notice {
+        Notice::Recoverable(end) => Some(end),
+        _ => None,
+    });
+    ends.collect()
+}
+
+fn heads(story: &Story, steps: &[StepNo]) -> BTreeSet<LogHead> {
+    steps.iter().map(|step| head(story, *step)).collect()
+}
+
+/// X:1 to X:6. X was removed at X:1, so all others are lost. X:3 has no operations on files.
+fn lost_chain() -> (Story, [StepNo; 6]) {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], vec![put(F, &[version(x1, 1)], 2)]);
+    let x3 = story.write(X, Some(x2), &[], vec![settle(x1, 1)]);
+    let x4 = story.write(X, Some(x3), &[], vec![create(D, ROOT)]);
+    let x5 = story.write(X, Some(x4), &[], vec![rename(F, D, "f")]);
+    let x6 = story.write(X, Some(x5), &[], vec![delete(F, &[version(x2, 0)])]);
+    story.cut_device(X.0, &[x1]);
+    (story, [x1, x2, x3, x4, x5, x6])
+}
+
+#[test]
+fn settle_counts_back_on_the_branch() {
+    let (story, [.., x2, x3, x4, x5, x6]) = lost_chain();
+    // What B settles, and the ends of the chains that are left.
+    let cases = [
+        (vec![], vec![x6]),
+        (vec![(x6, 0)], vec![x6]),
+        (vec![(x6, 1)], vec![x5]),
+        (vec![(x5, 5)], vec![x6]),
+        (vec![(x6, 2)], vec![x4]),
+        // X:3 is not reported, but it is counted.
+        (vec![(x6, 3)], vec![x2]),
+        (vec![(x6, 4)], vec![x2]),
+        (vec![(x6, 5)], vec![]),
+        (vec![(x6, u32::MAX)], vec![]),
+        (vec![(x6, 1), (x5, 1), (x4, 1)], vec![x2]),
+        (vec![(x6, 1), (x6, 3), (x5, 1)], vec![x2]),
+        (vec![(x6, 3), (x6, 1)], vec![x2]),
+        (vec![(x6, 1), (x3, 2)], vec![x5]),
+    ];
+    for (settled, expected) in cases {
+        let mut story = story.clone();
+        let mut last = None;
+        for (step, count) in &settled {
+            last = Some(story.write(B, last, &[], vec![settle(*step, *count)]));
+        }
+        for seed in 0..20 {
+            let mut state = new_state();
+            for input in shuffled(story.build(), seed) {
+                give(&mut state, input);
+            }
+            assert_eq!(lost(&state), heads(&story, &expected), "{settled:?}");
+        }
+        // The same names in one entry.
+        let ops = settled.iter().map(|(step, count)| settle(*step, *count));
+        let (mut story, _) = lost_chain();
+        story.write(B, None, &[], ops.collect());
+        assert_eq!(lost(&state_of(&story)), heads(&story, &expected));
+    }
+}
+
+/// Entries can be read too late, not at all, or only the ones after them are here.
+#[test]
+fn settle_counts_what_is_here() {
+    let (mut story, [x1, x2, _, x4, x5, x6]) = lost_chain();
+    let b1 = story.write(B, None, &[], vec![settle(x6, 3)]);
+    let mut state = new_state();
+    let mut give_and_look = |step: StepNo, expected: &[StepNo]| {
+        let before = lost(&state);
+        let changed = give(&mut state, input(&story, step));
+        assert_eq!(lost(&state), heads(&story, expected), "{step:?}");
+        assert!(before == lost(&state) || changed.logs.contains(&X));
+    };
+    let removal = StepNo(6);
+    give_and_look(removal, &[]);
+    give_and_look(x5, &[x5]);
+    give_and_look(b1, &[x5]);
+    give_and_look(x2, &[x2, x5]);
+    // Now B:1 has found its entries.
+    give_and_look(x6, &[x2]);
+    give_and_look(x1, &[x2]);
+    give_and_look(StepNo(2), &[x2]);
+    give_and_look(x4, &[x2]);
+
+    // A damaged entry is counted too.
+    for content in [Content::Damaged, Content::Locked, Content::NewerFormat] {
+        let mut state = new_state();
+        for (step, mut input) in story.numbered() {
+            if step == x5
+                && let Input::Entry(entry) = &mut input
+            {
+                entry.content = content.clone();
+            }
+            give(&mut state, input);
+        }
+        assert_eq!(lost(&state), heads(&story, &[x2]), "{content:?}");
+    }
+
+    // The log, the number and the hash of the name have to belong together.
+    let misplaced = |change: &dyn Fn(&mut LogHead)| {
+        let mut entry = entry(&story, b1);
+        let Content::Opened(body) = &mut entry.content else {
+            unreachable!()
+        };
+        let Op::Settle { last, .. } = &mut body.ops[0] else {
+            unreachable!()
+        };
+        change(last);
+        let mut state = state_of(&story.without(b1));
+        state.insert([entry]);
+        lost(&state)
+    };
+    assert_eq!(misplaced(&|_| {}), heads(&story, &[x2]));
+    let whole = heads(&story, &[x6]);
+    assert_eq!(misplaced(&|last| last.entry.seq = 5), whole);
+    assert_eq!(misplaced(&|last| last.entry.incarnation = 2), whole);
+    assert_eq!(misplaced(&|last| last.entry.device = Y.0), whole);
+    assert_eq!(misplaced(&|last| last.hash = Hash32([9; 32])), whole);
+}
+
+/// The entry before X:2 is missing. When X:2 can be read better than before, the message can begin, end
+/// or name another entry, and the log has to be named.
+#[test]
+fn better_contents_of_a_waiting_entry_change_the_message() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], file(F));
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let x4 = story.write(X, Some(x3), &[], file(G));
+    let removal = story.cut_device(X.0, &[]);
+    let unreadable = [Content::Locked, Content::NewerFormat, Content::Damaged];
+    for first in &unreadable {
+        // X:2 comes in one form after the other, and then so does X:4.
+        let forms = |step: StepNo| {
+            let forms = [first.clone(), Content::Damaged, entry(&story, step).content];
+            forms.map(|content| {
+                let entry = entry(&story, step);
+                Entry { content, ..entry }
+            })
+        };
+        let mut state = new_state();
+        give(&mut state, input(&story, removal));
+        give(&mut state, input(&story, x3));
+        for (step, expected) in [(x2, x2), (x4, x4)] {
+            for entry in forms(step) {
+                let is_readable = matches!(entry.content, Content::Opened(_));
+                let before = lost(&state);
+                let changed = state.insert([entry]);
+                let after = lost(&state);
+                assert!(before == after || changed.logs.contains(&X), "{changed:?}");
+                assert_eq!(before != after, is_readable);
+                assert!(!is_readable || after == heads(&story, &[expected]));
+            }
+        }
+    }
+}
+
+/// A `Settle` ends the message only as long as its entry acts and its device is not removed.
+#[test]
+fn settle_of_a_removed_device_ends_nothing() {
+    let (mut story, [.., x6]) = lost_chain();
+    let y1 = story.write(Y, None, &[], vec![]);
+    let b1 = story.write(B, None, &[y1], vec![settle(x6, 9)]);
+    let removal = story.cut_device(B.0, &[b1]);
+    let mut state = new_state();
+    let not_yet = [y1, b1, removal];
+    for step in story.numbers() {
+        if !not_yet.contains(&step) {
+            give(&mut state, input(&story, step));
+        }
+    }
+    let reported = heads(&story, &[x6]);
+    for (step, expected) in [
+        (b1, &reported),
+        (y1, &BTreeSet::new()),
+        (removal, &reported),
+    ] {
+        let before = lost(&state);
+        let changed = give(&mut state, input(&story, step));
+        assert_eq!(lost(&state), *expected, "{step:?}");
+        assert!(before == lost(&state) || changed.logs.contains(&X));
+    }
+    assert_eq!(state.log(B).unwrap().tips.len(), 1);
+}
+
+/// The log of X is closed, but X is not removed. When B is removed, the message about X:2 comes back,
+/// whether B:1 still acts or not.
+#[test]
+fn message_comes_back_in_a_closed_log() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], file(F));
+    let closing = story.cut_log(X, None);
+    let b1 = story.write(B, None, &[], vec![settle(x2, 1)]);
+    let removals = [&[][..], &[b1]].map(|ends| story.cut_device(B.0, ends));
+    for removal in removals {
+        let mut state = new_state();
+        for step in [x2, closing, b1] {
+            give(&mut state, input(&story, step));
+        }
+        assert_eq!(lost(&state), BTreeSet::new());
+        let changed = give(&mut state, input(&story, removal));
+        assert_eq!(lost(&state), heads(&story, &[x2]));
+        assert!(changed.logs.contains(&X), "{changed:?}");
+        assert_eq!(changed.dropped.is_empty(), removal == removals[1]);
+    }
+}
+
+/// B:1 stops to act, although B is not removed: it needs C:1, and that one needs Y:1. C is removed, so
+/// it vouches for nothing. The ends of both logs are missing, so the others wait for them.
+#[test]
+fn message_comes_back_if_the_answer_waits_again() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], file(F));
+    let closing = story.cut_log(X, None);
+    let y1 = story.write(Y, None, &[], vec![]);
+    let y2 = story.write(Y, Some(y1), &[], vec![]);
+    let c1 = story.write(C, None, &[y1], vec![]);
+    let c2 = story.write(C, Some(c1), &[], vec![]);
+    let b1 = story.write(B, None, &[c1], vec![settle(x2, 1)]);
+    let removals = [story.cut_device(C.0, &[c2]), story.cut_device(Y.0, &[y2])];
+    let mut state = new_state();
+    for step in [x2, closing, y1, c1, b1, removals[0]] {
+        give(&mut state, input(&story, step));
+    }
+    assert_eq!(lost(&state), BTreeSet::new());
+    let changed = give(&mut state, input(&story, removals[1]));
+    assert!(changed.dropped.contains(&head(&story, b1)));
+    assert_eq!(lost(&state), heads(&story, &[x2]));
+    assert!(changed.logs.contains(&X), "{changed:?}");
+}
+
+/// There is one message for each branch, and one for each part between missing entries. An entry that
+/// cannot be read does not divide a chain.
+#[test]
+fn chains_of_lost_entries() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let a3 = story.write(X, Some(x2), &[], vec![rename(G, ROOT, "a")]);
+    let a4 = story.unreadable(X, Some(a3), Content::Damaged);
+    let a5 = story.write(X, Some(a4), &[], vec![rename(G, ROOT, "a")]);
+    let b3 = story.write(X, Some(x2), &[], vec![rename(G, ROOT, "b")]);
+    let b4 = story.write(X, Some(b3), &[], vec![]);
+    let b5 = story.write(X, Some(b4), &[], vec![rename(G, ROOT, "b")]);
+    // Nothing on files comes after it.
+    story.write(X, Some(x2), &[], vec![]);
+    let removal = story.cut_device(X.0, &[x1]);
+    assert_eq!(lost(&state_of(&story)), heads(&story, &[a5, b5]));
+
+    let mut missing = story.clone();
+    missing.lose(b4);
+    assert_eq!(lost(&state_of(&missing)), heads(&story, &[a5, b3, b5]));
+    let mut missing = story.clone();
+    for step in [a3, a5, b3, b4, b5] {
+        missing.lose(step);
+    }
+    assert_eq!(lost(&state_of(&missing)), heads(&story, &[x2]));
+    missing.lose(x2);
+    assert_eq!(lost(&state_of(&missing)), BTreeSet::new());
+
+    // Without the removal, everything that does not follow A:4 acts, and A:4 is a stop.
+    let mut open = story.without(removal);
+    assert_eq!(lost(&state_of(&open)), BTreeSet::new());
+    open.cut_log(X, Some(a3));
+    let state = state_of(&open);
+    assert_eq!(lost(&state), heads(&story, &[a5]));
+    // If the end of the cut has not arrived, the log is not closed yet.
+    open.lose(a3);
+    assert_eq!(lost(&state_of(&open)), BTreeSet::new());
+    let mut state = state_of(&open);
+    let changed = give(&mut state, input(&open, a3));
+    assert_eq!(lost(&state), heads(&story, &[a5]));
+    assert!(changed.logs.contains(&X));
+}
+
+/// What waits can still act, so it is not lost. What comes after a lost entry is lost with it.
+#[test]
+fn waiting_is_not_lost() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    let x1 = story.write(X, None, &[a1], file(F));
+    let x2 = story.unreadable(X, Some(x1), Content::Locked);
+    let x3 = story.write(X, Some(x2), &[], file(G));
+    story.cut_log(X, Some(x1));
+    story.lose(a1);
+    assert_eq!(lost(&state_of(&story)), BTreeSet::new());
+    // The same log, but X is removed at X:1.
+    let removal = story.cut_device(X.0, &[x1]);
+    assert_eq!(lost(&state_of(&story)), heads(&story, &[x3]));
+    let story = story.without(removal);
+    let mut missing = story.clone();
+    missing.lose(x2);
+    assert_eq!(lost(&state_of(&missing)), heads(&story, &[x3]));
+}
+
+/// The end of a chain can come from a thief, so only a `Settle` ends the message.
+#[test]
+fn nothing_else_ends_the_message() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let base = [version(a1, 1)];
+    let x1 = story.write(X, None, &[a1], vec![put(F, &base, 2)]);
+    let same = [version(x1, 0)];
+    // Later in the same chain.
+    let ends = [
+        vec![put(F, &same, 3)],
+        vec![delete(F, &same)],
+        vec![create(D, ROOT)],
+        vec![Op::Pin {
+            node: F,
+            version: same[0],
+        }],
+        vec![Op::Unpin {
+            node: F,
+            pins: vec![version(a1, 1)],
+        }],
+    ];
+    for end in ends {
+        let mut story = story.clone();
+        let x2 = story.write(X, Some(x1), &[], end);
+        story.cut_device(X.0, &[]);
+        // The same contents, and a name in `base`.
+        let ops = vec![put(F, &base, 2), delete(F, &same), put(F, &same, 3)];
+        story.write(B, None, &[a1], ops);
+        assert_eq!(lost(&state_of(&story)), heads(&story, &[x2]));
+    }
+}
+
+/// Whoever names a missing entry in `deps` has not seen those that stand for it in the order. And a
+/// name in `base` does not need one in `deps`.
+#[test]
+fn replacement_is_not_an_acknowledgement() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let ops = vec![put(F, &[version(x1, 1)], 2)];
+    let b1 = story.write(B, None, &[x2], ops);
+    story.cut_log(X, Some(x1));
+    story.lose(x2);
+    let state = state_of(&story);
+    assert_eq!(log(&state, B).tips, [(head(&story, b1), 2)].into());
+    let hash = head(&story, b1).hash;
+    assert_eq!(state.covered(hash), [hash].into());
+    assert_eq!(versions(&state, F), [op_id(&story, b1, 0)]);
+}
+
+/// The entries of removed devices that do not count, without the ones that a cut or `deps` name and
+/// those before these: they can be missing, and somebody can ask for them.
+fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
+    let mut removed: BTreeSet<DeviceId> = BTreeSet::new();
+    let mut names: Vec<Hash32> = Vec::new();
+    let mut before: BTreeMap<Hash32, Hash32> = BTreeMap::new();
+    for input in inputs {
+        match input {
+            Input::Entry(entry) => {
+                before.insert(entry.hash, entry.prev_hash);
+                if let Content::Opened(body) = &entry.content {
+                    names.extend(body.deps.iter().map(|name| name.hash));
+                }
+            }
+            Input::Cut(Cut::Device { device, logs }) => {
+                removed.insert(*device);
+                names.extend(logs.values().flatten().map(|end| end.hash));
+            }
+            Input::Cut(Cut::Log { end, .. }) => names.extend(end.map(|end| end.hash)),
+        }
+    }
+    let mut named = BTreeSet::new();
+    while let Some(hash) = names.pop() {
+        if named.insert(hash) {
+            names.extend(before.get(&hash));
+        }
+    }
+    let entries = inputs.iter().filter_map(|input| match input {
+        Input::Entry(entry) if removed.contains(&entry.at.device) => Some(entry.hash),
+        _ => None,
+    });
+    entries.filter(|hash| !named.contains(hash)).collect()
+}
+
+/// They only cause messages.
+fn check_without_uncounted(inputs: &[Input]) -> usize {
+    let uncounted = uncounted(inputs);
+    let is_counted = |input: &&Input| match input {
+        Input::Entry(entry) => !uncounted.contains(&entry.hash),
+        Input::Cut(_) => true,
+    };
+    let state = |inputs: &mut dyn Iterator<Item = &Input>| {
+        let mut state = new_state();
+        for input in inputs {
+            give(&mut state, input.clone());
+        }
+        state.snapshot()
+    };
+    let all = state(&mut inputs.iter());
+    let without = state(&mut inputs.iter().filter(is_counted));
+    assert_eq!(without_lost(all), without_lost(without));
+    uncounted.len()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    #[test]
+    fn uncounted_entries_change_nothing(
+        choices in choices(30),
+        cuts in cut_choices(),
+        seed: u64,
+    ) {
+        let (story, _) = story_with_cuts(&choices, &cuts);
+        check_without_uncounted(&random_order(&story, seed));
+    }
+}
+
+#[test]
+fn scenarios_without_uncounted_entries() {
+    let found = scenarios::all().into_iter();
+    let found: usize = found.map(|s| check_without_uncounted(&s.inputs)).sum();
+    assert!(found > 20, "{found}");
+}
+
+// Vouching
+
+/// A:1 creates a file and a folder, and X:1 to X:3 change them. X is removed at X:1. So X:2 and X:3
+/// only act if somebody vouches for them.
+fn removed_in_the_middle() -> (Story, [StepNo; 4], StepNo) {
+    let mut story = Story::default();
+    let mut ops = file(F);
+    ops.push(create(D, ROOT));
+    let a1 = story.write(A, None, &[], ops);
+    let ops = vec![put(F, &[version(a1, 1)], 2)];
+    let x1 = story.write(X, None, &[a1], ops);
+    let ops = vec![put(F, &[version(x1, 0)], 3), rename(F, D, "f")];
+    let x2 = story.write(X, Some(x1), &[], ops);
+    let x3 = story.write(X, Some(x2), &[], file(G));
+    let removal = story.cut_device(X.0, &[x1]);
+    (story, [a1, x1, x2, x3], removal)
+}
+
+fn sorted<const N: usize>(mut names: [LogHead; N]) -> [LogHead; N] {
+    names.sort_unstable();
+    names
+}
+
+/// Writes what a device has to vouch for into a new log until nothing is left. Returns how many
+/// entries this took.
+fn vouch(state: &mut FolderState, log: LogId) -> u8 {
+    let mut prev_hash = Hash32([0; 32]);
+    let mut written = 0;
+    while !state.to_vouch().is_empty() {
+        written += 1;
+        assert!(written < 10, "it never ends");
+        let body = EntryBody {
+            deps: state.deps_for(log),
+            wall_time_ms: 0,
+            ops: vec![],
+        };
+        assert_eq!(decode_body(&encode_body(&body)).as_ref(), Ok(&body));
+        let hash = Hash32([0xe0 + written; 32]);
+        state.insert([Entry {
+            at: EntryRef {
+                device: log.0,
+                incarnation: log.1,
+                seq: written.into(),
+            },
+            hash,
+            prev_hash,
+            epoch: epoch(1),
+            content: Content::Opened(body),
+        }]);
+        prev_hash = hash;
+    }
+    written
+}
+
+#[test]
+fn vouching_restores_the_tree() {
+    let (story, [.., x3], removal) = removed_in_the_middle();
+    let mut state = deliver(entries(&story.without(removal)));
+    assert_eq!(state.to_vouch(), BTreeSet::new());
+    let before = state.snapshot();
+    give(&mut state, input(&story, removal));
+    assert_eq!(state.to_vouch(), [head(&story, x3)].into());
+    assert_eq!(state.node(G), None);
+
+    assert_eq!(vouch(&mut state, B), 1);
+    assert_eq!(state.snapshot().nodes, before.nodes);
+    assert_eq!(state.to_vouch(), BTreeSet::new());
+}
+
+/// Whoever has not applied an entry of a removed device before the removal never vouches for it.
+#[test]
+fn late_entry_of_a_removed_device_is_only_reported() {
+    let (story, [a1, x1, x2, x3], removal) = removed_in_the_middle();
+    let mut state = new_state();
+    for step in [a1, x1, removal, x2, x3] {
+        let changed = give(&mut state, input(&story, step));
+        assert_eq!(changed.applied.is_empty(), step >= x2);
+    }
+    assert_eq!(state.to_vouch(), BTreeSet::new());
+    let acting = sorted([head(&story, a1), head(&story, x1)]);
+    assert_eq!(state.deps_for(B), acting);
+    assert_eq!(state.applied(), &BTreeSet::from(acting));
+    assert_eq!(notices(&state), [Notice::Recoverable(head(&story, x3))]);
+}
+
+/// Some entries here do not count. `deps_for` leaves them out, because to name an entry is to vouch
+/// for it.
+#[test]
+fn deps_for_never_names_an_uncounted_entry() {
+    for (name, uncounted) in [
+        ("removed_device_cannot_vouch_for_itself", 1),
+        ("two_removed_devices_cannot_help_each_other", 1),
+        ("forged_entry_cannot_use_a_missing_end", 1),
+        ("removals_of_two_branches_keep_the_common_part", 2),
+    ] {
+        let mut scenarios = scenarios::all().into_iter();
+        let scenario = scenarios.find(|s| s.name == name).expect("it is there");
+        // First the cuts, so that nothing acts that does not count.
+        let (cuts, entries): (Vec<_>, Vec<_>) = scenario
+            .inputs
+            .into_iter()
+            .partition(|input| matches!(input, Input::Cut(_)));
+        let mut state = new_state();
+        for input in cuts.into_iter().chain(entries.iter().cloned()) {
+            give(&mut state, input);
+        }
+        let entries = entries.into_iter().map(|input| match input {
+            Input::Entry(entry) => entry,
+            Input::Cut(_) => unreachable!(),
+        });
+        let entries: Vec<Entry> = entries.collect();
+        let acting = acting(&state, &entries);
+        assert_eq!(entries.len() - acting.len(), uncounted, "{name}");
+        let named = state.deps_for((DeviceId([0x1d; 32]), 1));
+        assert!(!named.is_empty());
+        assert!(named.iter().all(|name| acting.contains(name)), "{name}");
+        assert_eq!(state.to_vouch(), BTreeSet::new(), "{name}");
+    }
+}
+
+/// X:2 deletes, and B vouches for it. While the end of the removal has not arrived, a smaller number
+/// is enough for a deletion. Then it turns out that the end is on another branch.
+#[test]
+fn deletion_may_stop_acting() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], [file(F), file(G)].concat());
+    let pin = Op::Pin {
+        node: G,
+        version: version(a1, 3),
+    };
+    let a2 = story.write(A, Some(a1), &[], vec![pin]);
+    let unpin = Op::Unpin {
+        node: G,
+        pins: vec![version(a2, 0)],
+    };
+    let ops = vec![delete(F, &[version(a1, 1)]), unpin];
+    let x1 = story.write(X, None, &[a2], vec![]);
+    let x2 = story.write(X, Some(x1), &[], ops.clone());
+    let b1 = story.write(B, None, &[x2], vec![]);
+    let x2b = story.write(X, Some(x1), &[], vec![]);
+    let x3b = story.write(X, Some(x2b), &[], vec![]);
+    let removal = story.cut_device(X.0, &[x3b]);
+
+    let mut state = new_state();
+    for step in [a1, a2, x1, x2, b1, removal, x2b] {
+        let changed = give(&mut state, input(&story, step));
+        assert_eq!(changed.dropped, []);
+    }
+    assert!(!node(&state, F).shown);
+    assert_eq!(state.snapshot().pins, BTreeMap::new());
+    assert_eq!(notices(&state), []);
+
+    // Only the deletion stops, not the entry.
+    let changed = give(&mut state, input(&story, x3b));
+    assert_eq!(changed.applied, [head(&story, x2b), head(&story, x3b)]);
+    assert_eq!(changed.dropped, []);
+    assert_eq!(changed.nodes, [F, G].into());
+    assert!(node(&state, F).shown);
+    assert_eq!(state.snapshot().pins.len(), 1);
+    let unconfirmed = [
+        Notice::UnconfirmedDelete(op_id(&story, x2, 0)),
+        Notice::UnconfirmedUnpin(op_id(&story, x2, 1)),
+    ];
+    assert_eq!(notices(&state), unconfirmed);
+
+    // Another removal can confirm it. X:3b does not count then, and nobody vouches for it.
+    let confirmed = story.cut_device(X.0, &[x2]);
+    let mut again = state.clone();
+    let changed = give(&mut again, input(&story, confirmed));
+    assert_eq!(changed.dropped, [head(&story, x2b), head(&story, x3b)]);
+    assert_eq!(changed.nodes, [F, G].into());
+    assert!(!node(&again, F).shown);
+    assert_eq!(notices(&again), []);
+
+    // Once somebody else has done the same, there is nothing left to ask.
+    let c1 = story.write(C, None, &[a2], ops);
+    let changed = give(&mut state, input(&story, c1));
+    assert_eq!(changed.nodes, [F, G].into());
+    assert_eq!(notices(&state), []);
+}
+
+/// The number of a deletion helps only if it is smaller than that of an end that has not arrived, and
+/// only until the first removal is here.
+#[test]
+fn deletion_before_a_missing_end() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let x1 = story.write(X, None, &[a1], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![delete(F, &[version(a1, 1)])]);
+    let b1 = story.write(B, None, &[x2], vec![]);
+    let other_x2 = story.write(X, Some(x1), &[], vec![]);
+    let other_x3 = story.write(X, Some(other_x2), &[], vec![]);
+    let same_number = story.cut_device(X.0, &[other_x2]);
+    let larger_number = story.cut_device(X.0, &[other_x3]);
+    let is_here = story.cut_device(X.0, &[x1]);
+    let names_no_log = story.cut_device(X.0, &[]);
+
+    let cases = [
+        (vec![larger_number], true),
+        (vec![same_number], false),
+        (vec![same_number, larger_number], true),
+        (vec![larger_number, is_here], false),
+        (vec![larger_number, names_no_log], false),
+    ];
+    for (cuts, acts) in cases {
+        let mut state = new_state();
+        for step in [a1, x1, x2, b1].iter().chain(&cuts) {
+            give(&mut state, input(&story, *step));
+        }
+        assert_eq!(node(&state, F).shown, !acts, "{cuts:?}");
+        let notice = Notice::UnconfirmedDelete(op_id(&story, x2, 0));
+        let notices = notices(&state);
+        assert_eq!(notices.contains(&notice), !acts, "{cuts:?}");
+    }
+}
+
+/// There is nothing to ask if a pin keeps a version that does not act.
+#[test]
+fn unpin_of_a_pin_without_effect_is_not_reported() {
+    let mut story = Story::default();
+    let y1 = story.write(Y, None, &[], file(F));
+    let pin = Op::Pin {
+        node: F,
+        version: version(y1, 1),
+    };
+    let a1 = story.write(A, None, &[], vec![pin]);
+    let unpin = Op::Unpin {
+        node: F,
+        pins: vec![version(a1, 0)],
+    };
+    let x1 = story.write(X, None, &[a1], vec![unpin]);
+    let b1 = story.write(B, None, &[x1], vec![]);
+    story.cut_device(X.0, &[]);
+    let mut state = state_of(&story);
+    let unconfirmed = Notice::UnconfirmedUnpin(op_id(&story, x1, 0));
+    assert_eq!(notices(&state), [unconfirmed]);
+    let removal = story.cut_device(Y.0, &[]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.nodes, [F].into());
+    assert_eq!(notices(&state), [Notice::Recoverable(head(&story, y1))]);
+    // Somebody vouches for the version, so it is back, and so is the question.
+    let b2 = story.write(B, Some(b1), &[y1], vec![]);
+    let changed = give(&mut state, input(&story, b2));
+    assert_eq!(changed.nodes, [F].into());
+    assert_eq!(notices(&state), [unconfirmed]);
+}
+
+#[test]
+fn applied_ends_survive_a_restart() {
+    let (story, [a1, x1, _, x3], removal) = removed_in_the_middle();
+    let mut state = deliver(entries(&story.without(removal)));
+    let ends = BTreeSet::from([head(&story, a1), head(&story, x3)]);
+    assert_eq!(state.applied(), &ends);
+    give(&mut state, input(&story, removal));
+    assert_eq!(state.to_vouch(), [head(&story, x3)].into());
+    assert_eq!(state.applied(), &ends);
+
+    for seed in 0..50 {
+        // The entries before an applied one were applied too, so they change nothing.
+        let more = ends.iter().copied().chain([head(&story, x1)]).collect();
+        for applied in [ends.clone(), more] {
+            let mut again = FolderState::new(B.0, applied, []);
+            for input in random_order(&story, seed) {
+                give(&mut again, input);
+            }
+            assert_eq!(again.to_vouch(), state.to_vouch());
+            assert_eq!(again.applied(), &ends);
+        }
+    }
+    // Without them, nothing tells that X:3 acted once.
+    let mut forgetful = new_state();
+    give(&mut forgetful, input(&story, removal));
+    for entry in entries(&story.without(removal)) {
+        forgetful.insert([entry]);
+    }
+    assert_eq!(forgetful.to_vouch(), BTreeSet::new());
+
+    // X:3 stays after the vouching too: whoever else vouches for it can be removed as well.
+    vouch(&mut state, B);
+    assert!(state.applied().contains(&head(&story, x3)));
+}
+
+/// Y vouches for X:1. If Y is removed too, B has to do it. If B is removed, nobody asks it to.
+#[test]
+fn removed_device_vouches_for_nothing() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let y1 = story.write(Y, None, &[x1], vec![]);
+    story.cut_device(X.0, &[]);
+    let mut state = state_of(&story);
+    assert!(node(&state, F).shown);
+    let removal = story.cut_device(Y.0, &[y1]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.dropped, [head(&story, x1)]);
+    assert_eq!(state.to_vouch(), [head(&story, x1)].into());
+    // The entry of Y still counts.
+    assert_eq!(log(&state, Y).tips.len(), 1);
+
+    let removal = story.cut_device(B.0, &[]);
+    give(&mut state, input(&story, removal));
+    assert_eq!(state.to_vouch(), BTreeSet::new());
+}
+
+/// An entry can only vouch if it can be read, together with all before it. But it does not have to
+/// act.
+#[test]
+fn waiting_entry_vouches_and_an_unreadable_one_does_not() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let c1 = story.write(C, None, &[], vec![]);
+    let b1 = story.write(B, None, &[], vec![]);
+    let b2 = story.write(B, Some(b1), &[x1, c1], vec![]);
+    story.cut_device(X.0, &[]);
+    let state = state_of(&story.without(c1));
+    assert!(node(&state, F).shown);
+    let mut lost = story.clone();
+    lost.lose(c1);
+    let state = state_of(&lost);
+    assert!(node(&state, F).shown);
+    assert_eq!(log(&state, B).stops.len(), 1);
+
+    for content in [Content::Locked, Content::Damaged, Content::NewerFormat] {
+        for unreadable in [b1, b2] {
+            let mut state = new_state();
+            for input in story.build() {
+                let input = match input {
+                    Input::Entry(entry) if entry.hash == head(&story, unreadable).hash => {
+                        let content = content.clone();
+                        Input::Entry(Entry { content, ..entry })
+                    }
+                    other => other,
+                };
+                give(&mut state, input);
+            }
+            assert_eq!(state.node(F), None);
+            // Later the entry can be read.
+            let changed = give(&mut state, input(&story, unreadable));
+            assert!(changed.applied.contains(&head(&story, x1)));
+            assert!(node(&state, F).shown);
+        }
+    }
+}
+
+/// The entry that somebody vouches for can arrive later, and the one before it even later.
+#[test]
+fn vouched_entry_is_asked_for() {
+    let (mut story, [a1, x1, x2, x3], removal) = removed_in_the_middle();
+    let b1 = story.write(B, None, &[a1, x3], vec![]);
+    let mut state = new_state();
+    for step in [a1, removal, b1] {
+        give(&mut state, input(&story, step));
+    }
+    let [x1, x2, x3] = [x1, x2, x3].map(|step| (step, head(&story, step)));
+    assert_eq!(state.missing(), sorted([x1.1, x3.1]));
+    give(&mut state, input(&story, x3.0));
+    assert_eq!(state.missing(), sorted([x1.1, x2.1]));
+    give(&mut state, input(&story, x2.0));
+    assert_eq!(state.missing(), [x1.1]);
+    let changed = give(&mut state, input(&story, x1.0));
+    assert!(changed.applied.contains(&x3.1));
+    assert_eq!(state.missing(), []);
+}
+
+/// A thief can write names that nobody knows. Once its device is removed, nobody asks for them, unless
+/// somebody vouches for the entry.
+#[test]
+fn names_in_uncounted_entries_are_not_asked_for() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    let c1 = story.write(C, None, &[], vec![]);
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[a1], vec![]);
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let x4 = story.write(X, Some(x3), &[c1], vec![]);
+    let b1 = story.write(B, None, &[x2], vec![]);
+    let removal = story.cut_device(X.0, &[x1]);
+    let mut state = new_state();
+    for step in [x1, x2, x4] {
+        give(&mut state, input(&story, step));
+    }
+    let [a1, c1, x3] = [a1, c1, x3].map(|step| head(&story, step));
+    assert_eq!(state.missing(), sorted([a1, c1, x3]));
+    give(&mut state, input(&story, removal));
+    assert_eq!(state.missing(), []);
+    give(&mut state, input(&story, b1));
+    assert_eq!(state.missing(), [a1]);
+}
+
+/// The log of B was closed before its last entry. All of it still acts. A new log has to go on, and
+/// it names the end of the old one.
+#[test]
+fn new_log_names_the_closed_one() {
+    let mut story = Story::default();
+    let b1 = story.write(B, None, &[], file(F));
+    let b2 = story.write(B, Some(b1), &[], file(G));
+    story.cut_log(B, Some(b1));
+    let state = state_of(&story);
+    assert!(node(&state, G).shown);
+    assert!(!state.can_continue(B));
+    let new = (B.0, 2);
+    assert!(state.can_continue(new));
+    assert_eq!(state.deps_for(new), [head(&story, b2)]);
+
+    // What is written after an end that has not arrived could be lost.
+    let mut waiting = Story::default();
+    let b1 = waiting.write(B, None, &[], file(F));
+    let b2 = waiting.write(B, Some(b1), &[], file(G));
+    waiting.cut_log(B, Some(b2));
+    waiting.lose(b2);
+    let state = state_of(&waiting);
+    assert_eq!(log(&state, B).end, LogEnd::Waiting);
+    assert!(!state.can_continue(B));
+}
+
+/// The log of B has stopped at a damaged entry, so nothing in it can vouch any more.
+#[test]
+fn vouch_goes_into_a_readable_branch() {
+    let (mut story, [a1, .., x3], removal) = removed_in_the_middle();
+    let b1 = story.write(B, None, &[a1], vec![]);
+    let b2 = story.unreadable(B, Some(b1), Content::Damaged);
+    story.write(B, Some(b2), &[x3], vec![]);
+    let mut state = deliver(entries(&story.without(removal)));
+    give(&mut state, input(&story, removal));
+    assert!(!state.can_continue(B));
+    assert_eq!(state.to_vouch(), [head(&story, x3)].into());
+    let new = (B.0, 2);
+    assert!(state.can_continue(new));
+    assert_eq!(vouch(&mut state, new), 1);
+    assert!(node(&state, G).shown);
+}
+
+/// So many branches of a removed device do not fit into one entry. Most of them wait for the last
+/// one, so they act only when that one is named too.
+#[test]
+fn large_vouch_fits_into_entries() {
+    const MANY: u32 = 4000;
+    let mut story = Story::default();
+    let last = story.write((X.0, 3), None, &[], file(F));
+    let mut entries = entries(&story);
+    let other = Entry {
+        at: EntryRef {
+            device: X.0,
+            incarnation: 1,
+            seq: 1,
+        },
+        content: Content::Opened(EntryBody {
+            deps: vec![head(&story, last)],
+            wall_time_ms: 0,
+            ops: vec![],
+        }),
+        ..entries[0].clone()
+    };
+    entries.extend((0..MANY).map(|no| {
+        let mut hash = [1; 32];
+        hash[..4].copy_from_slice(&no.to_be_bytes());
+        let hash = Hash32(hash);
+        Entry {
+            hash,
+            ..other.clone()
+        }
+    }));
+    let mut state = new_state();
+    state.insert(entries);
+    // The end has not arrived. So the log is not closed yet, and the names of its entries wait.
+    let lost = story.write((X.0, 3), Some(last), &[], vec![]);
+    let removal = story.cut_device(X.0, &[lost]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.dropped.len(), MANY as usize + 1);
+    assert_eq!(state.to_vouch().len(), MANY as usize + 1);
+    assert_eq!(vouch(&mut state, B), 2);
+    assert!(node(&state, F).shown);
 }
