@@ -8,7 +8,8 @@ use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use wire::{
-    ChunkRef, DeviceId, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
+    ChunkRef, DeviceId, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op,
+    VersionId,
 };
 
 // The order of the devices is A < B < C < X < Y.
@@ -217,7 +218,7 @@ fn recoverable(state: &Snapshot) -> BTreeSet<LogHead> {
 #[test]
 fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), 106);
+    assert_eq!(names.len(), 123);
     let names: Vec<&str> = names.into_iter().collect();
     scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
 }
@@ -632,6 +633,159 @@ mod corners_without_a_scenario {
         s.write(B, None, &[], vec![settle(misplaced, 2)]);
         assert_eq!(rejected(&s.build()).len(), 1);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
+    }
+
+    /// C:1 names an entry of X only to settle it. If there is no such entry, all entries of X with
+    /// smaller numbers stand in for it, as for a name in `deps`. It does not matter whether X is
+    /// closed.
+    #[test]
+    fn settle_makes_later_without_the_whole_name() {
+        type Change = fn(&mut LogHead, x1: Hash32);
+        let changes: [(u64, Change); 8] = [
+            // X:3 is missing.
+            (4, |_, _| {}),
+            (4, |last, _| last.hash = Hash32([7; 32])),
+            (4, |last, x1| last.hash = x1),
+            (4, |last, _| last.entry.seq = 9),
+            // Only X:1 has a smaller number, or none has.
+            (3, |last, _| last.entry.seq = 2),
+            (2, |last, _| last.entry.seq = 1),
+            // Nothing in these logs acts.
+            (2, |last, _| last.entry.device = Y.0),
+            (2, |last, _| last.entry.incarnation = 2),
+        ];
+        for (i, (time, change)) in changes.into_iter().enumerate() {
+            for closed in [false, true] {
+                let (mut s, [a1, x1, x2]) = two_edits();
+                let x3 = s.write(X, Some(x2), &[], vec![]);
+                s.lose(x3);
+                if closed {
+                    s.cut_log(X, None);
+                }
+                let mut last = head(&s, x3);
+                change(&mut last, head(&s, x1).hash);
+                let c1 = s.write(C, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+                assert_eq!(times(&state_of(&s))[&head(&s, c1)], time, "{i}");
+            }
+        }
+
+        // An entry in a wrong place does not exist.
+        let (mut s, [a1, _, x2]) = two_edits();
+        let misplaced = s.write(X, Some(x2), &[], vec![]);
+        s.set_number(misplaced, 4);
+        let c1 = s.write(C, None, &[a1], vec![settle(misplaced, 1)]);
+        assert_eq!(rejected(&s.build()).len(), 1);
+        assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
+    }
+
+    /// The names are made up. All entries here would stand in for them, B:2 itself and those after
+    /// it too. Only B:1 is left, and B:2 follows it anyway. Without the names, all times are the same.
+    #[test]
+    fn made_up_name_does_not_make_an_entry_follow_itself() {
+        let history = |made_up: bool| {
+            let mut s = Story::default();
+            let b1 = s.write(B, None, &[], vec![]);
+            let settles = [B, C].map(|(device, incarnation)| Op::Settle {
+                last: LogHead {
+                    entry: EntryRef {
+                        device,
+                        incarnation,
+                        seq: 9,
+                    },
+                    hash: Hash32([7; 32]),
+                },
+                count: 9,
+            });
+            let ops = if made_up { settles.to_vec() } else { vec![] };
+            let b2 = s.write(B, Some(b1), &[], ops);
+            let b3 = s.write(B, Some(b2), &[], vec![]);
+            let c1 = s.write(C, None, &[b3], vec![]);
+            let expected = [(b3, 3), (c1, 4)].map(|(step, time)| (head(&s, step), time));
+            assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
+        };
+        history(false);
+        history(true);
+    }
+
+    /// C was removed, so nothing is settled. But C:1 still acts, and it is later than X:2.
+    #[test]
+    fn settle_of_a_removed_device_is_later_too() {
+        let (mut s, [a1, _, x2]) = two_edits();
+        let c1 = s.write(C, None, &[a1], vec![settle(x2, 1)]);
+        s.cut_device(C.0, &[c1]);
+        assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
+    }
+
+    #[test]
+    fn every_settle_of_an_entry_makes_it_later() {
+        let (s, [a1, x1, x2]) = two_edits();
+        for both in [[x1, x2], [x2, x1]] {
+            let mut s = s.clone();
+            let c1 = s.write(C, None, &[a1], both.map(|last| settle(last, 1)).to_vec());
+            assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
+        }
+    }
+
+    /// An `Ack` in C:1 would say nothing about X:2, although C:1 is later.
+    #[test]
+    fn settled_entry_is_not_covered() {
+        let (mut s, [a1, _, x2]) = two_edits();
+        let c1 = s.write(C, None, &[a1], vec![settle(x2, 2)]);
+        let head = head(&s, c1);
+        assert_eq!(times(&state_of(&s))[&head], 4);
+        assert_eq!(covered(&s.build(), head.hash), hashes(&s, &[a1, c1]));
+    }
+
+    /// B:2 stands in for no entry that Y:1 has made up, because it follows Y:1 through C:1 and B:1. So
+    /// B:2 is still later than X:1, which stands in for the missing X:2. The same with a made-up name
+    /// in `deps`: it does not make Y:1 wait, because the log of B is closed.
+    #[test]
+    fn entry_that_follows_does_not_stand_in() {
+        for in_deps in [false, true] {
+            let mut s = Story::default();
+            let missing = s.write(B, None, &[], vec![]);
+            s.set_number(missing, 9);
+            s.lose(missing);
+            let y1 = if in_deps {
+                s.write(Y, None, &[missing], vec![])
+            } else {
+                s.write(Y, None, &[], vec![settle(missing, 1)])
+            };
+            let c1 = s.write(C, None, &[y1], vec![]);
+            let b1 = s.write(B, None, &[c1], vec![]);
+            let x1 = s.write(X, None, &[y1, b1], vec![]);
+            let x2 = s.write(X, Some(x1), &[], vec![]);
+            let b2 = s.write(B, Some(b1), &[], vec![settle(x2, 1)]);
+            s.lose(x2);
+            s.cut_log(B, None);
+            let expected = [(y1, 1), (c1, 2), (x1, 4), (b2, 5)];
+            let expected = expected.map(|(step, time)| (head(&s, step), time));
+            assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
+        }
+    }
+
+    /// X has a fork. X:3a cannot act, and all entries of X with smaller numbers would stand in for
+    /// it. But X:1b follows B:1, and so does X:2b. That leaves only X:1a.
+    #[test]
+    fn settle_cannot_make_a_circle() {
+        let mut s = Story::default();
+        let x1a = s.write(X, None, &[], vec![]);
+        let x2a = s.unreadable(X, Some(x1a), Content::Damaged);
+        let x3a = s.write(X, Some(x2a), &[], vec![rename(F, ROOT, "x")]);
+        let b1 = s.write(B, None, &[], vec![settle(x3a, 1)]);
+        let x1b = s.write(X, None, &[b1], vec![]);
+        let x2b = s.write(X, Some(x1b), &[], vec![]);
+        let expected = [(x1a, 1), (b1, 2), (x2b, 4)].map(|(step, time)| (head(&s, step), time));
+        assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
+
+        // Here the entry with the `Settle` has such a number itself.
+        let mut s = Story::default();
+        let x1a = s.write(X, None, &[], vec![]);
+        let x2a = s.unreadable(X, Some(x1a), Content::Damaged);
+        let x3a = s.write(X, Some(x2a), &[], vec![rename(F, ROOT, "x")]);
+        let x1b = s.write(X, None, &[], vec![settle(x3a, 1)]);
+        let expected = [(x1a, 1), (x1b, 2)].map(|(step, time)| (head(&s, step), time));
+        assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
     }
 
     /// X:2 acts after the end of the log, so the user sees that X:3 is damaged. That X:4 is settled

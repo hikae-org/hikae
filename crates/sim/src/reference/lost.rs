@@ -10,8 +10,9 @@ use super::entries::{is_readable, ops};
 use super::logs::Logs;
 
 /// The entries that a `Settle` names: its `last` entry and those before it, `count` in total. Only
-/// a `Settle` in an acting entry of a device that was not removed counts. It only ends the message
-/// about the loss of these entries.
+/// a `Settle` in an acting entry of a device that was not removed counts. Here it only ends the
+/// message about the loss of these entries. That its own entry is later than they are is a matter of
+/// the logical time.
 fn settled(logs: &Logs) -> BTreeSet<Hash32> {
     let mut settled = BTreeSet::new();
     for hash in &logs.acting {

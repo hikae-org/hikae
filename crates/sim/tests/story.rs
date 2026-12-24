@@ -395,6 +395,21 @@ fn settle_does_without_a_removed_step() {
     assert_eq!(settled(&shorter), [(3, 3), (1, 8)]);
     assert_eq!(settled(&shorter.without(x2)), [(2, 2)]);
 
+    // With a count of 0, only the order matters. It stays as long as there is an entry to name.
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let b1 = story.write(B, None, &[], vec![settle(x2, 0)]);
+    let before = entry(&story, x1).head();
+    let without = |story: &Story, step| body(&entry(&story.without(step), b1)).ops.clone();
+    assert_eq!(without(&story, x1).len(), 1);
+    let moved = [Op::Settle {
+        last: before,
+        count: 0,
+    }];
+    assert_eq!(without(&story, x2), moved);
+    assert_eq!(without(&story.without(x2), x1), []);
+
     // A Settle of nothing is gone, and the operations after it are named by their new places.
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![]);
@@ -626,7 +641,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 106] = [
+const NAMES: [&str; 123] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -733,9 +748,26 @@ const NAMES: [&str; 106] = [
     "question_stays_until_every_pin_is_gone",
     "renamed_folder_lives_again",
     "rename_before_a_confirmed_deletion_is_reported",
+    "settled_rename_does_not_come_back",
+    "settled_folder_and_pin_do_not_come_back",
+    "settle_orders_after_what_acts",
+    "settle_orders_without_its_last_entry",
+    "made_up_name_does_not_undo_later_order",
+    "moves_are_written_again_from_the_top",
+    "pin_of_a_replaced_version_is_written_again",
+    "made_up_name_wins_until_a_real_one_acts",
+    "name_written_again_may_win",
+    "declined_move_may_block_a_later_one",
+    "order_passes_through_the_settling_entry",
+    "settling_is_not_seeing_a_rename",
+    "order_after_a_damaged_end",
+    "count_zero_settles_nothing",
+    "places_continue_in_the_next_entry",
+    "answer_is_written_again",
+    "restoring_does_not_answer_for_others",
 ];
 /// Each of these stands for two histories.
-const TWICE: [&str; 23] = [
+const TWICE: [&str; 38] = [
     "new_folder_keeps_the_deleted_one",
     "only_a_missing_entry_splits_a_chain",
     "log_that_goes_past_its_end_stops_visibly",
@@ -759,12 +791,29 @@ const TWICE: [&str; 23] = [
     "kept_folder_stays",
     "circle_can_hide_who_was_later",
     "renamed_folder_lives_again",
+    "settled_rename_does_not_come_back",
+    "settled_folder_and_pin_do_not_come_back",
+    "settle_orders_after_what_acts",
+    "settle_orders_without_its_last_entry",
+    "pin_of_a_replaced_version_is_written_again",
+    "made_up_name_wins_until_a_real_one_acts",
+    "name_written_again_may_win",
+    "declined_move_may_block_a_later_one",
+    "order_passes_through_the_settling_entry",
+    "settling_is_not_seeing_a_rename",
+    "order_after_a_damaged_end",
+    "count_zero_settles_nothing",
+    "places_continue_in_the_next_entry",
+    "answer_is_written_again",
+    "restoring_does_not_answer_for_others",
 ];
 /// Each of these stands for three.
-const THRICE: [&str; 3] = [
+const THRICE: [&str; 5] = [
     "every_kind_of_lost_change_is_reported",
     "unread_entry_of_a_removed_device_stops_nothing",
     "removed_voucher_is_replaced_by_another",
+    "made_up_name_does_not_undo_later_order",
+    "moves_are_written_again_from_the_top",
 ];
 
 #[test]
@@ -773,7 +822,7 @@ fn scenarios_are_listed() {
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
     assert_eq!(names, NAMES);
-    assert_eq!(BTreeSet::from(NAMES).len(), 106);
+    assert_eq!(BTreeSet::from(NAMES).len(), 123);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,

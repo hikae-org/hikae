@@ -1868,6 +1868,51 @@
       ]
     },
     {
+      "name": "a Settle without a count",
+      "body": [
+        {
+          "hex": "225552530a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+          "times": 1
+        }
+      ],
+      "usual": [
+        {
+          "hex": "225552530a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+          "times": 1
+        }
+      ]
+    },
+    {
+      "name": "a Settle with a written count of 0",
+      "body": [
+        {
+          "hex": "225752550a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e11000",
+          "times": 1
+        }
+      ],
+      "usual": [
+        {
+          "hex": "225552530a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+          "times": 1
+        }
+      ]
+    },
+    {
+      "name": "a Settle without a count and one of the same entry with a count",
+      "body": [
+        {
+          "hex": "225552530a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1225752550a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e11001",
+          "times": 1
+        }
+      ],
+      "usual": [
+        {
+          "hex": "225552530a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1225752550a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e11001",
+          "times": 1
+        }
+      ]
+    },
+    {
       "name": "a Settle of 1 entry",
       "body": [
         {
@@ -2981,26 +3026,6 @@
         }
       ],
       "error": "repeated item: chunks"
-    },
-    {
-      "name": "no count in a Settle",
-      "body": [
-        {
-          "hex": "225552530a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
-          "times": 1
-        }
-      ],
-      "error": "missing: count"
-    },
-    {
-      "name": "count 0",
-      "body": [
-        {
-          "hex": "225752550a510a2d0a20d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d211010000000000000018041220e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e11000",
-          "times": 1
-        }
-      ],
-      "error": "missing: count"
     },
     {
       "name": "count above 32 bits",

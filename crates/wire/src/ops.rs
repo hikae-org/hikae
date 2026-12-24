@@ -60,17 +60,23 @@ pub enum Op {
         pins: Vec<VersionId>,
     },
     /// The author or the user has decided about these entries. So there is no message about their
-    /// loss. This does nothing else: it does not vouch for the entries, replaces no versions, does
-    /// not end the stop of a log and does not keep the entries from being applied. If they are, the
-    /// user is still asked about a [`Delete`](Op::Delete) or an [`Unpin`](Op::Unpin) of a removed
-    /// device in them.
+    /// loss. The entry with this operation also comes later in the order of operations, as if its
+    /// `deps` named `last`. So if the entries are applied after all, their names and places do not
+    /// win.
     ///
-    /// If their changes were written again, this comes after all of them, in the same entry or in
-    /// a later one of the same branch.
+    /// This does nothing else: it does not wait for the entries or vouch for them, replaces no
+    /// versions, does not end the stop of a log and does not keep the entries from being applied.
+    /// If they are, the user is still asked about a [`Delete`](Op::Delete) or an
+    /// [`Unpin`](Op::Unpin) of a removed device in them.
+    ///
+    /// With a count above 0, this comes after all changes that were written again, in the same
+    /// entry or in a later one of the same branch. With 0, no entry is settled, and only the order
+    /// changes.
     Settle {
-        /// The last of the entries, in any log. It may be missing.
+        /// The last of the entries, in any log. As long as it is missing, nothing is settled, but
+        /// the order is the same as with a missing entry in `deps`.
         last: LogHead,
-        /// How many entries: `last` and those before it on its branch, at least 1. The device that
+        /// How many entries: `last` and those before it on its branch, or none. The device that
         /// wrote this has read all of them, but a reader also counts those that it cannot read.
         count: u32,
     },
@@ -446,7 +452,7 @@ fn decode_settle(bytes: &[u8]) -> Result<Op, WireError> {
     }
     Ok(Op::Settle {
         last: last.required()?,
-        count: count.required_nonzero()?,
+        count: count.or_zero(),
     })
 }
 

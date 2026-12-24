@@ -13,10 +13,11 @@
 //! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
 //!   acting entry of a device that was not removed. It names its `last` entry and those before it on
 //!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
-//!   early at the first entry of the log or before a missing one. If the log, the number and the
-//!   hash of `last` do not belong together, or the entry is missing, nothing is settled yet, and
-//!   nothing waits for it. This only ends [`Notice::Recoverable`] for the settled entries.
-//!   They act, or do not act, as before.
+//!   early at the first entry of the log or before a missing one. With a count of 0, nothing is
+//!   settled. If the log, the number and the hash of `last` do not belong together, or the entry is
+//!   missing, nothing is settled yet, and nothing waits for it. This only ends
+//!   [`Notice::Recoverable`] for the settled entries. They act, or do not act, as before. The
+//!   `Settle` also counts for [`Order::time`], even if nothing is settled.
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
@@ -51,15 +52,22 @@ impl From<OpId> for VersionId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Order {
     /// The logical time of the entry: one more than the largest time among the entries it
-    /// follows, and 1 if there are none. For an entry in `deps` that does not act, the acting
-    /// entries of its log with smaller numbers stand in.
+    /// follows, and 1 if there are none. It follows the entry before it, those in its `deps`, and
+    /// the `last` entry of each [`Settle`](wire::Op::Settle) in it, whether its device was removed
+    /// or not. If a named entry does not act or is not here, the acting entries of its log with
+    /// smaller numbers stand in, except this entry itself and those that follow it by real names.
+    /// It makes no difference which entries that do not act are here.
     ///
     /// So an acting entry has a larger time than all acting entries that its author had seen. There
-    /// is one exception: a log has a fork, some entries do not act here, because they are missing,
-    /// cannot be read or do not count, and the entries that stand in for others would make a circle
-    /// together with real names. Those are left out, and an older name or place can win. Once the
-    /// entries that did not act do, the order is right. This does not change which versions are
-    /// closed.
+    /// is one exception: the entries that stand in for others would make a circle together with real
+    /// names. Those are left out, and an older name or place can win. For this, some entries must not
+    /// act here, because they are missing, cannot be read or do not count, and there has to be a fork
+    /// or a made-up name. Without a fork, a made-up name does this only if another entry of the
+    /// circle needs one to stand in and does not follow the entry with the made-up name by real
+    /// names.
+    ///
+    /// The order is right once the entries that were really named act. A new name for the node helps
+    /// too. None of this changes which versions are closed.
     pub time: u64,
     pub at: EntryRef,
     /// Decides between two branches of one log.

@@ -1,4 +1,4 @@
-//! Attacks the rules about cut logs, vouching and logical time on the reference.
+//! Attacks the rules about cut logs, vouching, lost entries and logical time on the reference.
 //!
 //! These rules decide what is left of a folder after a stolen device is removed. Most tests go
 //! through all histories of a small size. In such a history, the entries are numbered in the
@@ -14,10 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use hikae_sim::reference::{covered, rejected, run, to_vouch};
-use hikae_sim::story::{StepNo, Story, version};
+use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
-use model::snapshot::{LogEnd, Notice, OpId, Snapshot, Stop};
-use wire::{ChunkRef, DeviceId, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, Op, VersionId};
+use model::snapshot::{LogEnd, NodeView, Notice, OpId, Snapshot, Stop};
+use wire::{
+    ChunkRef, DeviceId, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op,
+    VersionId,
+};
 
 // Notation
 
@@ -136,6 +139,31 @@ fn saw(items: &[Item], entry: usize) -> Set {
     named.fold(own, |set, named| set | branch(items, named))
 }
 
+/// For each entry, all that any number of links lead to.
+fn follow(links: &[Set]) -> Vec<Set> {
+    let mut reached = links.to_vec();
+    for middle in 0..links.len() {
+        let further = reached[middle];
+        for reached in reached.iter_mut().filter(|reached| has(**reached, middle)) {
+            *reached |= further;
+        }
+    }
+    reached
+}
+
+fn reached(real: &[Set], replaced: &[Set]) -> Vec<Set> {
+    let links = real.iter().zip(replaced);
+    let links: Vec<Set> = links.map(|(real, replaced)| real | replaced).collect();
+    follow(&links)
+}
+
+/// There is an entry from which links lead back to it.
+fn has_circle(reached: &[Set]) -> bool {
+    (0..)
+        .zip(reached)
+        .any(|(entry, reached)| has(*reached, entry))
+}
+
 /// All histories of one size.
 #[derive(Clone, Copy)]
 struct Space {
@@ -143,6 +171,8 @@ struct Space {
     entries: usize,
     /// A log can have several first entries.
     roots: bool,
+    /// Also the histories that differ only in the order of two independent entries.
+    every_order: bool,
 }
 
 impl Space {
@@ -168,7 +198,7 @@ impl Space {
             if let Some((last, before)) = items.split_last() {
                 let last_no = before.len();
                 let is_independent = item.prev != Some(last_no) && !has(item.deps, last_no);
-                if is_independent && item < *last {
+                if is_independent && item < *last && !self.every_order {
                     continue;
                 }
             }
@@ -523,35 +553,199 @@ impl History {
                     .any(|end| number(entry) < number(end))
     }
 
-    /// The logical time of each acting entry, and for each of them, all entries that any links lead
-    /// to from there. This is before links are left out, so it shows the circles.
-    fn times(&self, acting: Set) -> (BTreeMap<usize, u64>, BTreeMap<usize, Set>) {
-        let number = |entry: usize| self.entries[entry].at.seq;
-        let mut real = BTreeMap::new();
-        let mut replaced = BTreeMap::new();
+    /// The entries that somebody has settled. A `Settle` names one and tells how many to count,
+    /// back along the branch. This can be 0. It does not matter what is in them, but a missing one
+    /// ends the branch.
+    ///
+    /// It counts only in an acting entry of a device that was not removed, and only if the log, the
+    /// number and the hash of the named entry are right.
+    fn settled(&self, acting: Set, here: Set, cuts: &[SmallCut]) -> Set {
+        let mut settled = 0;
+        let mut by = acting;
         for entry in members(acting) {
-            let Item { prev, deps, .. } = self.items[entry];
-            real.insert(entry, prev.map_or(0, one) | deps & acting);
-            let instead = members(deps & !acting).flat_map(|named| {
-                let same_log = self.of_log(self.items[named].log) & acting;
-                members(same_log).filter(move |other| number(*other) < number(named))
-            });
-            replaced.insert(entry, instead.fold(0, |set, other| set | one(other)));
-        }
-        let mut reached: BTreeMap<usize, Set> = members(acting)
-            .map(|entry| (entry, real[&entry] | replaced[&entry]))
-            .collect();
-        for _ in members(acting) {
-            for entry in members(acting) {
-                let further = members(reached[&entry]).fold(0, |set, next| set | reached[&next]);
-                *reached.get_mut(&entry).expect("it acts") |= further;
+            if self.is_removed(self.items[entry].log, cuts) {
+                by &= !one(entry);
             }
         }
+        for (_, op) in members(by).flat_map(|entry| self.ops(entry)) {
+            let Op::Settle { last, count } = op else {
+                continue;
+            };
+            let mut next = members(here).find(|entry| self.head(*entry) == *last);
+            let mut left = *count;
+            while let Some(entry) = next.filter(|_| left > 0) {
+                settled |= one(entry);
+                left -= 1;
+                next = self.items[entry].prev.filter(|prev| has(here, *prev));
+            }
+        }
+        settled
+    }
+
+    /// The entries that can be read, but do not act and will not act by themselves any more: those
+    /// of removed devices that do not count, and in closed logs those after a damaged or a missing
+    /// one.
+    fn lost(&self, acting: Set, here: Set, cuts: &[SmallCut]) -> Set {
+        let damaged = members(here)
+            .filter(|entry| matches!(self.entries[*entry].content, Content::Damaged))
+            .fold(0, |set, entry| set | one(entry));
+        let counted = self.counted(here, cuts);
+        let lost = members(here & self.readable & !acting).filter(|entry| {
+            let log = self.items[*entry].log;
+            let before = self.branch(*entry) & !one(*entry);
+            self.is_removed(log, cuts) && !has(counted, *entry)
+                || self.is_closed(log, here, cuts) && before & (damaged | !here) != 0
+        });
+        lost.fold(0, |set, entry| set | one(entry))
+    }
+
+    fn changes_files(&self, entry: usize) -> bool {
+        self.ops(entry).any(|(_, op)| {
+            matches!(
+                op,
+                Op::Create { .. }
+                    | Op::Put { .. }
+                    | Op::Move { .. }
+                    | Op::Delete { .. }
+                    | Op::Pin { .. }
+                    | Op::Unpin { .. }
+            )
+        })
+    }
+
+    /// The lost entries that the user is asked about: they change files, and nobody has settled
+    /// them.
+    fn asked_about(&self, acting: Set, here: Set, cuts: &[SmallCut]) -> Set {
+        let left = self.lost(acting, here, cuts) & !self.settled(acting, here, cuts);
+        members(left)
+            .filter(|entry| self.changes_files(*entry))
+            .fold(0, |set, entry| set | one(entry))
+    }
+
+    /// The last entry of each chain. A chain has all of these entries on one branch, up to a
+    /// missing one. If it is a part of another chain, it is left out.
+    fn ends_of_chains(&self, entries: Set, here: Set) -> Set {
+        let is_continued = |entry: usize| {
+            members(entries & !one(entry)).any(|later| {
+                let after = self.branch(later) & !self.branch(entry);
+                has(self.branch(later), entry) && after & !here == 0
+            })
+        };
+        let ends = members(entries).filter(|entry| !is_continued(*entry));
+        ends.fold(0, |set, entry| set | one(entry))
+    }
+
+    /// How an honest device settles these entries, each as the last entry and the count. One
+    /// `Settle` is for entries that follow each other. Between them, there can be only entries that
+    /// it has read and that change no files. All others would be settled without anybody having
+    /// seen what they do.
+    fn settle_only(&self, asked: Set, acting: Set, here: Set, settled: Set) -> Vec<(usize, u32)> {
+        let is_skipped = |entry: usize| {
+            has(here & self.readable & !acting & !settled, entry) && !self.changes_files(entry)
+        };
+        let mut found = BTreeSet::new();
+        for end in members(self.ends_of_chains(asked, here)) {
+            let branch = std::iter::successors(Some(end), |entry| self.items[*entry].prev);
+            // The last entry of this part, how many have been counted, and how many of them are up
+            // to the first one that has to be settled.
+            let mut part: Option<(usize, u32, u32)> = None;
+            for entry in branch {
+                part = match part {
+                    _ if has(asked, entry) => {
+                        let (last, counted, _) = part.unwrap_or((entry, 0, 0));
+                        Some((last, counted + 1, counted + 1))
+                    }
+                    Some((last, counted, needed)) if is_skipped(entry) => {
+                        Some((last, counted + 1, needed))
+                    }
+                    _ => {
+                        found.extend(part.map(|(last, _, needed)| (last, needed)));
+                        None
+                    }
+                };
+            }
+            found.extend(part.map(|(last, _, needed)| (last, needed)));
+        }
+        found.into_iter().collect()
+    }
+
+    /// The names that the entry has in its `Settle` operations.
+    fn settle_names(&self, entry: usize) -> impl Iterator<Item = LogHead> {
+        self.ops(entry).filter_map(|(_, op)| match op {
+            Op::Settle { last, .. } => Some(*last),
+            _ => None,
+        })
+    }
+
+    /// The entry with exactly this log, number and hash. A made-up name has none.
+    fn named(&self, head: LogHead) -> Option<usize> {
+        (0..self.entries.len()).find(|entry| self.head(*entry) == head)
+    }
+
+    /// Like `deps`, for the names in `Settle`. Made-up ones are left out.
+    fn named_by_settle(&self, entry: usize) -> Set {
+        let named = self.settle_names(entry).filter_map(|head| self.named(head));
+        named.fold(0, |set, named| set | one(named))
+    }
+
+    /// Like [`saw`], but the author had also seen what it settles.
+    fn saw(&self, entry: usize) -> Set {
+        let own = self.branch(entry);
+        let named = members(own).fold(0, |set, entry| set | self.named_by_settle(entry));
+        saw(&self.items, entry) | self.branches(named)
+    }
+
+    /// The real links of each of these entries: to the one before it, and to those of them that it
+    /// names in `deps` or in a `Settle`.
+    fn real_links(&self, acting: Set) -> Vec<Set> {
+        let links = |(entry, item): (usize, &Item)| {
+            if !has(acting, entry) {
+                return 0;
+            }
+            let named = item.deps | self.named_by_settle(entry);
+            item.prev.map_or(0, one) | named & acting
+        };
+        self.items.iter().enumerate().map(links).collect()
+    }
+
+    /// The replacements for the names of each acting entry, as far as the names count for this.
+    ///
+    /// A name in `deps` and one in `Settle` are the same. If an acting entry has exactly this name,
+    /// it needs no replacement. If not, all acting entries of the log with smaller numbers replace
+    /// it, except the entry itself and those that come after it by real links alone.
+    fn replacements(&self, acting: Set, counts: impl Fn(usize, LogHead) -> bool) -> Vec<Set> {
+        let after = follow(&self.real_links(acting));
+        let mut replacements = vec![0; self.items.len()];
+        for entry in members(acting) {
+            let deps = members(self.items[entry].deps).map(|named| self.head(named));
+            for name in deps.chain(self.settle_names(entry)) {
+                let acts = self.named(name).is_some_and(|named| has(acting, named));
+                if acts || !counts(entry, name) {
+                    continue;
+                }
+                for other in members(acting) {
+                    let at = self.entries[other].at;
+                    let is_smaller = at.log() == name.entry.log() && at.seq < name.entry.seq;
+                    if is_smaller && other != entry && !has(after[other], entry) {
+                        replacements[entry] |= one(other);
+                    }
+                }
+            }
+        }
+        replacements
+    }
+
+    /// The logical time of each acting entry. And for each entry, all that these links lead to,
+    /// before those in a circle are left out. So this shows the circles.
+    fn times(&self, acting: Set) -> (BTreeMap<usize, u64>, Vec<Set>) {
+        let real = self.real_links(acting);
+        let replaced = self.replacements(acting, |_, _| true);
+        let reached = reached(&real, &replaced);
         let mut times = BTreeMap::new();
-        while times.len() < real.len() {
+        while times.len() < acting.count_ones() as usize {
             for entry in members(acting) {
-                let kept = members(replaced[&entry]).filter(|other| !has(reached[other], entry));
-                let links = members(real[&entry]).chain(kept);
+                let kept = members(replaced[entry]).filter(|other| !has(reached[*other], entry));
+                let links = members(real[entry]).chain(kept);
                 let known: Option<Vec<u64>> = links.map(|link| times.get(&link).copied()).collect();
                 if let Some(known) = known {
                     times.insert(entry, 1 + known.into_iter().max().unwrap_or(0));
@@ -559,6 +753,54 @@ impl History {
             }
         }
         (times, reached)
+    }
+
+    /// What each entry does, in short. A version is the number of its entry and its operation.
+    fn describe_ops(&self) -> String {
+        let node = |id: &NodeId| format!("{:x}", id.0[0]);
+        let names = |ids: &[VersionId]| {
+            let ids = ids.iter().map(|id| match id {
+                VersionId::OtherEntry { hash, op } => format!("#{}.{op}", self.find(*hash)),
+                VersionId::SameEntry { op } => format!("same.{op}"),
+            });
+            ids.collect::<Vec<_>>().join(", ")
+        };
+        let mut text = String::new();
+        for (entry, op) in (0..self.items.len()).flat_map(|entry| self.ops(entry)) {
+            let op = match op {
+                Op::Create {
+                    node: id,
+                    parent,
+                    name,
+                } => format!("Create {} in {} as {name}", node(id), node(parent)),
+                Op::Move {
+                    node: id,
+                    parent,
+                    name,
+                } => format!("Move {} to {} as {name}", node(id), node(parent)),
+                Op::Put { node: id, base, .. } => format!("Put {} [{}]", node(id), names(base)),
+                Op::Delete { node: id, base } => format!("Delete {} [{}]", node(id), names(base)),
+                Op::Pin { node: id, version } => {
+                    format!("Pin {} [{}]", node(id), names(&[*version]))
+                }
+                Op::Unpin { node: id, pins } => format!("Unpin {} [{}]", node(id), names(pins)),
+                _ => continue,
+            };
+            text += &format!("#{entry}: {op}\n");
+        }
+        text
+    }
+
+    /// What this operation has written.
+    fn written(&self, id: OpId) -> Manifest {
+        let (_, op) = self
+            .ops(self.find(id.entry))
+            .nth(id.op.into())
+            .expect("the version is there");
+        match op {
+            Op::Put { manifest, .. } => manifest.clone(),
+            _ => panic!("not a version of a file: {op:?}"),
+        }
     }
 
     // What the reference says
@@ -604,10 +846,26 @@ impl History {
             } else {
                 ", unreadable"
             };
+            let settled = self.ops(entry).filter_map(|(_, op)| match op {
+                Op::Settle { last, count } => Some((*last, *count)),
+                _ => None,
+            });
+            let settled = settled.map(|(last, count)| {
+                let last = self.named(last).map_or_else(
+                    || {
+                        let at = last.entry;
+                        let device = at.device.0[0];
+                        format!("made-up {device:x}/{}:{}", at.incarnation, at.seq)
+                    },
+                    name,
+                );
+                format!(", settles {count} up to {last}")
+            });
             text += &format!(
-                "{} after {prev}, names [{}]{missing}{unreadable}\n",
+                "{} after {prev}, names [{}]{}{missing}{unreadable}\n",
                 name(entry),
-                names(item.deps)
+                names(item.deps),
+                settled.collect::<String>(),
             );
         }
         for cut in cuts {
@@ -718,6 +976,7 @@ fn small(logs: &'static [LogId], entries: usize) -> Space {
         logs,
         entries,
         roots: true,
+        every_order: false,
     }
 }
 
@@ -1230,19 +1489,18 @@ fn check_arrivals(table: &Table) -> u64 {
 /// If the author of an entry had seen another one and both act, the entry has a larger time. This
 /// has to hold although only names are left of what is missing.
 ///
-/// The only exception is a circle: links and replacements lead from the seen entry to the one that
-/// named it. That is the later entry or one before it on its branch. If several of them named it,
-/// they are all in the circle. See [`circle_can_hide_who_was_later`]. Without a fork,
-/// there are no circles at all.
+/// The only exception is a circle, see [`check_order`] and [`circle_can_hide_who_was_later`].
+/// Without a fork and without made-up names, there are no circles at all.
 #[test]
 fn later_entry_has_a_later_time() {
+    let turned = Turned::default();
     small(&[X, B], 5).each_in_parallel(|items| {
         let history = History::new(&[X, B], items, own_files);
-        check_times(&Table::new(&history, &history.all_closed()));
+        check_times(&Table::new(&history, &history.all_closed()), &turned);
     });
     small(&[X, B, C], 4).each_in_parallel(|items| {
         let history = History::new(&[X, B, C], items, own_files);
-        check_times(&Table::new(&history, &history.all_closed()));
+        check_times(&Table::new(&history, &history.all_closed()), &turned);
     });
 
     for list in [
@@ -1250,37 +1508,198 @@ fn later_entry_has_a_later_time() {
         circle_with_one_replacement(),
     ] {
         let history = History::new(&[C, X, B], &list, own_files);
-        check_times(&Table::new(&history, &history.all_closed()));
+        check_times(&Table::new(&history, &history.all_closed()), &turned);
     }
 }
 
-fn check_times(table: &Table) {
+/// The same with a `Settle` in one of the entries, which names anything. Its log does not have to
+/// be closed, and nothing waits for the named entry. The name vouches for nothing, and an `Ack`
+/// does not confirm the entry.
+#[test]
+fn settle_makes_an_entry_later() {
+    let turned = Turned::default();
+    each_settle(&[X, B, C], 3, 1, |history| {
+        for cuts in few_cuts(history) {
+            check_times(&Table::new(history, &cuts), &turned);
+        }
+    });
+    each_settle(&[X, B], 3, 1, |history| {
+        check_covered(history, &history.all_closed());
+        check_covered(history, &[]);
+    });
+    assert!(turned.without_fork.into_inner() > 0);
+
+    // Y:1 settles a made-up entry of C, then come Y:2, X:1 after Y:1, X:2 and X:3. C:1 names Y:2
+    // and X:3. As C:1 comes after Y:1, it does not replace the made-up entry. Otherwise there
+    // would be a circle without X:3, and C:1 would not be later than X:2.
+    let list = items(&[
+        (0, None, &[]),
+        (0, Some(0), &[]),
+        (1, None, &[0]),
+        (1, Some(2), &[]),
+        (1, Some(3), &[]),
+        (2, None, &[1, 4]),
+    ]);
+    let history = History::new(&[Y, X, C], &list, |entry| {
+        let mut ops = own_files(entry);
+        ops.extend((entry == 0).then(|| settle_made_up(C, 9, 1)));
+        ops
+    });
+    let cuts = history.all_closed();
+    let turned = Turned::default();
+    check_times(&Table::new(&history, &cuts), &turned);
+    let state = history.state(history.all() & !one(4), &cuts);
+    assert_eq!(
+        [0, 1, 2, 3, 5].map(|entry| state.time(entry)),
+        [1, 2, 2, 3, 4]
+    );
+}
+
+/// No cut, all logs closed before their first entries, and a removal of X that takes nothing away.
+fn few_cuts(history: &History) -> [Vec<SmallCut>; 3] {
+    let ends = history.last_of_branches(history.of_device(X.0));
+    [
+        vec![],
+        history.all_closed(),
+        vec![history.removal(X.0, ends)],
+    ]
+}
+
+/// How often an entry was not later than one that its author had seen.
+#[derive(Debug, Default)]
+struct Turned {
+    with_fork: AtomicU64,
+    without_fork: AtomicU64,
+}
+
+/// Calls `visit` for every history of this size with this many `Settle`s in its entries.
+///
+/// Each names any earlier entry, of its own log too, or a made-up one of any log. The number of a
+/// made-up one is up to the first that is not used, and the hash belongs to no entry.
+fn each_settle(
+    logs: &'static [LogId],
+    entries: usize,
+    settles: usize,
+    visit: impl Fn(&History) + Sync,
+) {
+    let space = Space {
+        every_order: true,
+        ..small(logs, entries)
+    };
+    space.each_in_parallel(|items| {
+        let number = |entry: usize| branch(items, entry).count_ones() as u64;
+        let mut names: Vec<(usize, Op)> = Vec::new();
+        for by in 0..items.len() {
+            names.extend((0..by).map(|named| (by, settle(StepNo(named), 1))));
+            for (log, id) in logs.iter().enumerate() {
+                let of_log = (0..items.len()).filter(|entry| items[*entry].log == log);
+                // Nothing can replace number 1.
+                let numbers = 2..=of_log.map(number).max().unwrap_or(0) + 1;
+                names.extend(numbers.map(|seq| (by, settle_made_up(*id, seq, 1))));
+            }
+        }
+        for chosen in lists_of(&names, settles) {
+            let history = History::new(logs, items, |entry| {
+                let mut ops = own_files(entry);
+                let of_entry = chosen.iter().filter(|(by, _)| *by == entry);
+                ops.extend(of_entry.map(|(_, settle)| settle.clone()));
+                ops
+            });
+            visit(&history);
+        }
+    });
+}
+
+/// All ways to take this many different ones.
+fn lists_of<T: Clone>(all: &[T], count: usize) -> Vec<Vec<T>> {
+    if count == 0 {
+        return vec![vec![]];
+    }
+    let mut lists = Vec::new();
+    for (number, first) in all.iter().enumerate() {
+        for mut list in lists_of(&all[number + 1..], count - 1) {
+            list.push(first.clone());
+            lists.push(list);
+        }
+    }
+    lists
+}
+
+/// A `Settle` for an entry that nobody has written.
+fn settle_made_up((device, incarnation): LogId, seq: u64, count: u32) -> Op {
+    let entry = EntryRef {
+        device,
+        incarnation,
+        seq,
+    };
+    let hash = Hash32([7; 32]);
+    Op::Settle {
+        last: LogHead { entry, hash },
+        count,
+    }
+}
+
+fn check_times(table: &Table, turned: &Turned) {
     let history = table.history;
     table.check_what_acts();
-    let has_fork = history.has_fork();
     for (here, state) in table.each() {
-        let (times, reached) = history.times(state.acting);
-        let mut acting = members(state.acting);
-        let has_circle = acting.any(|entry| has(reached[&entry], entry));
-        assert!(has_fork || !has_circle, "{}", table.describe(here));
-        for entry in members(state.acting) {
-            let what = || format!("#{entry} {}", table.describe(here));
-            assert_eq!(state.time(entry), times[&entry], "{}", what());
-            let seen = saw(&history.items, entry) & state.acting & !one(entry);
-            let branch = history.branch(entry);
-            for seen in members(seen) {
-                let mut named_by = members(branch)
-                    .filter(|by| has(history.branches(history.items[*by].deps), seen));
-                let is_in_a_circle =
-                    !has(branch, seen) && named_by.all(|by| has(reached[&seen], by));
-                assert!(
-                    is_in_a_circle || state.time(entry) > state.time(seen),
-                    "it is not later than #{seen}, {}",
-                    what()
-                );
+        let what = || table.describe(here);
+        let times = check_order(history, state, turned, &what);
+        for (entry, time) in times {
+            assert_eq!(state.time(entry), time, "#{entry} {}", what());
+        }
+    }
+}
+
+/// An acting entry is later than every acting one that its author had seen, also if a `Settle`
+/// tells so.
+///
+/// There is one exception. None of the entries acts through whose names the author had seen it, and
+/// all entries that have these names are in a circle: links and replacements lead there from the
+/// seen entry. Without a fork, every circle needs a replacement for a made-up name, and it belongs
+/// to an entry that does not come after the entry with this number by real links.
+///
+/// Returns the times. They come from the rule, not from the reference.
+fn check_order(
+    history: &History,
+    state: &State,
+    turned: &Turned,
+    what: &dyn Fn() -> String,
+) -> BTreeMap<usize, u64> {
+    let (times, reached) = history.times(state.acting);
+    let has_fork = history.has_fork();
+    if !has_fork && has_circle(&reached) {
+        let before = follow(&history.real_links(history.all()));
+        let replaced = history.replacements(state.acting, |entry, name| {
+            members(before[entry]).any(|other| history.entries[other].at == name.entry)
+        });
+        let real = history.real_links(state.acting);
+        assert!(!has_circle(&self::reached(&real, &replaced)), "{}", what());
+    }
+    for entry in members(state.acting) {
+        let branch = history.branch(entry);
+        for seen in members(history.saw(entry) & state.acting & !one(entry)) {
+            if times[&entry] > times[&seen] {
+                continue;
+            }
+            let counter = if has_fork {
+                &turned.with_fork
+            } else {
+                &turned.without_fork
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            let what = || format!("#{entry} is not later than #{seen} {}", what());
+            assert!(!has(branch, seen), "{}", what());
+            for by in members(branch) {
+                let named = history.items[by].deps | history.named_by_settle(by);
+                for named in members(named).filter(|named| has(history.branch(*named), seen)) {
+                    assert!(!has(state.acting, named), "{}", what());
+                    assert!(has(reached[seen], by), "{}", what());
+                }
             }
         }
     }
+    times
 }
 
 /// The scenario `replaced_entries_keep_the_order`: C:1, C:2, X:1 names C:2, X:2, B:1 names C:2 and
@@ -1369,31 +1788,216 @@ fn circle_can_hide_who_was_later() {
     }
 }
 
-/// Names of missing entries can lead from one branch of a fork to the other and back. The times are
-/// still found, and the order of arrival does not matter.
+/// Names of missing entries can lead from one branch of a fork to the other and back, and made-up
+/// names from one log to another. The times are still found, and the order of arrival does not
+/// matter.
 #[test]
 fn time_has_no_loops() {
     let circles = AtomicU64::new(0);
+    let turned = Turned::default();
     small(&[X, B], 5).each_in_parallel(|items| {
-        let history = History::new(&[X, B], items, own_files);
-        let cuts = history.all_closed();
-        for here in subsets(history.all()) {
-            let acting = history.accepted(here);
-            let (_, reached) = history.times(acting);
-            if !members(acting).any(|entry| has(reached[&entry], entry)) {
-                continue;
-            }
-            circles.fetch_add(1, Ordering::Relaxed);
-            let mut inputs = history.receive(here, &cuts);
-            let state = history.state_of(&inputs).snapshot;
-            inputs.reverse();
-            for _ in 0..inputs.len() {
-                inputs.rotate_left(1);
-                assert_eq!(run(&inputs), state, "{}", history.describe(here, &cuts));
+        check_circles(&History::new(&[X, B], items, own_files), &circles, &turned);
+    });
+    assert!(circles.load(Ordering::Relaxed) > 0);
+    each_settle(&[X, B], 4, 1, |history| {
+        check_circles(history, &circles, &turned)
+    });
+    assert!(circles.into_inner() > 100);
+    assert!(turned.with_fork.into_inner() > 0);
+    assert!(turned.without_fork.into_inner() > 0);
+}
+
+fn check_circles(history: &History, circles: &AtomicU64, turned: &Turned) {
+    let cuts = history.all_closed();
+    for here in subsets(history.all()) {
+        let (_, reached) = history.times(history.accepted(here));
+        if !has_circle(&reached) {
+            continue;
+        }
+        circles.fetch_add(1, Ordering::Relaxed);
+        let what = || history.describe(here, &cuts);
+        let state = history.state(here, &cuts);
+        for (entry, time) in check_order(history, &state, turned, &what) {
+            assert_eq!(state.time(entry), time, "#{entry} {}", what());
+        }
+        let mut inputs = history.receive(here, &cuts);
+        inputs.reverse();
+        for _ in 0..inputs.len() {
+            inputs.rotate_left(1);
+            assert_eq!(run(&inputs), state.snapshot, "{}", what());
+        }
+    }
+}
+
+/// No device has continued one branch of its log after it had seen another one, directly or through
+/// what others have named. A device that sees two branches starts a new log.
+fn is_careful(history: &History) -> bool {
+    let seen = follow(&history.real_links(history.all()));
+    (0..history.items.len()).all(|entry| {
+        let log = history.of_log(history.items[entry].log);
+        seen[entry] & log & !history.branch(entry) == 0
+    })
+}
+
+fn forked_logs(history: &History) -> usize {
+    let branches = |log| history.last_of_branches(history.of_log(log)).count_ones();
+    let logs = 0..history.logs.len();
+    logs.filter(|log| branches(*log) > 1).count()
+}
+
+/// A fork in one log is not enough for a circle, if its device starts a new log once it sees the
+/// fork. If it goes on, there are circles.
+#[test]
+fn one_fork_makes_no_circle() {
+    let careless = AtomicU64::new(0);
+    for (logs, entries) in [(&[X, B][..], 5), (&[X, B, C], 4)] {
+        small(logs, entries).each_in_parallel(|items| {
+            check_forks(&History::new(logs, items, |_| vec![]), &careless);
+        });
+    }
+    assert!(careless.into_inner() > 0);
+}
+
+fn check_forks(history: &History, careless: &AtomicU64) {
+    let is_allowed = !is_careful(history) || forked_logs(history) > 1;
+    for here in subsets(history.all()) {
+        let (_, reached) = history.times(history.accepted(here));
+        if has_circle(&reached) {
+            assert!(is_allowed, "{}", history.describe(here, &[]));
+            careless.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// X starts a new log, whose first entry has a `Settle` for the end of each branch of the old one.
+/// Whatever has arrived, this entry is later than everything that acts on any of the branches.
+///
+/// The exception needs somebody else whose log has a fork too, and who goes on with one of its
+/// branches after the new entry of X. See [`other_forks_can_bring_an_old_name_back`].
+#[test]
+fn new_log_is_later_than_every_branch() {
+    let (forked, turned) = (AtomicU64::new(0), AtomicU64::new(0));
+    each_new_log(4, |history, new| {
+        check_new_log(history, new, &turned);
+        let branches = history.last_of_branches(history.of_log(0)).count_ones();
+        forked.fetch_add(u64::from(branches > 1), Ordering::Relaxed);
+    });
+    assert!(forked.into_inner() > 100);
+    assert!(turned.into_inner() > 0);
+}
+
+/// Calls `visit` for every history of X and B with so many entries, then the first entry of the new
+/// log of X, and then one more entry of B or none. The second argument is the entry in the new log.
+/// It names what the old log has seen, or nothing: an entry in between can have been broken.
+fn each_new_log(entries: usize, visit: impl Fn(&History, usize) + Sync) {
+    small(&[X, B], entries).each_in_parallel(|items| {
+        let old = History::new(&[X, B, X_NEW], items, own_files);
+        let (of_x, new) = (old.of_log(0), items.len());
+        if of_x == 0 {
+            return;
+        }
+        let ends = members(old.last_of_branches(of_x)).map(|end| settle(StepNo(end), 0));
+        let ops: Vec<Op> = own_files(new).into_iter().chain(ends).collect();
+        let links = follow(&old.real_links(old.all()));
+        let seen = members(of_x).fold(0, |set, entry| set | links[entry]) & old.of_log(1);
+        for deps in BTreeSet::from([0, old.last_of_branches(seen)]) {
+            let first = Item {
+                log: 2,
+                prev: None,
+                deps,
+            };
+            let history = with(&old, first, ops.clone());
+            visit(&history, new);
+            for prev in std::iter::once(None).chain(members(old.of_log(1)).map(Some)) {
+                let next = Item {
+                    log: 1,
+                    prev,
+                    deps: one(new),
+                };
+                visit(&with(&history, next, own_files(new + 1)), new);
             }
         }
     });
-    assert!(circles.into_inner() > 100);
+}
+
+fn check_new_log(history: &History, new: usize, turned: &AtomicU64) {
+    let cuts = history.all_closed();
+    for here in subsets(history.all()).filter(|here| has(*here, new)) {
+        let what = || history.describe(here, &cuts);
+        let state = history.state(here, &cuts);
+        let mut of_x = members(state.acting & history.of_log(0));
+        if of_x.any(|old| state.time(old) >= state.time(new)) {
+            assert!(!is_careful(history), "{}", what());
+            turned.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// X:1 names B:2 and gives f a name. X:2 is damaged, and X:1 was missing for a while. So X has
+/// written everything again in a new log, with a `Settle` for X:2. Then X:1 is found. B:2, C:2 and
+/// X:2 are not there.
+///
+/// In the short history, B goes on with another branch after the new entry of X. In the long one,
+/// B and C have gone back to old copies, and neither has seen its other branch: C names the new
+/// entry of X, and B names C:2. In both, the replacements make a circle, so nothing says any more
+/// that the new entry of X is later than X:1, and the old name wins. The contents are right. The
+/// name is right too as soon as any of the missing entries is there.
+#[test]
+fn other_forks_can_bring_an_old_name_back() {
+    let logs = [A, B, C, X_NEW, X];
+    let short = items(&[
+        (0, None, &[]),
+        (1, None, &[]),
+        (1, Some(1), &[]),
+        (3, None, &[0, 2]),
+        (3, Some(3), &[]),
+        (4, None, &[0, 2]),
+        (1, None, &[5]),
+    ]);
+    let long = items(&[
+        (0, None, &[]),
+        (1, None, &[]),
+        (1, Some(1), &[]),
+        (3, None, &[0, 2]),
+        (3, Some(3), &[]),
+        (4, None, &[0, 2]),
+        (2, None, &[]),
+        (2, Some(6), &[]),
+        (2, None, &[5]),
+        (1, None, &[7]),
+    ]);
+    let [b2, x1, x2, new, c2] = [2, 3, 4, 5, 7];
+    for (list, missing, careful) in [
+        (short, one(b2) | one(x2), false),
+        (long, one(b2) | one(x2) | one(c2), true),
+    ] {
+        let history = History::new(&logs, &list, |entry| match entry {
+            0 => vec![create(F, ROOT, "f"), put(F, &[], 0)],
+            3 => vec![put(F, &[version(StepNo(0), 1)], 1), rename(F, ROOT, "old")],
+            5 => vec![
+                put(F, &[version(StepNo(0), 1), version(StepNo(x1), 0)], 1),
+                rename(F, ROOT, "new"),
+                settle(StepNo(x2), 1),
+            ],
+            _ => vec![],
+        });
+        assert_eq!(is_careful(&history), careful);
+        let cuts = history.all_closed();
+        for arrived in subsets(missing) {
+            let here = history.all() & !missing | arrived;
+            let state = history.state(here, &cuts);
+            assert_eq!(state.acting, here);
+            let node = &state.snapshot.nodes[&F];
+            let name = if arrived == 0 { "old" } else { "new" };
+            assert_eq!(node.place, Some((ROOT, name.to_owned())), "{arrived:b}");
+            let written: Vec<usize> = node
+                .versions
+                .iter()
+                .map(|version| history.find(version.id.entry))
+                .collect();
+            assert_eq!(written, [new]);
+        }
+    }
 }
 
 /// A removal that names one log of the device ends all others before their first entry, also those
@@ -1549,6 +2153,8 @@ struct World {
     cuts: Vec<SmallCut>,
     /// In an exchange, the removals arrive before the entries.
     cuts_first: bool,
+    /// The next entry has this too.
+    settle: Option<Op>,
 }
 
 impl World {
@@ -1573,6 +2179,7 @@ impl World {
             hidden: 0,
             cuts: Vec::new(),
             cuts_first: false,
+            settle: None,
         }
     }
 
@@ -1629,7 +2236,8 @@ impl World {
     /// Adds an entry to the log of the device.
     fn write(&mut self, device: usize, deps: Set) -> usize {
         let Device { log, last, .. } = self.devices[device];
-        let ops = own_files(self.history.items.len());
+        let mut ops = own_files(self.history.items.len());
+        ops.extend(self.settle.take());
         let item = Item {
             log,
             prev: last,
@@ -1834,6 +2442,7 @@ fn each_raid(entries: usize, devices: usize, visit: impl Fn(World, bool) + Sync)
         logs: &RAID[..2],
         entries,
         roots: true,
+        every_order: false,
     };
     space.each_in_parallel(|items| {
         let all = one(items.len()) - 1;
@@ -1993,6 +2602,7 @@ fn each_double_raid(logs: &'static [LogId], entries: usize, visit: impl Fn(World
         logs: &logs[..2],
         entries,
         roots: true,
+        every_order: false,
     };
     space.each_in_parallel(|items| {
         let all = one(items.len()) - 1;
@@ -2619,6 +3229,1850 @@ fn updated_program_reads_the_rest() {
     }
 }
 
+// Lost and settled entries
+
+/// Compares the messages about lost entries with the rules. Then takes every `Settle` away. Apart
+/// from these messages and what depends on the logical time, nothing may change. The entries keep
+/// their hashes for this, so everything else can be compared.
+///
+/// Returns the entries that the messages name.
+fn check_messages(history: &History, here: Set, cuts: &[SmallCut]) -> Set {
+    let mut inputs = history.receive(here, cuts);
+    let state = history.state_of(&inputs);
+    check_what_acts(history, here, cuts, &state);
+    let what = || history.describe(here, cuts);
+    check_what_depends_on_time(history, &state, &what);
+    let named = state
+        .snapshot
+        .notices
+        .iter()
+        .filter_map(|notice| match notice {
+            Notice::Recoverable(head) => Some(head),
+            _ => None,
+        });
+    let named = history.find_all(named);
+    let asked = history.asked_about(state.acting, here, cuts);
+    assert_eq!(named, history.ends_of_chains(asked, here), "{}", what());
+
+    for input in &mut inputs {
+        if let Input::Entry(entry) = input
+            && let Content::Opened(body) = &mut entry.content
+        {
+            // They come last, so the numbers of the other operations stay.
+            body.ops.retain(|op| !matches!(op, Op::Settle { .. }));
+        }
+    }
+    let states = [state.snapshot, history.state_of(&inputs).snapshot];
+    // A `Move` that is left out does not count as a new name for a deleted file. Which one that is
+    // depends on the times.
+    let mut notices = states.iter().flat_map(|state| &state.notices);
+    let is_skipped = notices.any(|notice| matches!(notice, Notice::MoveSkipped(_)));
+    let [with, without] = states.map(|state| {
+        let mut state = without_time(without_offers(state));
+        let is_kept = |notice: &Notice| !matches!(notice, Notice::RenamedAndDeleted(_));
+        state
+            .notices
+            .retain(|notice| !is_skipped || is_kept(notice));
+        state
+    });
+    assert_eq!(with, without, "{}", what());
+    named
+}
+
+/// Compares the times, the places and the order of the versions with the rules.
+fn check_what_depends_on_time(history: &History, state: &State, what: &dyn Fn() -> String) {
+    let (times, _) = history.times(state.acting);
+    for (head, time) in state.snapshot.logs.values().flat_map(|log| &log.tips) {
+        assert_eq!(*time, times[&history.find(head.hash)], "{}", what());
+    }
+    let mut order: Vec<usize> = members(state.acting).collect();
+    order.sort_by_key(|entry| {
+        let Entry { at, hash, .. } = history.entries[*entry];
+        (times[entry], at, hash)
+    });
+    let mut places = expected_places(history, &order);
+    let mut created = BTreeMap::new();
+    for (entry, op) in order.iter().flat_map(|entry| history.ops(*entry)) {
+        if let Op::Create { node, .. } = op {
+            created.entry(*node).or_insert(history.entries[entry].hash);
+        }
+    }
+    for (id, node) in &state.snapshot.nodes {
+        assert_eq!(node.place, places.remove(id), "{}", what());
+        let smallest = node.created.map(|created| created.entry);
+        assert_eq!(smallest, created.remove(id), "{}", what());
+        for version in &node.versions {
+            let time = times[&history.find(version.id.entry)];
+            assert_eq!(version.order.time, time, "{}", what());
+        }
+        let is_sorted = node.versions.is_sorted_by(|one, two| one.order > two.order);
+        assert!(is_sorted, "{}", what());
+    }
+    assert!(places.is_empty() && created.is_empty(), "{}", what());
+}
+
+/// Without the times and the places, and without what follows from them.
+fn without_time(mut snapshot: Snapshot) -> Snapshot {
+    for time in snapshot
+        .logs
+        .values_mut()
+        .flat_map(|log| log.tips.values_mut())
+    {
+        *time = 0;
+    }
+    for node in snapshot.nodes.values_mut() {
+        node.place = None;
+        for version in &mut node.versions {
+            version.order.time = 0;
+        }
+        node.versions.sort_by_key(|version| version.order);
+        // A folder without a version is shown for what is in it.
+        node.shown = !node.versions.is_empty();
+        // Which `Create` is the smallest one depends on the times.
+        node.created = None;
+    }
+    snapshot
+        .notices
+        .retain(|notice| !matches!(notice, Notice::MoveSkipped(_) | Notice::NoParent(_)));
+    snapshot
+}
+
+/// What has become of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Read,
+    /// It can be read, but it changes no files.
+    Empty,
+    Damaged,
+    Locked,
+    NewerFormat,
+    Missing,
+}
+
+/// Takes the entry away or makes it unreadable. Returns those that are still here.
+fn suffer(history: &mut History, entry: usize, fate: Fate, here: Set) -> Set {
+    let content = match fate {
+        Fate::Read | Fate::Empty => return here,
+        Fate::Missing => return here & !one(entry),
+        Fate::Damaged => Content::Damaged,
+        Fate::Locked => Content::Locked,
+        Fate::NewerFormat => Content::NewerFormat,
+    };
+    history.set_content(entry, content);
+    here
+}
+
+/// All lists with one of the choices in each place. The choices can depend on the place.
+fn lists<T: Clone>(length: usize, choices: impl Fn(usize) -> Vec<T>) -> Vec<Vec<T>> {
+    let mut lists = vec![vec![]];
+    for place in 0..length {
+        let choices = choices(place);
+        let longer = lists.iter().flat_map(|list: &Vec<T>| {
+            choices.iter().map(move |choice| {
+                let mut list = list.clone();
+                list.push(choice.clone());
+                list
+            })
+        });
+        lists = longer.collect();
+    }
+    lists
+}
+
+fn in_parallel<T: Sync>(list: &[T], visit: impl Fn(&T) + Sync) {
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS as usize {
+            let visit = &visit;
+            let part = list.iter().skip(thread).step_by(THREADS as usize);
+            scope.spawn(move || part.for_each(visit));
+        }
+    });
+}
+
+/// An earlier operation of the same entry.
+fn earlier(op: u16) -> VersionId {
+    VersionId::SameEntry { op }
+}
+
+/// A `Settle`: the last entry and the count.
+type Answer = (usize, u32);
+
+const LOSS: &[LogId] = &[A, Y, X, C, B];
+
+/// Changes of X that can be lost.
+///
+/// A:1 creates two files, and Y:1 is empty. Then come the entries of X, and each changes something
+/// else. C:1 perhaps names one of them, and perhaps settles something. B:1 writes the contents and
+/// the name of X again, and its `Put` names every version of X. This alone ends no message. Then
+/// B:1 settles something. It names Y:1, so it waits as long as that is missing.
+#[derive(Clone)]
+struct Loss {
+    /// For each entry of X, the one before it.
+    before: Vec<Option<usize>>,
+    fates: Vec<Fate>,
+    named_by_c: Option<usize>,
+    settled_by_c: Option<Answer>,
+    settled_by_b: Vec<Answer>,
+}
+
+impl Loss {
+    const FIRST: usize = 2;
+
+    fn of_x(&self) -> std::ops::Range<usize> {
+        Self::FIRST..Self::FIRST + self.fates.len()
+    }
+
+    fn c1(&self) -> usize {
+        self.of_x().end
+    }
+
+    fn b1(&self) -> usize {
+        self.of_x().end + 1
+    }
+
+    /// As everybody sees it who has all of it.
+    fn history(&self) -> History {
+        let mut list = items(&[(0, None, &[]), (1, None, &[])]);
+        list.extend(self.before.iter().map(|prev| Item {
+            log: 2,
+            prev: *prev,
+            deps: if prev.is_none() { one(0) } else { 0 },
+        }));
+        for (log, deps) in [(3, one(0) | self.named_by_c.map_or(0, one)), (4, 0b11)] {
+            let prev = None;
+            list.push(Item { log, prev, deps });
+        }
+        History::new(LOSS, &list, |entry| self.ops(entry))
+    }
+
+    fn ops(&self, entry: usize) -> Vec<Op> {
+        let of_a = |op| version(StepNo(0), op);
+        let answer = |(last, count): &Answer| settle(StepNo(*last), *count);
+        if entry == 0 {
+            let (node, version) = (G, earlier(3));
+            return vec![
+                create(F, ROOT, "f"),
+                put(F, &[], 1),
+                create(G, ROOT, "g"),
+                put(G, &[], 1),
+                Op::Pin { node, version },
+            ];
+        }
+        if entry == self.c1() {
+            return self.settled_by_c.iter().map(answer).collect();
+        }
+        if entry == self.b1() {
+            let mut base = vec![of_a(1)];
+            base.extend(self.of_x().map(|entry| version(StepNo(entry), 0)));
+            let mut ops = vec![put(F, &base, 2), rename(F, ROOT, "x")];
+            ops.extend(self.settled_by_b.iter().map(answer));
+            return ops;
+        }
+        if !self.of_x().contains(&entry) || self.fates[entry - Self::FIRST] == Fate::Empty {
+            return vec![];
+        }
+        match (entry - Self::FIRST) % 4 {
+            0 => {
+                let (node, version) = (F, earlier(0));
+                vec![put(F, &[of_a(1)], 2), Op::Pin { node, version }]
+            }
+            1 => {
+                let (node, pins) = (G, vec![of_a(4)]);
+                vec![delete(G, &[of_a(3)]), Op::Unpin { node, pins }]
+            }
+            2 => vec![rename(F, ROOT, "x")],
+            _ => vec![create(D, ROOT, "d")],
+        }
+    }
+
+    /// The history with what has become of the entries, and those that are here.
+    fn suffered(&self) -> (History, Set) {
+        let mut history = self.history();
+        let mut here = history.all();
+        for (entry, fate) in self.of_x().zip(&self.fates) {
+            here = suffer(&mut history, entry, *fate, here);
+        }
+        (history, here)
+    }
+}
+
+/// How much [`check_losses`] has seen. It shows that the test is not empty.
+#[derive(Debug, Default)]
+struct Losses {
+    cases: AtomicU64,
+    /// With a message that a `Settle` ended.
+    ended: AtomicU64,
+    /// Where one message needed more than one `Settle`.
+    in_parts: AtomicU64,
+}
+
+/// All losses of this many entries, with everything that can end the log of X, and with every
+/// `Settle` of B.
+fn check_losses(entries: usize, forks: bool) -> Losses {
+    let before = lists(entries, |entry| {
+        let last = entry.checked_sub(1).map(|last| last + Loss::FIRST);
+        let any = std::iter::once(None).chain((0..entry).map(|entry| Some(entry + Loss::FIRST)));
+        if forks { any.collect() } else { vec![last] }
+    });
+    let fates = lists(entries, |entry| {
+        let unread = [Fate::Locked, Fate::NewerFormat][entry % 2];
+        vec![
+            Fate::Read,
+            Fate::Empty,
+            Fate::Damaged,
+            unread,
+            Fate::Missing,
+        ]
+    });
+    let some = |entry: usize| Some(entry + Loss::FIRST);
+    let mut losses = Vec::new();
+    for before in &before {
+        for fates in &fates {
+            for named_by_c in std::iter::once(None).chain((0..entries).map(some)) {
+                for settled_by_c in std::iter::once(None).chain((0..entries).map(some)) {
+                    losses.push(Loss {
+                        before: before.clone(),
+                        fates: fates.clone(),
+                        named_by_c,
+                        settled_by_c: settled_by_c.map(|entry| (entry, 1)),
+                        settled_by_b: vec![],
+                    });
+                }
+            }
+        }
+    }
+    let seen = Losses::default();
+    in_parallel(&losses, |loss| check_loss(loss, &seen));
+    seen
+}
+
+fn check_loss(loss: &Loss, seen: &Losses) {
+    let (silent, here) = loss.suffered();
+    let of_x = silent.of_log(2);
+    let b1 = loss.b1();
+    let entries = loss.fates.len() as u32;
+    let answers = loss.of_x().flat_map(|last| {
+        (0..=entries)
+            .chain([u32::MAX])
+            .map(move |count| (last, count))
+    });
+    let answered: Vec<(Answer, History)> = answers
+        .map(|answer| {
+            let settled_by_b = vec![answer];
+            let loss = Loss {
+                settled_by_b,
+                ..loss.clone()
+            };
+            (answer, loss.suffered().0)
+        })
+        .collect();
+
+    let mut cuts: Vec<Vec<SmallCut>> = silent
+        .removals(X.0)
+        .into_iter()
+        .map(|cut| vec![cut])
+        .collect();
+    // If X was not removed, it makes no difference that C names its entry.
+    if loss.named_by_c.is_none() {
+        cuts.push(vec![]);
+        cuts.extend(silent.closings(2).into_iter().map(|cut| vec![cut]));
+    }
+    for mut cuts in cuts {
+        let messages = check_messages(&silent, here, &cuts);
+        for ((_, count), history) in &answered {
+            seen.cases.fetch_add(1, Ordering::Relaxed);
+            let left = check_messages(history, here, &cuts);
+            seen.ended
+                .fetch_add(u64::from(left != messages), Ordering::Relaxed);
+            assert!(*count > 0 || left == messages);
+            if *count != u32::MAX {
+                continue;
+            }
+            // B was removed, and its entry acts or does not. Or it waits.
+            for ends in [one(b1), 0] {
+                cuts.push(history.removal(B.0, ends));
+                assert_eq!(check_messages(history, here, &cuts) & of_x, messages);
+                cuts.pop();
+            }
+            assert_eq!(check_messages(history, here & !one(1), &cuts), messages);
+        }
+        check_honest_answer(loss, &silent, here, &cuts, seen);
+    }
+}
+
+/// The user of B needs nothing of what the messages offer. B settles this and nothing else.
+fn check_honest_answer(loss: &Loss, silent: &History, here: Set, cuts: &[SmallCut], seen: &Losses) {
+    let acting = silent.state(here, cuts).acting;
+    let asked = silent.asked_about(acting, here, cuts);
+    if asked == 0 {
+        return;
+    }
+    let settled = silent.settled(acting, here, cuts);
+    let settled_by_b = silent.settle_only(asked, acting, here, settled);
+    let chains = silent.ends_of_chains(asked, here).count_ones() as usize;
+    let is_in_parts = settled_by_b.len() > chains;
+    seen.in_parts
+        .fetch_add(u64::from(is_in_parts), Ordering::Relaxed);
+    let answered = Loss {
+        settled_by_b,
+        ..loss.clone()
+    };
+    let (mut history, _) = answered.suffered();
+    assert_eq!(check_messages(&history, here, cuts), 0);
+
+    // Another device can read all that has arrived. What B could not read is not settled.
+    let hidden = here & !history.readable;
+    let readable = answered.history();
+    for entry in members(hidden) {
+        history.set_content(entry, readable.entries[entry].content.clone());
+    }
+    let acting = history.state(here, cuts).acting;
+    let now_lost = history.lost(acting, here, cuts) & hidden;
+    let settled_by_c = loss.settled_by_c.map_or(0, |(last, count)| {
+        assert_eq!(count, 1);
+        one(last)
+    });
+    let settled = history.settled(acting, here, cuts);
+    assert_eq!(settled & now_lost & !settled_by_c, 0);
+    check_messages(&history, here, cuts);
+    // The rest arrives.
+    check_messages(&history, history.all(), cuts);
+    // C was removed. What only C had settled is offered again.
+    let mut cuts = cuts.to_vec();
+    cuts.push(history.removal(C.0, one(loss.c1())));
+    check_messages(&history, here, &cuts);
+}
+
+/// A message about lost changes stays, whoever writes the same contents again and whatever `base`
+/// names. It ends once a `Settle` counts that names the entries, and nothing else changes.
+#[test]
+fn message_stays_until_it_is_settled() {
+    let seen = check_losses(2, true);
+    assert!(seen.ended.into_inner() > 100);
+
+    // X:1 and X:3 are lost, with something in the middle that the user of B has not seen or that C
+    // has settled. So B needs two parts. Only an empty entry can be counted with the others.
+    let middle = |fate| [Fate::Read, fate, Fate::Read];
+    for (fates, settled_by_c, parts) in [
+        (middle(Fate::Damaged), None, 1),
+        (middle(Fate::Locked), None, 1),
+        (middle(Fate::NewerFormat), None, 1),
+        (middle(Fate::Empty), None, 0),
+        (middle(Fate::Read), Some((3, 1)), 1),
+        (middle(Fate::Empty), Some((3, 1)), 1),
+        // Here they are two chains.
+        (middle(Fate::Missing), None, 0),
+        // Only X:3 is lost. An entry that somebody can read later does not hide this.
+        ([Fate::Damaged, Fate::Locked, Fate::Read], None, 0),
+        ([Fate::Damaged, Fate::NewerFormat, Fate::Read], None, 0),
+        ([Fate::Locked, Fate::Damaged, Fate::Read], None, 0),
+        ([Fate::NewerFormat, Fate::Damaged, Fate::Read], None, 0),
+    ] {
+        let loss = Loss {
+            before: vec![None, Some(2), Some(3)],
+            fates: fates.to_vec(),
+            named_by_c: None,
+            settled_by_c,
+            settled_by_b: vec![],
+        };
+        let seen = Losses::default();
+        check_loss(&loss, &seen);
+        assert_eq!(seen.in_parts.into_inner(), parts, "{fates:?}");
+    }
+}
+
+/// Every kind of change is reported if it is lost, and only a `Settle` with the right name ends the
+/// message. It ends only the message about its own log.
+#[test]
+fn settle_needs_the_right_name() {
+    let one_of = version(StepNo(0), 0);
+    let (node, pins) = (F, vec![one_of]);
+    let empty = Op::Ack {
+        group: Hash32([1; 32]),
+    };
+    for (op, is_reported) in [
+        (create(F, ROOT, "f"), true),
+        (put(F, &[], 1), true),
+        (rename(F, ROOT, "f"), true),
+        (delete(F, &[one_of]), true),
+        (
+            Op::Pin {
+                node,
+                version: one_of,
+            },
+            true,
+        ),
+        (Op::Unpin { node, pins }, true),
+        (empty, false),
+        (settle(StepNo(0), 1), false),
+    ] {
+        let list = items(&[(0, None, &[]), (1, None, &[])]);
+        let history = History::new(&[A, X], &list, |entry| match entry {
+            0 => vec![],
+            _ => vec![op.clone()],
+        });
+        let cuts = [history.removal(X.0, 0)];
+        let named = check_messages(&history, history.all(), &cuts);
+        assert_eq!(named != 0, is_reported, "{op:?}");
+    }
+
+    // Two logs of X, and one of Y.
+    let logs = [X, X_NEW, Y, B];
+    let list = [0, 1, 2, 3].map(|log| Item {
+        log,
+        prev: None,
+        deps: 0,
+    });
+    let with = |settles: Vec<Op>| {
+        let history = History::new(&logs, &list, |entry| match entry {
+            3 => settles.clone(),
+            _ => own_files(entry),
+        });
+        let cuts = [history.removal(X.0, 0), history.removal(Y.0, 0)];
+        let named = check_messages(&history, history.all(), &cuts);
+        (named, history.head(0))
+    };
+    for settled in subsets(0b111) {
+        let settles = members(settled).map(|entry| settle(StepNo(entry), u32::MAX));
+        assert_eq!(with(settles.collect()).0, 0b111 & !settled);
+    }
+    let (_, right) = with(vec![]);
+    let of = |count| Op::Settle { last: right, count };
+    assert_eq!(with(vec![of(0)]).0, 0b111);
+    assert_eq!(with(vec![of(1)]).0, 0b110);
+    let count = 1;
+    let mut wrong = [right; 4];
+    wrong[0].entry.seq = 2;
+    wrong[1].entry.incarnation = 2;
+    wrong[2].entry.device = Y.0;
+    wrong[3].hash = Hash32([7; 32]);
+    for last in wrong {
+        assert_eq!(with(vec![Op::Settle { last, count }]).0, 0b111, "{last:?}");
+    }
+}
+
+/// What X does to the files in one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Nothing,
+    /// New contents of f. Those of X:2 are the same as the ones from A:1.
+    Write,
+    /// A new name for f, in the last new folder if there is one.
+    Rename,
+    /// A new folder.
+    Folder,
+    /// Puts the last folder into the one before it. If it is there already, they change places.
+    Nest,
+    /// Deletes the last folder with nothing in it.
+    DeleteFolder,
+    /// A new file.
+    File,
+    /// Deletes the last file that was created, in the end also f.
+    DeleteFile,
+    /// Pins the version of f that is there.
+    Pin,
+    /// Cancels all pins of f.
+    Unpin,
+    /// The user does not need the names that Y has given to f.
+    Answer,
+}
+
+/// The logs of [`Again`]. X writes everything again in a log with a smaller number. So if nothing
+/// says that this is later, the old log wins.
+const AGAIN: &[LogId] = &[A, Y, X_NEW, X, B];
+
+/// The first entry of X. Before it, there are A:1, Y:1 and Y:2. Y was removed, and its entries are
+/// lost.
+const FIRST_OF_X: usize = 3;
+const Y2: usize = 2;
+
+/// What A:1, Y:1 and Y:2 do.
+fn before_x(of_a: Vec<Op>) -> Vec<Vec<Op>> {
+    let of_y = ["y1", "y2"].map(|name| vec![rename(F, ROOT, name)]);
+    std::iter::once(of_a).chain(of_y).collect()
+}
+
+/// For each entry of a log, the place of the one before it in the list. So this has the branches.
+type Shape = [Option<usize>];
+
+/// A log without a fork.
+fn in_a_row(entries: usize) -> Vec<Option<usize>> {
+    (0..entries).map(|entry| entry.checked_sub(1)).collect()
+}
+
+/// A:1, Y:1, Y:2 and the old log of X. Entry `i` is step `i`.
+fn old_log(ops: &[Vec<Op>], shape: &Shape) -> History {
+    let mut list = items(&[(0, None, &[]), (1, None, &[0]), (1, Some(1), &[])]);
+    list.extend(shape.iter().map(|prev| Item {
+        log: 2,
+        prev: prev.map(|prev| prev + FIRST_OF_X),
+        deps: if prev.is_none() { one(0) } else { 0 },
+    }));
+    History::new(AGAIN, &list, |entry| ops[entry].clone())
+}
+
+/// What X has on its disk when it writes an entry.
+#[derive(Clone)]
+struct Sight {
+    /// The version of f, as long as it is there.
+    f: Option<VersionId>,
+    above_f: NodeId,
+    pins: Vec<VersionId>,
+    files: Vec<(NodeId, VersionId)>,
+    /// Each with its version and its parent.
+    folders: Vec<(NodeId, VersionId, NodeId)>,
+}
+
+/// The history in which each entry of X makes one of these changes. On one branch, X does not know
+/// what it has done on another one.
+fn ops_of(changes: &[Change], shape: &Shape) -> History {
+    let first = vec![
+        create(F, ROOT, "f"),
+        put(F, &[], 0),
+        create(D, ROOT, "d"),
+        Op::Pin {
+            node: F,
+            version: earlier(1),
+        },
+    ];
+    let of_a = |op| version(StepNo(0), op);
+    let after_a = Sight {
+        f: Some(of_a(1)),
+        above_f: ROOT,
+        pins: vec![of_a(3)],
+        files: Vec::new(),
+        folders: vec![(D, of_a(2), ROOT)],
+    };
+    let mut entries = before_x(first);
+    let mut seen: Vec<Sight> = Vec::new();
+    for (change, prev) in changes.iter().zip(shape) {
+        let mut sight = prev.map_or(&after_a, |prev| &seen[prev]).clone();
+        entries.push(sight.change(*change, entries.len()));
+        seen.push(sight);
+    }
+    old_log(&entries, shape)
+}
+
+impl Sight {
+    /// The operations of this entry.
+    fn change(&mut self, change: Change, entry: usize) -> Vec<Op> {
+        let made = |op| version(StepNo(entry), op);
+        let name = format!("name {entry}");
+        match (change, self.f) {
+            (Change::Write, Some(old)) => {
+                self.f = Some(made(0));
+                let content = if entry == FIRST_OF_X + 1 {
+                    0
+                } else {
+                    entry as u8
+                };
+                vec![put(F, &[old], content)]
+            }
+            (Change::Rename, Some(_)) => {
+                let last = self.folders.last().filter(|(folder, ..)| *folder != D);
+                self.above_f = last.map_or(ROOT, |(folder, ..)| *folder);
+                vec![rename(F, self.above_f, &name)]
+            }
+            (Change::Folder, _) => {
+                let folder = node_id(entry as u8, 2);
+                self.folders.push((folder, made(0), ROOT));
+                vec![create(folder, ROOT, &name)]
+            }
+            (Change::Nest, _) => match &mut self.folders[..] {
+                [.., (above, _, parent), (last, _, last_parent)] if last_parent == above => {
+                    (*last_parent, *parent) = (*parent, *last);
+                    vec![
+                        rename(*last, *last_parent, &name),
+                        rename(*above, *last, &name),
+                    ]
+                }
+                [.., (above, ..), (last, _, parent)] => {
+                    *parent = *above;
+                    vec![rename(*last, *above, &name)]
+                }
+                _ => vec![],
+            },
+            (Change::DeleteFolder, _) => {
+                let is_empty = |folder: NodeId| {
+                    (self.f.is_none() || self.above_f != folder)
+                        && self.folders.iter().all(|(.., above)| *above != folder)
+                };
+                let last = self
+                    .folders
+                    .iter()
+                    .rposition(|(folder, ..)| is_empty(*folder));
+                let last = last.map(|last| self.folders.remove(last));
+                last.iter()
+                    .map(|(folder, version, _)| delete(*folder, &[*version]))
+                    .collect()
+            }
+            (Change::File, _) => {
+                let file = node_id(entry as u8, 1);
+                self.files.push((file, made(1)));
+                vec![create(file, ROOT, &name), put(file, &[], entry as u8)]
+            }
+            (Change::DeleteFile, _) => {
+                let last = self.files.pop().or_else(|| Some((F, self.f.take()?)));
+                last.iter()
+                    .map(|(file, version)| delete(*file, &[*version]))
+                    .collect()
+            }
+            (Change::Pin, Some(version)) => {
+                self.pins.push(made(0));
+                vec![Op::Pin { node: F, version }]
+            }
+            (Change::Answer, _) => vec![settle(StepNo(Y2), 2)],
+            (Change::Unpin, _) if !self.pins.is_empty() => {
+                let pins = std::mem::take(&mut self.pins);
+                vec![Op::Unpin { node: F, pins }]
+            }
+            _ => vec![],
+        }
+    }
+}
+
+/// The files as the user sees them: place and contents of all that is shown, and the contents that
+/// a pin keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Files {
+    shown: BTreeMap<NodeId, (Place, Vec<Manifest>)>,
+    pinned: BTreeMap<NodeId, Vec<Manifest>>,
+}
+
+/// The parent and the name.
+type Place = Option<(NodeId, String)>;
+
+fn files(history: &History, snapshot: &Snapshot) -> Files {
+    let nodes = snapshot.nodes.iter().filter(|(_, node)| node.shown);
+    let shown = nodes.map(|(id, node)| {
+        let files = node
+            .versions
+            .iter()
+            .filter_map(|version| version.file.as_ref());
+        let contents = files.map(|file| file.manifest.clone());
+        (*id, (node.place.clone(), contents.collect()))
+    });
+    let pinned = snapshot.pins.iter().map(|(node, pins)| {
+        let contents = pins.iter().map(|(_, version)| history.written(*version));
+        (*node, each_once(contents))
+    });
+    Files {
+        shown: shown.collect(),
+        pinned: pinned.collect(),
+    }
+}
+
+fn each_once(contents: impl Iterator<Item = Manifest>) -> Vec<Manifest> {
+    let mut found: Vec<Manifest> = contents.collect();
+    found.sort_by_key(|manifest| format!("{manifest:?}"));
+    found.dedup();
+    found
+}
+
+/// How X publishes its changes again.
+#[derive(Debug, Clone, Copy)]
+struct Author {
+    /// X knows what was in all of its entries. If not, it knows only those that it can still read,
+    /// and what is on its disk.
+    remembers: bool,
+    /// As if there was space for only one `Move` in an entry, and for the `Settle`s only in the
+    /// entry after that.
+    has_little_space: bool,
+    /// X went back to an old copy of its data after it had written the first branch. If this
+    /// branch is broken, X knows only how it ends.
+    forgets_a_branch: bool,
+}
+
+/// The operations with which X publishes all changes of its lost entries again, as they are on its
+/// disk: those of the first new entry without any `Move`, and every `Move`, from the top of the
+/// tree down.
+///
+/// Each one closes what it replaces: a `Put` and a `Delete` name the lost versions too, and an
+/// `Unpin` the lost pins. A `Move` is there for everything that the lost entries created or moved,
+/// because their names could win otherwise. All of this has an effect only if they act later.
+///
+/// Two branches can have changed a file at the same time. Then every version that is on the disk is
+/// published again, and none of them closes another one.
+///
+/// `common` is what everybody sees without the lost entries.
+///
+/// Two rules are not checked here. X also has to close versions that begin to act because of its
+/// new entry, when this entry vouches for others. And it must not settle an entry whose pin keeps a
+/// version that X has no contents for any more.
+fn publish_again(
+    old: &History,
+    known: Set,
+    common: &Snapshot,
+    disk: &Snapshot,
+) -> (Vec<Op>, Vec<Op>) {
+    let known: Vec<(OpId, &Op)> = members(known)
+        .flat_map(|entry| {
+            let entry_hash = old.entries[entry].hash;
+            let id = move |op| OpId {
+                entry: entry_hash,
+                op,
+            };
+            (0..).map(id).zip(old.ops(entry).map(|(_, op)| op))
+        })
+        .collect();
+    let add = |to: &mut Vec<VersionId>, ids: &[VersionId]| {
+        let new = ids.iter().filter(|id| !to.contains(id)).copied();
+        to.extend(new.collect::<Vec<_>>());
+    };
+
+    let mut nodes: Vec<_> = disk.nodes.iter().collect();
+    nodes.sort_by_key(|(id, _)| depth(disk, **id));
+    let (mut again, mut moves) = (Vec::new(), Vec::new());
+    for (node, view) in nodes {
+        let node = *node;
+        let before = common.nodes.get(&node);
+        let is_shown = view.shown;
+        let mut is_created = is_shown && before.is_none_or(|before| before.kind.is_none());
+        let mut is_moved = is_shown && before.is_none_or(|before| before.place != view.place);
+        // What the lost entries have closed, and what they have made. Then the same for the pins.
+        // X knows what is not there any more, whether it can read the entry that closed it or not.
+        let open = |view: &NodeView| -> Vec<VersionId> {
+            let versions = view.versions.iter();
+            versions.map(|version| version.id.into()).collect()
+        };
+        let mut versions = before.map_or(vec![], open);
+        versions.retain(|version| !open(view).contains(version));
+        let mut pins = Vec::new();
+        let is_folder = view.kind == Some(NodeKind::Dir);
+        for (id, op) in &known {
+            let id = VersionId::from(*id);
+            match op {
+                Op::Create { node: of, .. } if *of == node => {
+                    is_created = true;
+                    if is_folder {
+                        add(&mut versions, &[id]);
+                    }
+                }
+                Op::Move { node: of, .. } if *of == node => is_moved = true,
+                Op::Put { node: of, base, .. } if *of == node => {
+                    add(&mut versions, base);
+                    add(&mut versions, &[id]);
+                }
+                Op::Delete { node: of, base } if *of == node => add(&mut versions, base),
+                Op::Pin { node: of, .. } if *of == node => add(&mut pins, &[id]),
+                Op::Unpin {
+                    node: of,
+                    pins: old,
+                } if *of == node => add(&mut pins, old),
+                _ => {}
+            }
+        }
+
+        // A lost pin that is in force keeps this version.
+        let kept: Vec<VersionId> = known
+            .iter()
+            .filter(|(id, _)| {
+                let mut in_force = disk.pins.get(&node).into_iter().flatten();
+                in_force.any(|(pin, _)| pin == id)
+            })
+            .filter_map(|(_, op)| match op {
+                Op::Pin { version, .. } => Some(*version),
+                _ => None,
+            })
+            .collect();
+        if let Some((parent, name)) = &view.place
+            && is_created
+            && (is_shown || !kept.is_empty())
+        {
+            again.push(create(node, *parent, name));
+        }
+        // The oldest first, so the order stays.
+        let current = view.versions.iter().rev();
+        let current = current.filter_map(|version| {
+            let file = version.file.as_ref()?;
+            Some((VersionId::from(version.id), file.manifest.clone()))
+        });
+        let current: Vec<(VersionId, Manifest)> = current.collect();
+        let is_current = |version: VersionId| current.iter().any(|(id, _)| *id == version);
+        let publish = |again: &mut Vec<Op>, base: &mut Vec<VersionId>, manifest: Manifest| {
+            let op = put_manifest(node, base, manifest);
+            again.push(op);
+            base.push(earlier(again.len() as u16 - 1));
+            earlier(again.len() as u16 - 1)
+        };
+        // What a pin keeps and what is not on the disk any more comes first, the oldest first.
+        let mut base = versions.clone();
+        let mut new_pins = Vec::new();
+        for (id, op) in &known {
+            let id = VersionId::from(*id);
+            if let Op::Put { manifest, .. } = op
+                && kept.contains(&id)
+                && !is_current(id)
+            {
+                let version = publish(&mut again, &mut base, manifest.clone());
+                again.push(Op::Pin { node, version });
+                new_pins.push(id);
+            }
+        }
+        // Some of what is on the disk can act without the lost entries.
+        let acting: Vec<VersionId> = before.map_or(vec![], open);
+        let is_new = current.iter().any(|(id, _)| !acting.contains(id));
+        let mut renewed = BTreeMap::new();
+        if current.is_empty() && !base.is_empty() {
+            again.push(delete(node, &base));
+        } else if is_new || !base.is_empty() {
+            let acting = acting.into_iter().filter(|id| is_current(*id));
+            add(&mut base, &acting.collect::<Vec<_>>());
+            for (id, manifest) in &current {
+                let version = publish(&mut again, &mut base.clone(), manifest.clone());
+                renewed.insert(*id, version);
+            }
+        }
+        for version in kept.iter().filter(|kept| !new_pins.contains(kept)) {
+            let version = *renewed.get(version).unwrap_or(version);
+            again.push(Op::Pin { node, version });
+        }
+        if !pins.is_empty() {
+            again.push(Op::Unpin { node, pins });
+        }
+        if let Some((parent, name)) = &view.place
+            && is_shown
+            && (is_created || is_moved)
+        {
+            moves.push(rename(node, *parent, name));
+        }
+    }
+    (again, moves)
+}
+
+/// The entries of X in its new log: these operations, every `Move` in this order, and the
+/// `Settle`s.
+///
+/// X settles those of its lost entries that it can read, and repeats what they settle. With a count
+/// of 0, a `Settle` gives only the order. It is there for the end of each broken branch of the old
+/// log, whether X can read that or not, and for what the others settle that X remembers. The first
+/// entry has it also for everything that a later one settles.
+fn write_again(
+    old: &History,
+    [read, known, here, ends]: [Set; 4],
+    author: Author,
+    mut again: Vec<Op>,
+    moves: Vec<Op>,
+) -> Vec<Vec<Op>> {
+    let of_entry = |entry: usize| {
+        old.ops(entry).filter_map(|(_, op)| match op {
+            Op::Settle { last, count } => Some((*last, *count)),
+            _ => None,
+        })
+    };
+    let mut settled: Vec<(LogHead, u32)> = members(read).flat_map(of_entry).collect();
+    let own = old.settle_only(read, 0, here, 0).into_iter();
+    settled.extend(own.map(|(last, count)| (old.head(last), count)));
+
+    let is_here = |last: LogHead| old.named(last).is_some_and(|named| has(here, named));
+    let mut ordered: Vec<LogHead> = members(known & !read)
+        .flat_map(of_entry)
+        .map(|(last, _)| last)
+        .filter(|last| is_here(*last))
+        .collect();
+    ordered.extend(old.heads(ends));
+
+    let settles = settled.iter().map(|(last, count)| Op::Settle {
+        last: *last,
+        count: *count,
+    });
+    let settles: Vec<Op> = settles.collect();
+    let is_settled_at_once = |last: &LogHead| {
+        !author.has_little_space && settled.iter().any(|(settled, _)| settled == last)
+    };
+    ordered.extend(settled.iter().map(|(last, _)| *last));
+    ordered.retain(|last| !is_settled_at_once(last));
+    ordered.sort();
+    ordered.dedup();
+    let order = ordered
+        .into_iter()
+        .map(|last| Op::Settle { last, count: 0 });
+
+    let mut moves = moves.into_iter();
+    if author.has_little_space {
+        again.extend(moves.next());
+        again.extend(order);
+        let mut entries = vec![again];
+        entries.extend(moves.map(|op| vec![op]));
+        entries.push(settles);
+        entries
+    } else {
+        again.extend(moves);
+        again.extend(order);
+        again.extend(settles);
+        vec![again]
+    }
+}
+
+fn put_manifest(node: NodeId, base: &[VersionId], content: Manifest) -> Op {
+    let mut op = put(node, base, 0);
+    if let Op::Put { manifest, .. } = &mut op {
+        *manifest = content;
+    }
+    op
+}
+
+fn parent(snapshot: &Snapshot, node: NodeId) -> Option<NodeId> {
+    let place = snapshot.nodes.get(&node)?.place.as_ref();
+    place.map(|(parent, _)| *parent)
+}
+
+/// How many folders the node is in.
+fn depth(snapshot: &Snapshot, node: NodeId) -> usize {
+    std::iter::successors(Some(node), |node| parent(snapshot, *node)).count()
+}
+
+/// An ordinary entry of a device that sees this: f gets new contents and a new name, all pins are
+/// cancelled, and all other files and folders are deleted.
+fn change_everything(seen: &Snapshot) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for (id, node) in seen.nodes.iter().filter(|(_, node)| node.shown) {
+        let versions: Vec<VersionId> = node.versions.iter().map(|v| v.id.into()).collect();
+        if *id == F {
+            ops.extend([put(F, &versions, 99), rename(F, ROOT, "last name")]);
+        } else {
+            ops.push(delete(*id, &versions));
+        }
+    }
+    for (node, pins) in &seen.pins {
+        let pins = pins.iter().map(|(pin, _)| VersionId::from(*pin));
+        ops.push(Op::Unpin {
+            node: *node,
+            pins: pins.collect(),
+        });
+    }
+    ops
+}
+
+/// The log of X, in which something is broken or missing. X writes everything again in a new log.
+struct Again {
+    /// A:1, the entries of Y, those of X, and the new ones of X. As X has them.
+    history: History,
+    /// The same, but everything can be read. Other devices can get this later.
+    whole: History,
+    author: Author,
+    /// All entries before X, and those of X that act without the others.
+    good: Set,
+    /// All others of the old log.
+    chain: Set,
+    /// Those of them that X can read and has not forgotten.
+    read: Set,
+    forgotten: Set,
+    new: Set,
+    here: Set,
+    /// What the user of X has on the disk.
+    disk: Files,
+    /// The same after the next entry of X, see [`change_everything`].
+    changed: Files,
+    /// The same if somebody has vouched for the entries of Y. `None` if X has not said anything
+    /// about them, or does not know it any more.
+    vouched: Option<Files>,
+}
+
+impl Again {
+    /// `old` ends with the old log. `None` if nothing is broken.
+    fn new(old: &History, fates: &[Fate], author: Author) -> Option<Self> {
+        let of_x = old.of_log(2);
+        let bad = (FIRST_OF_X..).zip(fates);
+        let bad = bad.filter(|(_, fate)| **fate != Fate::Read);
+        let bad = bad.fold(0, |set, (entry, _)| set | one(entry));
+        let chain = members(of_x).filter(|entry| old.branch(*entry) & bad != 0);
+        let chain = chain.fold(0, |set, entry| set | one(entry));
+        if chain == 0 {
+            return None;
+        }
+        let good = old.all() & !chain;
+        let mut ends = members(old.last_of_branches(of_x));
+        let forgotten = match (ends.next(), ends.next()) {
+            (Some(first), Some(_)) if author.forgets_a_branch => {
+                let others = old.last_of_branches(of_x) & !one(first);
+                old.branch(first) & !old.branches(others) & chain
+            }
+            _ => 0,
+        };
+
+        // As if nothing had been broken. This is also what X has on its disk.
+        let seen = old.all() & !forgotten;
+        let cuts = [old.removal(Y.0, 0)];
+        let common = old.state(good, &cuts).snapshot;
+        let healthy = old.state(seen, &cuts).snapshot;
+        let disk = files(old, &healthy);
+        let after = |item: Item, ops: Vec<Op>| {
+            let after = with(old, item, ops);
+            let state = after.state(after.all() & !forgotten, &cuts);
+            files(&after, &state.snapshot)
+        };
+        let next = Item {
+            log: 3,
+            prev: None,
+            deps: old.last_of_branches(seen & of_x),
+        };
+        let changed = after(next, change_everything(&healthy));
+        let vouched = after(VOUCHED, vec![]);
+
+        let mut damaged = old.clone();
+        let mut here = old.all();
+        for (entry, fate) in (FIRST_OF_X..).zip(fates) {
+            here = suffer(&mut damaged, entry, *fate, here);
+        }
+        let read = here & damaged.readable & chain & !forgotten;
+        let known = if author.remembers {
+            chain & !forgotten
+        } else {
+            read
+        };
+        let (again, moves) = publish_again(old, known, &common, &healthy);
+        let moves_f = moves
+            .iter()
+            .any(|op| matches!(op, Op::Move { node: F, .. }));
+        let answers = |entry: usize| old.settle_names(entry).next().is_some();
+        let has_answered = members(known).any(answers);
+        let ends = old.last_of_branches(of_x) & chain;
+        let entries = write_again(old, [read, known, here, ends], author, again, moves);
+
+        let mut whole = old.clone();
+        let mut last = None;
+        for ops in entries {
+            let deps = match last {
+                None => one(0) | old.last_of_branches(good & of_x),
+                Some(_) => 0,
+            };
+            let next = Item {
+                log: 3,
+                prev: last,
+                deps,
+            };
+            last = Some(whole.write(next, ops));
+        }
+        whole.build();
+        let mut history = whole.clone();
+        let mut here = history.all();
+        for (entry, fate) in (FIRST_OF_X..).zip(fates) {
+            here = suffer(&mut history, entry, *fate, here);
+        }
+        // If X has moved f again, this is later than what Y did. Otherwise it is as before.
+        let is_ours = moves_f || !disk.shown.contains_key(&F);
+        let vouched = if is_ours { disk.clone() } else { vouched };
+        Some(Self {
+            new: whole.all() & !good & !chain,
+            history,
+            whole,
+            author,
+            good,
+            chain,
+            read,
+            forgotten,
+            here,
+            disk,
+            changed,
+            vouched: has_answered.then_some(vouched),
+        })
+    }
+
+    /// The last entry of each branch of X, as far as it acts without the others.
+    fn ends(&self) -> Set {
+        let good = self.good & self.history.of_log(2);
+        self.history.last_of_branches(good)
+    }
+
+    /// The old log is open, closed before the first entry, or closed at the last good entry of any
+    /// branch. Y was removed.
+    fn closings(&self) -> Vec<Vec<SmallCut>> {
+        let y = self.history.removal(Y.0, 0);
+        let ends = std::iter::once(None).chain(members(self.ends()).map(Some));
+        let closed = ends.map(|end| vec![y.clone(), self.history.closing(2, end)]);
+        std::iter::once(vec![y.clone()]).chain(closed).collect()
+    }
+
+    /// X was removed too, with these ends.
+    fn removal(&self, history: &History, ends: Set) -> Vec<SmallCut> {
+        vec![history.removal(Y.0, 0), history.removal(X.0, ends)]
+    }
+
+    /// The history with one more entry in the new log of X.
+    fn with_next(&self, history: &History, ops: Vec<Op>) -> History {
+        let next = Item {
+            log: 3,
+            prev: members(self.new).last(),
+            deps: 0,
+        };
+        with(history, next, ops)
+    }
+
+    /// There is a message about these entries of the old log if nobody settles them.
+    fn lost(&self) -> Set {
+        let lost = members(self.chain & self.here & self.history.readable);
+        let lost = lost.filter(|entry| self.history.changes_files(*entry));
+        lost.fold(0, |set, entry| set | one(entry))
+    }
+
+    fn check(&self) {
+        let what = |cuts: &[SmallCut]| {
+            let text = self.history.describe(self.here, cuts);
+            format!("{:?} {text}{}", self.author, self.whole.describe_ops())
+        };
+        let of_x = self.history.of_log(2);
+        // What X has settled for Y, in an entry that acts or that it can read.
+        let answers = |entry: usize| self.whole.settle_names(entry).next().is_some();
+        let has_answered = members((self.good | self.read) & of_x).any(answers);
+        let of_y = if has_answered { 0 } else { one(Y2) };
+        for cuts in self.closings() {
+            let messages = check_messages(&self.history, self.here, &cuts);
+            let left = if self.history.is_closed(2, self.here, &cuts) {
+                self.lost() & self.forgotten
+            } else {
+                0
+            };
+            let left = self.history.ends_of_chains(left, self.here);
+            assert_eq!(messages, of_y | left, "{}", what(&cuts));
+            let state = self.history.state(self.here, &cuts);
+            let expected = one(0) | self.good & of_x | self.new;
+            assert_eq!(state.acting, expected, "{}", what(&cuts));
+            let files = files(&self.whole, &state.snapshot);
+            assert_eq!(files.shown, self.disk.shown, "{}", what(&cuts));
+            // A pin from an entry that X cannot read is lost if X does not remember it.
+            if self.author.remembers {
+                assert_eq!(files.pinned, self.disk.pinned, "{}", what(&cuts));
+            }
+
+            // The missing entries arrive after all. X could not settle what it did not have. It
+            // does so now, in one more entry. For what it has forgotten, its user decides.
+            let all = self.history.all();
+            let messages = check_messages(&self.history, all, &cuts);
+            assert_eq!(messages & self.read, 0, "{}", what(&cuts));
+            let acting = self.history.state(all, &cuts).acting;
+            let asked = self.history.asked_about(acting, all, &cuts) & of_x;
+            let settled = self.history.settled(acting, all, &cuts);
+            let rest = self.history.settle_only(asked, acting, all, settled);
+            let rest = rest.into_iter();
+            let rest = rest.map(|(last, count)| settle(StepNo(last), count));
+            let history = self.with_next(&self.history, rest.collect());
+            let messages = check_messages(&history, history.all(), &cuts);
+            assert_eq!(messages & of_x, 0, "{}", what(&cuts));
+        }
+        // Somebody removes X. What it has written again stays, but it settles nothing any more.
+        let ends = self.ends() | self.history.last_of_branches(self.new);
+        let cuts = self.removal(&self.history, ends);
+        let messages = check_messages(&self.history, self.here, &cuts);
+        let expected = self.history.ends_of_chains(self.lost(), self.here) | one(Y2);
+        assert_eq!(messages, expected, "{}", what(&cuts));
+        let files = files(&self.whole, &self.history.state(self.here, &cuts).snapshot);
+        assert_eq!(files.shown, self.disk.shown, "{}", what(&cuts));
+    }
+
+    /// Everything arrives after all and can be read, or any part of it. Whatever acts now, the
+    /// files stay as X has them, also after its next ordinary entry, and also if somebody vouches
+    /// for the entries of Y. Nobody has settled what X could not read. For entries that X has
+    /// forgotten, see [`check_forgotten`](Self::check_forgotten).
+    fn check_arrivals(&self) {
+        let mut histories = vec![(self.whole.clone(), &self.disk)];
+        // If X does not know the versions in its unreadable entries, its next entry cannot close
+        // them. Once they act, they are there beside what X has written since.
+        if self.author.remembers {
+            let seen = self.history.state(self.here, &self.closings()[0]).snapshot;
+            let after = self.with_next(&self.whole, change_everything(&seen));
+            histories.push((after, &self.changed));
+        }
+        if let Some(vouched) = &self.vouched {
+            histories.push((with(&self.whole, VOUCHED, vec![]), vouched));
+        }
+        for (history, expected) in &histories {
+            let mut cuts = self.closings();
+            // Somebody has removed X, but after all of this had arrived there.
+            let ends = history.last_of_branches(history.of_device(X.0));
+            cuts.push(self.removal(history, ends));
+            for (cuts, arrived) in cuts
+                .iter()
+                .flat_map(|cuts| subsets(self.chain).map(move |arrived| (cuts, arrived)))
+            {
+                // If X does not remember what was in its unreadable entries and only some of them
+                // act, a file can have two versions for a while, or something deleted is there
+                // again. The specification has this as a limit.
+                if !self.author.remembers && arrived != self.chain {
+                    continue;
+                }
+                // The end of the old log that the removal of X names is not here yet.
+                let is_removed = history.is_removed(2, cuts);
+                if is_removed && arrived != self.chain {
+                    continue;
+                }
+                let text = || {
+                    let author = format!("{:?} ", self.author);
+                    author + &history.describe(history.all(), cuts) + &history.describe_ops()
+                };
+                let here = history.all() & !self.chain | arrived;
+                let state = history.state(here, cuts);
+                let settled = history.settled(state.acting, here, cuts) & self.chain;
+                assert_eq!(settled & !self.read, 0, "{}", text());
+                if arrived == self.chain && !is_removed {
+                    assert_eq!(settled, self.read, "{}", text());
+                }
+                if state.acting & self.forgotten != 0 {
+                    self.check_forgotten(history, &state, &text);
+                    continue;
+                }
+
+                let mut files = files(history, &state.snapshot);
+                let mut expected = (*expected).clone();
+                if !self.author.remembers {
+                    // The entry that X could not read acts too now, beside its copy. So a file can
+                    // have two versions with the same contents. This is a limit of the rules.
+                    let shown = files.shown.values_mut().chain(expected.shown.values_mut());
+                    for (_, contents) in shown {
+                        *contents = each_once(contents.drain(..));
+                    }
+                }
+                // See [`part_of_a_chain_can_undo_a_move_of_somebody_else`].
+                let acting = state.acting & self.chain;
+                if acting != 0 && acting != self.chain {
+                    for node in self.left_out(history, &state, false) {
+                        if let Some((place, _)) = files.shown.get_mut(&node) {
+                            place.clone_from(&expected.shown[&node].0);
+                        }
+                    }
+                }
+                assert_eq!(files, expected, "arrived: {arrived:b}, {}", text());
+            }
+        }
+    }
+
+    /// The nodes for which a `Move` was left out because of a circle, with a message. Either only
+    /// what the old entries have moved, or only the new ones.
+    fn left_out(&self, history: &History, state: &State, by_new: bool) -> BTreeSet<NodeId> {
+        let notices = state.snapshot.notices.iter();
+        let moves = notices.filter_map(|notice| match notice {
+            Notice::MoveSkipped(id) => Some((history.find(id.entry), id.op)),
+            _ => None,
+        });
+        let moves = moves.filter(|(entry, _)| has(self.good | self.chain, *entry) != by_new);
+        let nodes = moves.filter_map(|(entry, op)| match history.ops(entry).nth(op.into())? {
+            (_, Op::Move { node, .. }) => Some(*node),
+            _ => None,
+        });
+        nodes.collect()
+    }
+
+    /// Entries that X has forgotten act after all. X could not say anything about their contents, so
+    /// the files can change. But both sides are there: what X has published again, and what these
+    /// entries have written. What X has moved again stays there, because this is later. A `Move`
+    /// can only be left out, with a message, if it would make a circle with a forgotten one.
+    fn check_forgotten(&self, history: &History, state: &State, what: &dyn Fn() -> String) {
+        let old = self.good | self.chain;
+        let is_new = |id: OpId| !has(old, history.find(id.entry));
+        // Nobody has removed X yet.
+        let before = history.state(history.all() & !self.chain, &self.closings()[0]);
+        let open = state.open_versions();
+        for version in before.open_versions() {
+            assert!(!is_new(version) || open.contains(&version), "{}", what());
+        }
+        let forgotten = members(state.acting & self.forgotten);
+        let closed: Vec<OpId> = forgotten
+            .clone()
+            .flat_map(|entry| history.ops(entry).flat_map(|(_, op)| base(op)))
+            .collect();
+        for entry in forgotten {
+            for (number, (_, op)) in (0..).zip(history.ops(entry)) {
+                let id = OpId {
+                    entry: history.entries[entry].hash,
+                    op: number,
+                };
+                if matches!(op, Op::Put { .. }) && !closed.contains(&id) {
+                    assert!(open.contains(&id), "{}", what());
+                }
+            }
+        }
+
+        let pins = |snapshot: &Snapshot| -> BTreeSet<OpId> {
+            let pins = snapshot.pins.values().flatten();
+            pins.map(|(pin, _)| *pin)
+                .filter(|pin| is_new(*pin))
+                .collect()
+        };
+        assert_eq!(pins(&before.snapshot), pins(&state.snapshot), "{}", what());
+
+        let skipped = self.left_out(history, state, true);
+        for (_, op) in members(history.all() & !old).flat_map(|entry| history.ops(entry)) {
+            if let Op::Move { node, .. } = op {
+                let place = |state: &State| state.snapshot.nodes[node].place.clone();
+                let is_same = place(&before) == place(state);
+                assert!(is_same || skipped.contains(node), "{}", what());
+            }
+        }
+    }
+
+    /// Another device cannot read one of the lost entries, or has not received everything yet.
+    fn check_others(&mut self) {
+        let mut cuts = self.closings();
+        let ends = self.ends() | self.history.last_of_branches(self.new);
+        cuts.push(self.removal(&self.history, ends));
+        let before_x = one(FIRST_OF_X) - 1;
+        for cuts in &cuts {
+            for here in subsets(self.chain | self.new | self.ends()) {
+                check_messages(&self.history, here | before_x, cuts);
+            }
+        }
+        for entry in members(self.lost()) {
+            for content in [Content::Locked, Content::NewerFormat] {
+                let read = self.history.set_content(entry, content);
+                for cuts in self.closings() {
+                    let messages = check_messages(&self.history, self.here, &cuts);
+                    assert_eq!(messages & self.read, 0);
+                }
+                self.history.set_content(entry, read);
+            }
+        }
+    }
+}
+
+/// B:1 vouches for the entries of Y.
+const VOUCHED: Item = Item {
+    log: 4,
+    prev: None,
+    deps: 1 | 1 << Y2,
+};
+
+/// The history with one more entry.
+fn with(history: &History, item: Item, ops: Vec<Op>) -> History {
+    let mut history = history.clone();
+    history.write(item, ops);
+    history.build();
+    history
+}
+
+/// Goes through these histories of X, with all of these fates of its entries.
+fn each_again(
+    histories: &[History],
+    fates: &[Vec<Fate>],
+    authors: &[Author],
+    visit: impl Fn(Again) + Sync,
+) {
+    in_parallel(histories, |old| {
+        for (fates, author) in fates
+            .iter()
+            .flat_map(|fates| authors.iter().map(move |author| (fates, author)))
+        {
+            if let Some(again) = Again::new(old, fates, *author) {
+                visit(again);
+            }
+        }
+    });
+}
+
+/// Everything that can happen to so many entries.
+fn all_fates(entries: usize) -> Vec<Vec<Fate>> {
+    lists(entries, |_| vec![Fate::Read, Fate::Damaged, Fate::Missing])
+}
+
+const CHANGES: [Change; 11] = [
+    Change::Nothing,
+    Change::Write,
+    Change::Rename,
+    Change::Folder,
+    Change::Nest,
+    Change::DeleteFolder,
+    Change::File,
+    Change::DeleteFile,
+    Change::Pin,
+    Change::Unpin,
+    Change::Answer,
+];
+
+/// Every list of changes, one for each entry.
+fn each_change(shape: &Shape) -> Vec<History> {
+    each_change_of(shape, |_| CHANGES.to_vec())
+}
+
+/// The same with fewer changes for some entries.
+fn each_change_of(shape: &Shape, choices: impl Fn(usize) -> Vec<Change>) -> Vec<History> {
+    let changes = lists(shape.len(), choices);
+    changes.iter().map(|list| ops_of(list, shape)).collect()
+}
+
+/// A:1 creates three folders, one in another or not. X:1 does nothing, and each later entry of X
+/// moves one folder to any place where it can be. This can be the place from which it came.
+fn each_tree(shape: &Shape) -> Vec<History> {
+    let folders = [D, E, node_id(0xd3, 2)];
+    // For each folder, the one that it is in.
+    let start = [
+        [None, None, None],
+        [None, Some(0), None],
+        [None, Some(0), Some(0)],
+        [None, Some(0), Some(1)],
+    ];
+    let id = |folder: Option<usize>| folder.map_or(ROOT, |folder| folders[folder]);
+    let first = start.map(|parents| {
+        let created = parents.into_iter().enumerate();
+        let created = created.map(|(folder, parent)| create(folders[folder], id(parent), "a"));
+        let mut ops = before_x(created.collect());
+        ops.push(vec![]);
+        // This is after each entry of X.
+        (vec![parents], ops)
+    });
+    let mut trees = first.to_vec();
+    for prev in &shape[1..] {
+        let mut longer = Vec::new();
+        for (seen, ops) in &trees {
+            let parents = seen[prev.unwrap_or(0)];
+            for (folder, parent) in (0..3)
+                .flat_map(|folder| [None, Some(0), Some(1), Some(2)].map(|parent| (folder, parent)))
+            {
+                let mut above = std::iter::successors(parent, |above| parents[*above]);
+                if parents[folder] == parent || above.any(|above| above == folder) {
+                    continue;
+                }
+                let (mut parents, mut seen, mut ops) = (parents, seen.clone(), ops.clone());
+                parents[folder] = parent;
+                seen.push(parents);
+                ops.push(vec![rename(folders[folder], id(parent), "a")]);
+                longer.push((seen, ops));
+            }
+        }
+        trees = longer;
+    }
+    trees.iter().map(|(_, ops)| old_log(ops, shape)).collect()
+}
+
+const AUTHORS: [Author; 3] = [
+    Author {
+        remembers: true,
+        has_little_space: false,
+        forgets_a_branch: false,
+    },
+    Author {
+        remembers: true,
+        has_little_space: true,
+        forgets_a_branch: false,
+    },
+    Author {
+        remembers: false,
+        has_little_space: false,
+        forgets_a_branch: false,
+    },
+];
+
+/// An entry of X is broken, so nobody can use those after it either. X writes all changes again in
+/// a new log and settles the entries, without waiting for the end of the old log. Then everybody
+/// has what X has on its disk, with one version of each file and without a message. This stays so
+/// if the entries act after all.
+///
+/// Less holds if X does not remember what was in the entries that it cannot read. Its pins from
+/// them are lost. If the entries act after all, a file can have a second version with the same
+/// contents.
+#[test]
+fn author_publishes_again_after_a_broken_entry() {
+    each_again(
+        &each_change(&in_a_row(2)),
+        &all_fates(2),
+        &AUTHORS,
+        |again| {
+            again.check();
+            again.check_arrivals();
+        },
+    );
+    // A pin keeps a lost version that X has replaced or deleted later. Then two of them.
+    let pinned = [Change::Write, Change::Pin, Change::Write, Change::Pin];
+    for last in [Change::Write, Change::DeleteFile] {
+        for kept in [2, 4] {
+            let mut changes = pinned[..kept].to_vec();
+            changes.push(last);
+            let mut fates = vec![Fate::Read; changes.len()];
+            fates[0] = Fate::Damaged;
+            let old = ops_of(&changes, &in_a_row(changes.len()));
+            each_again(&[old], &[fates], &AUTHORS, |again| {
+                again.check();
+                again.check_arrivals();
+            });
+        }
+    }
+    let changes = lists(2, |_| CHANGES[..4].to_vec());
+    let shape = in_a_row(2);
+    let histories: Vec<_> = changes.iter().map(|list| ops_of(list, &shape)).collect();
+    each_again(&histories, &all_fates(2), &AUTHORS[..1], |mut again| {
+        again.check_others();
+    });
+}
+
+/// Like [`AUTHORS`], and one that has forgotten the first branch.
+const FORKED: [Author; 4] = [
+    AUTHORS[0],
+    AUTHORS[1],
+    AUTHORS[2],
+    Author {
+        forgets_a_branch: true,
+        ..AUTHORS[0]
+    },
+];
+
+/// Two branches of one entry, after a common one.
+const TWO_BRANCHES: &Shape = &[None, Some(0), Some(0)];
+
+const CHANGES_OF_BRANCHES: [Change; 4] = [
+    Change::Write,
+    Change::Rename,
+    Change::Nest,
+    Change::DeleteFile,
+];
+
+/// The common entry of [`TWO_BRANCHES`] is broken or not, and so is the end of each branch.
+fn fates_of_branches() -> Vec<Vec<Fate>> {
+    lists(3, |entry| match entry {
+        0 => vec![Fate::Read, Fate::Damaged, Fate::Missing],
+        _ => vec![Fate::Read, Fate::Damaged],
+    })
+}
+
+/// The log of X has a fork. X publishes the changes of all broken branches again, settles each part
+/// and names the end of each branch. The branches can act later, one at a time or together. If X
+/// remembers all of them, the files stay as X has them, also if both branches have changed the same
+/// file or moved the same folder. For what X has forgotten, see [`Again::check_forgotten`].
+#[test]
+fn author_publishes_two_branches_again() {
+    let histories = each_change_of(TWO_BRANCHES, |entry| match entry {
+        0 => vec![Change::Folder],
+        _ => CHANGES_OF_BRANCHES.to_vec(),
+    });
+    each_again(&histories, &fates_of_branches(), &FORKED, |again| {
+        again.check();
+        again.check_arrivals();
+    });
+
+    // Two branches rename f, and only one of them is damaged. The new entry has to name both that
+    // are left: with the short one alone, it would not be later than the other name.
+    let changes = [
+        Change::Nothing,
+        Change::Folder,
+        Change::Rename,
+        Change::Rename,
+    ];
+    let history = ops_of(&changes, &[None, None, Some(0), Some(0)]);
+    let fates = [2, 3].map(|damaged| {
+        let mut fates = vec![Fate::Read; 4];
+        fates[damaged] = Fate::Damaged;
+        fates
+    });
+    each_again(&[history], &fates, &FORKED, |again| {
+        again.check();
+        again.check_arrivals();
+    });
+}
+
+/// Each branch moves one of three folders. This can be the same one, or the two moves would put two
+/// folders into each other.
+#[test]
+fn author_moves_folders_of_two_branches_again() {
+    let fates = [
+        [Fate::Read, Fate::Damaged, Fate::Damaged],
+        [Fate::Damaged, Fate::Read, Fate::Read],
+        [Fate::Missing, Fate::Read, Fate::Damaged],
+    ];
+    let fates = fates.map(|fates| fates.to_vec());
+    let authors = [FORKED[1], FORKED[3]];
+    each_again(&each_tree(TWO_BRANCHES), &fates, &authors, |again| {
+        again.check();
+        again.check_arrivals();
+    });
+}
+
+/// X:1 moves d into e, and X:2 moves it out again. Without having seen this, Y:2 moves e into d. X:1
+/// is missing and X:2 is damaged, so X moves d again, to where it is. It does not move e, because
+/// everybody has e where X has it, and X has not moved it.
+///
+/// Then X:1 is found, but nobody can read X:2. Now the `Move` of e would make a circle, so it is
+/// left out with a message, although d moves out again after that. So e goes back to its old place.
+/// This needs no fork, but Y:2 can also be an entry on another branch of X.
+#[test]
+fn part_of_a_chain_can_undo_a_move_of_somebody_else() {
+    let list = items(&[
+        (0, None, &[]),
+        (2, None, &[0]),
+        (2, Some(1), &[]),
+        (1, None, &[0]),
+        (1, Some(3), &[]),
+        (3, None, &[0, 4]),
+    ]);
+    let [x1, x2, y2, again] = [1, 2, 4, 5];
+    let history = History::new(&[A, Y, X, X_NEW], &list, |entry| match entry {
+        0 => vec![create(D, ROOT, "d"), create(E, ROOT, "e")],
+        1 => vec![rename(D, E, "d")],
+        2 => vec![rename(D, ROOT, "d")],
+        4 => vec![rename(E, D, "e")],
+        5 => vec![rename(D, ROOT, "d"), settle(StepNo(x2), 1)],
+        _ => vec![],
+    });
+    let cuts = [history.closing(2, None)];
+    let skipped = Notice::MoveSkipped(OpId {
+        entry: history.entries[y2].hash,
+        op: 0,
+    });
+    for (missing, above_e, notices) in [
+        // This is what X has on its disk.
+        (one(again), D, vec![]),
+        (one(x1) | one(x2), D, vec![]),
+        (one(x2), ROOT, vec![skipped]),
+        (0, D, vec![]),
+    ] {
+        let state = history.state(history.all() & !missing, &cuts).snapshot;
+        assert_eq!(parent(&state, D), Some(ROOT));
+        assert_eq!(parent(&state, E), Some(above_e), "missing: {missing:b}");
+        assert_eq!(state.notices, BTreeSet::from_iter(notices));
+    }
+}
+
+/// X has gone back to an old copy and does not know yet that there was another branch. So its new
+/// entry cannot name the end of this branch. The two are like the work of two devices that have not
+/// seen each other: the name from the old branch can win, but the contents of both are there. That
+/// X names the end in its next entry does not change this.
+#[test]
+fn branch_that_the_author_does_not_know_is_concurrent() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![create(F, ROOT, "f"), put(F, &[], 0)]);
+    let old = X_NEW;
+    let x1 = story.write(old, None, &[a1], vec![]);
+    let x2 = story.write(old, Some(x1), &[], vec![put(F, &[version(a1, 1)], 1)]);
+    let x3 = story.write(old, Some(x2), &[], vec![rename(F, ROOT, "first branch")]);
+    let change = |base: &[VersionId]| vec![put(F, base, 2), rename(F, ROOT, "second branch")];
+    let other = story.write(old, Some(x1), &[], change(&[version(a1, 1)]));
+    let mut again = change(&[version(a1, 1), version(other, 0)]);
+    again.push(settle(other, 1));
+    let again = story.write(X, None, &[a1], again);
+    story.write(X, Some(again), &[], vec![settle(x3, 0)]);
+
+    let state = state_of(&story);
+    let place = state.nodes[&F].place.clone();
+    assert_eq!(place, Some((ROOT, "first branch".to_owned())));
+    let written = [hash(&story, again), hash(&story, x2)];
+    assert_eq!(versions(&state, F), written);
+}
+
+/// X creates f and a folder, and moves f into the folder with a new name. All of this is damaged,
+/// so X can settle nothing. It publishes the files again, and then it moves f out and deletes the
+/// folder. Somebody else still has the old entries. Neither the old name nor the folder comes back,
+/// because the first new entry says that it is later than the end of the old log.
+#[test]
+fn name_from_a_damaged_end_does_not_come_back() {
+    for (old, new) in [(X, X_NEW), (X_NEW, X)] {
+        let mut story = Story::default();
+        let first = vec![create(F, ROOT, "first"), put(F, &[], 1)];
+        let x1 = story.write(old, None, &[], first);
+        let x2 = story.write(old, Some(x1), &[], vec![create(D, ROOT, "d")]);
+        let x3 = story.write(old, Some(x2), &[], vec![rename(F, D, "old")]);
+        let again = vec![
+            create(D, ROOT, "d"),
+            delete(D, &[version(x2, 0)]),
+            create(F, D, "old"),
+            put(F, &[version(x1, 1)], 1),
+            rename(D, ROOT, "d"),
+            rename(F, D, "old"),
+            settle(x3, 0),
+        ];
+        let again = story.write(new, None, &[], again);
+        let next = vec![rename(F, ROOT, "new"), delete(D, &[version(again, 0)])];
+        story.write(new, Some(again), &[], next);
+
+        let without = run(&story.build()[3..]);
+        for state in [without, state_of(&story)] {
+            assert_eq!(state.nodes[&F].place, Some((ROOT, "new".to_owned())));
+            assert_eq!(state.nodes[&F].versions.len(), 1);
+            assert!(!state.nodes[&D].shown);
+            assert_eq!(state.notices, BTreeSet::new());
+        }
+    }
+}
+
+/// The `Settle`s of a device whose user restores these lost entries of X with a button. It settles
+/// only them. If they have settled others, it repeats the order, but leaves the decision to the
+/// user. It does this only for entries that are here, because a thief can have made up a name.
+fn settle_restored(history: &History, restored: Set, here: Set) -> Vec<Op> {
+    let ordered = members(restored).flat_map(|entry| history.settle_names(entry));
+    let ordered = ordered.filter(|last| {
+        let named = history.named(*last);
+        named.is_some_and(|named| has(here, named))
+    });
+    let mut ops: Vec<Op> = ordered.map(|last| Op::Settle { last, count: 0 }).collect();
+    let own = history.settle_only(restored, 0, here, 0).into_iter();
+    ops.extend(own.map(|(last, count)| settle(StepNo(last), count)));
+    ops
+}
+
+/// Y was removed, and its names for f are lost. X:2 renames f and settles them, and it also settles
+/// an entry of B that nobody has written. X:1 before it is broken. The user of C restores the name
+/// from X:2. This does not answer for the entries of Y. But if they act later, their names do not
+/// win. And C:1 is not later than what B does after it, although X:2 says so.
+#[test]
+fn restoring_repeats_only_the_order() {
+    let [y2, x1, x2, c1, c2] = [2, 3, 4, 5, 6];
+    let list = items(&[
+        (0, None, &[]),
+        (1, None, &[0]),
+        (1, Some(1), &[]),
+        (2, None, &[0]),
+        (2, Some(x1), &[]),
+    ]);
+    let after_a = |log: usize, named: Set| Item {
+        log,
+        prev: None,
+        deps: one(0) | named,
+    };
+    for (count, fate) in [1, 2, u32::MAX]
+        .into_iter()
+        .flat_map(|count| [Fate::Damaged, Fate::Missing].map(|fate| (count, fate)))
+    {
+        let mut history = History::new(LOSS, &list, |entry| match entry {
+            0 => vec![create(F, ROOT, "f")],
+            1 => vec![rename(F, ROOT, "y1")],
+            2 => vec![rename(F, ROOT, "y2")],
+            4 => vec![
+                rename(F, ROOT, "x"),
+                settle(StepNo(y2), count),
+                settle_made_up(B, 9, count),
+            ],
+            _ => vec![],
+        });
+        let all = history.all();
+        let here = suffer(&mut history, x1, fate, all);
+        let mut ops = vec![rename(F, ROOT, "x")];
+        ops.extend(settle_restored(&history, one(x2), here));
+        let history = with(&history, after_a(3, 0), ops);
+        let here = here | one(c1);
+
+        for cut in [history.closing(2, None), history.removal(X.0, 0)] {
+            let mut cuts = vec![history.removal(Y.0, 0), cut];
+            let check = |history: &History, here: Set, cuts: &[SmallCut], messages, name: &str| {
+                let what = || history.describe(here, cuts) + &history.describe_ops();
+                assert_eq!(check_messages(history, here, cuts), messages, "{}", what());
+                let state = history.state(here, cuts);
+                let place = state.snapshot.nodes[&F].place.clone();
+                assert_eq!(place, Some((ROOT, name.to_owned())), "{}", what());
+            };
+            check(&history, here, &cuts, one(y2), "x");
+            // B:1 vouches for Y:2.
+            let vouched = with(&history, after_a(4, one(y2)), vec![]);
+            check(&vouched, here | one(c2), &cuts, 0, "x");
+            // B:1 names C:2, which is missing, and gives f another name.
+            let next = Item {
+                log: 3,
+                prev: Some(c1),
+                deps: 0,
+            };
+            let later = with(&history, next, vec![]);
+            let later = with(&later, after_a(4, one(c2)), vec![rename(F, ROOT, "b")]);
+            cuts.push(later.closing(3, Some(c1)));
+            check(&later, here | one(c2 + 1), &cuts, one(y2), "b");
+        }
+    }
+}
+
+/// The folders that X has moved are where it has put them, although they can be in one another
+/// before.
+#[test]
+fn author_moves_folders_again() {
+    let fates = [vec![Fate::Damaged, Fate::Read, Fate::Read]];
+    each_again(&each_tree(&in_a_row(3)), &fates, &AUTHORS[..2], |again| {
+        again.check();
+        again.check_arrivals();
+    });
+}
+
 // `Create`
 
 /// Everything that can happen to the places of two folders in three entries: each entry creates or
@@ -2992,23 +5446,31 @@ impl Random {
 const LONG: &[LogId] = &[X, X_NEW, Y, A, B, C, (B.0, 2), (C.0, 2)];
 
 /// How often something happened in the long histories. It shows that they are not empty.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Seen {
     vouched: AtomicU64,
     brought_in: AtomicU64,
     through_a_thief: AtomicU64,
     circles: AtomicU64,
+    /// Circles without a fork. They need a made-up name.
+    made_up_circles: AtomicU64,
+    turned: Turned,
+    /// Devices for which a `Settle` has ended a message.
+    settled: AtomicU64,
 }
 
 /// Two stolen devices write on any branch and name anything. A, B and C write, receive entries and
 /// removals in any order, and B or C is restored from a copy. A removes X and Y, perhaps C too, and
-/// a bad administrator removes anybody but A and closes logs. Then all of this is checked at once.
+/// a bad administrator removes anybody but A and closes logs. Everybody settles anything. Then all
+/// of this is checked at once.
 #[test]
 fn long_histories() {
     let seen = each_long_history(0..1000);
     assert!(seen.vouched.into_inner() > 100);
     assert!(seen.brought_in.into_inner() > 100);
     assert!(seen.through_a_thief.into_inner() > 10);
+    assert!(seen.settled.into_inner() > 100);
+    assert!(seen.made_up_circles.into_inner() > 3);
 }
 
 fn each_long_history(seeds: std::ops::Range<u64>) -> Seen {
@@ -3024,27 +5486,49 @@ fn each_long_history(seeds: std::ops::Range<u64>) -> Seen {
 
 fn play_long_history(seed: u64, seen: &Seen) {
     let mut random = Random(seed);
+    // On its own, so that the histories are the same as without any `Settle`.
+    let mut random_settle = Random(!seed);
     let mut world = World::new(LONG, &[], &[3, 4, 5]);
     let steps = 15 + random.below(15);
     let mut restored = [false; 3];
     world.cuts_first = random.below(2) == 0;
+    let has_forks = random_settle.below(3) != 0;
     for _ in 0..steps {
         let count = world.history.items.len();
         let device = random.below(3);
+        let settled = random_settle.below(5) as u32;
+        world.settle = match (
+            random_settle.below(6),
+            random_settle.one_of(world.history.all()),
+        ) {
+            (0 | 1, Some(last)) => Some(settle(StepNo(last), settled)),
+            (2, _) => {
+                let log = random_settle.below(LONG.len());
+                let longest = members(world.history.of_log(log))
+                    .map(|entry| world.history.entries[entry].at.seq)
+                    .max();
+                let seq = 1 + random_settle.below(longest.unwrap_or(0) as usize + 3) as u64;
+                Some(settle_made_up(LONG[log], seq, settled))
+            }
+            _ => None,
+        };
         match random.below(12) {
             // The thief.
             0..=2 if count < 20 => {
                 let log = random.below(3);
                 let own = world.history.of_log(log);
-                let prev = random.one_of(own).filter(|_| random.below(4) != 0);
+                let mut prev = random.one_of(own).filter(|_| random.below(4) != 0);
+                if !has_forks {
+                    prev = members(own).last();
+                }
                 let mut deps = 0;
                 for _ in 0..random.below(3) {
                     let other = world.history.all() & !own;
                     deps |= random.one_of(other).map_or(0, one);
                 }
-                let entry = world
-                    .history
-                    .write(Item { log, prev, deps }, own_files(count));
+                let mut ops = own_files(count);
+                ops.extend(world.settle.take());
+                let entry = world.history.write(Item { log, prev, deps }, ops);
                 world.history.build();
                 if random.below(8) == 0 {
                     let unreadable = [Content::Damaged, Content::NewerFormat, Content::Locked];
@@ -3134,17 +5618,37 @@ fn play_long_history(seed: u64, seen: &Seen) {
         seen.vouched
             .fetch_add(world.devices[device].vouched as u64, Ordering::Relaxed);
         let state = world.history.state_of(got);
-        check_what_acts(&world.history, *here, cuts, &state);
+        check_messages(&world.history, *here, cuts);
+        let lost = world.history.lost(state.acting, *here, cuts);
+        let settled = world.history.settled(state.acting, *here, cuts);
+        seen.settled
+            .fetch_add(u64::from(lost & settled != 0), Ordering::Relaxed);
         for log in [X, X_NEW, Y] {
             assert!(!state.waits_for(log), "{}", what());
         }
-        let (times, reached) = world.history.times(state.acting);
-        let has_circle = reached.iter().any(|(entry, reached)| has(*reached, *entry));
-        seen.circles
-            .fetch_add(u64::from(has_circle), Ordering::Relaxed);
-        for (entry, time) in times {
-            assert_eq!(state.time(entry), time, "#{entry} {}", what());
-        }
+        check_long_times(&world.history, &state, seen, &what);
+    }
+
+    // Any part of the entries, with all logs closed. So much more is replaced.
+    let cuts = world.history.all_closed();
+    for _ in 0..4 {
+        let here = (random_settle.next() | random_settle.next()) as Set & world.history.all();
+        let state = world.history.state(here, &cuts);
+        let what = || format!("seed {seed} {}", world.history.describe(here, &cuts));
+        check_what_acts(&world.history, here, &cuts, &state);
+        check_long_times(&world.history, &state, seen, &what);
+    }
+}
+
+fn check_long_times(history: &History, state: &State, seen: &Seen, what: &dyn Fn() -> String) {
+    for (entry, time) in check_order(history, state, &seen.turned, what) {
+        assert_eq!(state.time(entry), time, "#{entry} {}", what());
+    }
+    let (_, reached) = history.times(state.acting);
+    let circles = u64::from(has_circle(&reached));
+    seen.circles.fetch_add(circles, Ordering::Relaxed);
+    if !history.has_fork() {
+        seen.made_up_circles.fetch_add(circles, Ordering::Relaxed);
     }
 }
 
@@ -3186,6 +5690,7 @@ fn large_histories_with_six_entries() {
 fn check_histories(space: Space, most: usize) {
     let shapes = AtomicU64::new(0);
     let lists = AtomicU64::new(0);
+    let turned = Turned::default();
     let start = RUNS.load(Ordering::Relaxed);
     space.each_in_parallel(|items| {
         shapes.fetch_add(1, Ordering::Relaxed);
@@ -3193,7 +5698,7 @@ fn check_histories(space: Space, most: usize) {
         for cuts in cut_lists(&history, most) {
             lists.fetch_add(1, Ordering::Relaxed);
             let table = Table::new(&history, &cuts);
-            check_times(&table);
+            check_times(&table, &turned);
             check_arrivals(&table);
         }
     });
@@ -3220,17 +5725,142 @@ fn large_deletions_by_number() {
     assert!(lost_effect.into_inner() > 0);
 }
 
+/// All losses of 3 entries, and those of 4 entries without a fork.
+#[test]
+#[ignore = "takes minutes"]
+fn large_losses() {
+    for (entries, forks) in [(3, true), (4, false)] {
+        println!("{entries} entries: {:?}", check_losses(entries, forks));
+    }
+    println!("{RUNS:?} states");
+}
+
+/// X writes everything again after a loss, and other devices have received any part of it.
+#[test]
+#[ignore = "takes minutes"]
+fn large_losses_of_the_author() {
+    for (histories, entries) in [(each_change(&in_a_row(3)), 3), (each_tree(&in_a_row(4)), 4)] {
+        let count = AtomicU64::new(0);
+        each_again(&histories, &all_fates(entries), &AUTHORS, |mut again| {
+            count.fetch_add(1, Ordering::Relaxed);
+            again.check();
+            again.check_arrivals();
+            if entries == 3 {
+                again.check_others();
+            }
+        });
+        println!("{count:?} histories, {RUNS:?} states");
+    }
+}
+
+// Shapes with four entries of X.
+const LONGER_BRANCH: &Shape = &[None, Some(0), Some(1), Some(0)];
+const TWO_COMMON: &Shape = &[None, Some(0), Some(1), Some(1)];
+const THREE_BRANCHES: &Shape = &[None, Some(0), Some(0), Some(0)];
+
+/// The old log of X has two branches, or three. They start with a common entry or without one, or
+/// with two common ones. Any entry can be broken.
+#[test]
+#[ignore = "takes minutes"]
+fn large_losses_of_two_branches() {
+    let few = |shape: &Shape| each_change_of(shape, |_| CHANGES_OF_BRANCHES.to_vec());
+    check_branches("no common entry", &each_change(&[None, None]), 2);
+    check_branches("a common entry", &each_change(TWO_BRANCHES), 3);
+    check_branches("a longer branch", &few(LONGER_BRANCH), 4);
+    check_branches("two common entries", &few(TWO_COMMON), 4);
+    check_branches("three branches", &few(THREE_BRANCHES), 4);
+}
+
+/// The same for folders that the branches move.
+#[test]
+#[ignore = "takes minutes"]
+fn large_folders_of_two_branches() {
+    check_branches("a common entry", &each_tree(TWO_BRANCHES), 3);
+    check_branches("a longer branch", &each_tree(LONGER_BRANCH), 4);
+    check_branches("three branches", &each_tree(THREE_BRANCHES), 4);
+}
+
+/// Everything that can happen to the entries of X in these histories, with every kind of author.
+fn check_branches(name: &str, histories: &[History], entries: usize) {
+    let authors = subsets(0b111).map(|choice| Author {
+        remembers: has(choice, 0),
+        has_little_space: has(choice, 1),
+        forgets_a_branch: has(choice, 2),
+    });
+    let authors: Vec<Author> = authors.collect();
+    let count = AtomicU64::new(0);
+    each_again(histories, &all_fates(entries), &authors, |mut again| {
+        count.fetch_add(1, Ordering::Relaxed);
+        again.check();
+        again.check_arrivals();
+        if entries < 4 && again.new.count_ones() < 3 {
+            again.check_others();
+        }
+    });
+    println!("{name}: {count:?} histories, {RUNS:?} states");
+}
+
+/// The new log of X in histories with 5 entries before it, and circles in larger ones.
+#[test]
+#[ignore = "takes minutes"]
+fn large_forks() {
+    let (histories, turned) = (AtomicU64::new(0), AtomicU64::new(0));
+    each_new_log(5, |history, new| {
+        histories.fetch_add(1, Ordering::Relaxed);
+        check_new_log(history, new, &turned);
+    });
+    println!("{histories:?} histories, {turned:?} with an exception, {RUNS:?} states");
+    for (logs, entries) in [(&[X, B][..], 6), (&[X, B, C], 5)] {
+        let (histories, circles) = (AtomicU64::new(0), AtomicU64::new(0));
+        small(logs, entries).each_in_parallel(|items| {
+            histories.fetch_add(1, Ordering::Relaxed);
+            check_forks(&History::new(logs, items, |_| vec![]), &circles);
+        });
+        println!("{histories:?} histories, {circles:?} circles");
+    }
+}
+
 /// Every log is closed. So all sets of 6 entries that have arrived act, and all circles are here.
 #[test]
 #[ignore = "takes minutes"]
 fn large_circles() {
+    let turned = Turned::default();
     let shapes = AtomicU64::new(0);
     small(&[X, B, C], 6).each_in_parallel(|items| {
         shapes.fetch_add(1, Ordering::Relaxed);
         let history = History::new(&[X, B, C], items, own_files);
-        check_times(&Table::new(&history, &history.all_closed()));
+        check_times(&Table::new(&history, &history.all_closed()), &turned);
     });
-    println!("{shapes:?} histories with repetitions, {RUNS:?} states");
+    println!("{shapes:?} histories with repetitions, {RUNS:?} states, {turned:?}");
+}
+
+/// Two `Settle`s in histories of 4 entries, and one in histories of 5.
+#[test]
+#[ignore = "takes minutes"]
+fn large_settled_names() {
+    let turned = Turned::default();
+    let histories = AtomicU64::new(0);
+    for (logs, entries, settles) in [
+        (LOGS[0], 3, 1),
+        (LOGS[1], 3, 1),
+        (LOGS[2], 4, 1),
+        (&[X, B], 4, 2),
+        (&[X, B, C], 3, 2),
+        (&[X, B], 5, 1),
+    ] {
+        each_settle(logs, entries, settles, |history| {
+            histories.fetch_add(1, Ordering::Relaxed);
+            let lists = match entries {
+                3 => cut_lists(history, 1),
+                4 => few_cuts(history).to_vec(),
+                _ => vec![history.all_closed()],
+            };
+            for cuts in lists {
+                check_times(&Table::new(history, &cuts), &turned);
+            }
+        });
+        println!("{histories:?} histories, {RUNS:?} states, {turned:?}");
+    }
 }
 
 #[test]
@@ -3279,14 +5909,5 @@ fn large_double_raids() {
 #[test]
 #[ignore = "takes minutes"]
 fn large_number_of_long_histories() {
-    let Seen {
-        vouched,
-        brought_in,
-        through_a_thief,
-        circles,
-    } = each_long_history(0..1_000_000);
-    println!(
-        "{vouched:?} vouched, {brought_in:?} with entries after a removal, {through_a_thief:?} of \
-         them through a second stolen device, {circles:?} circles"
-    );
+    println!("{:#?}", each_long_history(0..1_000_000));
 }

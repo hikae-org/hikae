@@ -358,7 +358,8 @@ impl Story {
             .collect()
     }
 
-    /// Takes `removed` out of the entries that `op` settles. Returns `false` if none is left.
+    /// Takes `removed` out of the entries that `op` settles. Returns `false` if none is left. If
+    /// the count is 0, the entry before the removed one takes its place.
     fn settles_without(&self, op: &mut Op, removed: StepNo) -> bool {
         let Op::Settle { last, count } = op else {
             return true;
@@ -366,19 +367,20 @@ impl Story {
         let Some(end) = step_of(last.hash) else {
             return true;
         };
-        let mut named =
-            std::iter::successors(Some(end), |step| self.entry(*step).prev).take(*count as usize);
+        let only_order = *count == 0;
+        let mut named = std::iter::successors(Some(end), |step| self.entry(*step).prev)
+            .take((*count).max(1) as usize);
         if !named.any(|step| step == removed) {
             return true;
         }
-        *count -= 1;
+        *count = count.saturating_sub(1);
         if end == removed {
             match self.entry(end).prev {
                 Some(before) => last.hash = hash_of(before),
                 None => return false,
             }
         }
-        *count > 0
+        only_order || *count > 0
     }
 
     /// Everything that has arrived, in the order in which it was written.
