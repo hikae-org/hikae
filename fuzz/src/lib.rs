@@ -346,8 +346,7 @@ fn check_limits(place: usize, op: &Op) {
             versions(pins);
             assert!(!pins.is_empty(), "no pin is named");
         }
-        Op::Settle { last, count } => {
-            assert_ne!(*count, 0, "a Settle that names nothing");
+        Op::Settle { last, .. } => {
             assert_ne!(last.entry.seq, 0, "an entry without a number");
             assert_ne!(last.entry.incarnation, 0, "an entry without a log");
         }

@@ -197,6 +197,16 @@ pub fn all() -> Vec<Scenario> {
         order_passes_through_the_settling_entry(),
         rename_written_again_and_deleted(),
         settling_is_not_seeing_a_rename(),
+        order_after_a_missing_end(),
+        order_after_a_damaged_end(),
+        count_zero_settles_nothing(),
+        count_zero_still_orders(),
+        places_continue_in_the_next_entry(),
+        places_continue_after_the_whole_log(),
+        answer_is_written_again(),
+        answer_written_again_keeps_the_order(),
+        restoring_does_not_answer_for_others(),
+        restoring_keeps_the_order(),
     ]
 }
 
@@ -3617,4 +3627,203 @@ fn settling_is_not_seeing_a_rename() -> Scenario {
     e.hidden(F);
     e.notice(Notice::RenamedAndDeleted(F));
     e.done("settling_is_not_seeing_a_rename")
+}
+
+// Settled entries with a count of 0
+
+/// X creates f and renames it, and then its log stops, but nobody closes it. X writes all of this
+/// again in a new log. That settles nothing and only names the end of the old log. Then X renames f
+/// once more.
+fn end_named_for_the_order() -> (Story, [StepNo; 5]) {
+    let mut s = Story::default();
+    let x1 = s.write(X, None, &[], file(F, "a.txt", "v1"));
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "old")]);
+    let again = vec![
+        create(F, ROOT, "old"),
+        put(F, &[version(x1, 1)], "v1"),
+        rename(F, ROOT, "old"),
+        settle(x3, 0),
+    ];
+    let new1 = s.write(X_NEW, None, &[], again);
+    let new2 = s.write(X_NEW, Some(new1), &[], vec![rename(F, ROOT, "new")]);
+    (s, [x1, x2, x3, new1, new2])
+}
+
+fn order_after_a_missing_end() -> Scenario {
+    let (mut s, [x1, x2, x3, new1, new2]) = end_named_for_the_order();
+    for missing in [x1, x2, x3] {
+        s.lose(missing);
+    }
+
+    let mut e = Expected::new(&s, &[(new1, 1), (new2, 2)]);
+    e.log(X_NEW, &[new2]);
+    e.file(F, (new1, 0), "new", &[(new1, 1)]);
+    e.done("order_after_a_damaged_end")
+}
+
+/// The old log arrives after all. Without its name, the old rename would come last.
+fn order_after_a_damaged_end() -> Scenario {
+    let (s, [x1, x2, x3, new1, new2]) = end_named_for_the_order();
+
+    let times = [(x1, 1), (x2, 2), (x3, 3), (new1, 4), (new2, 5)];
+    let mut e = Expected::new(&s, &times);
+    e.log(X, &[x3]);
+    e.log(X_NEW, &[new2]);
+    e.file(F, (x1, 0), "new", &[(new1, 1)]);
+    e.done("order_after_a_damaged_end")
+}
+
+/// The new log is only later than X:2 and does not settle it.
+fn rename_after_an_unsettled_one() -> (Story, [StepNo; 4]) {
+    let (mut s, a1) = start();
+    let x1 = s.write(X, None, &[a1], vec![]);
+    let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
+    s.cut_log(X, None);
+    let ops = vec![rename(F, ROOT, "c.txt"), settle(x2, 0)];
+    let new1 = s.write(X_NEW, None, &[a1], ops);
+    (s, [a1, x1, x2, new1])
+}
+
+fn count_zero_settles_nothing() -> Scenario {
+    let (mut s, [a1, x1, x2, new1]) = rename_after_an_unsettled_one();
+    s.lose(x1);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (new1, 2)]);
+    e.log(A, &[a1]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    let offered = e.head(x2);
+    e.notice(Notice::Recoverable(offered));
+    e.done("count_zero_settles_nothing")
+}
+
+fn count_zero_still_orders() -> Scenario {
+    let (s, [a1, x1, x2, new1]) = rename_after_an_unsettled_one();
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (new1, 4)]);
+    e.log(A, &[a1]);
+    e.closed(X, &[x2]);
+    e.log(X_NEW, &[new1]);
+    e.file(F, (a1, 0), "c.txt", &[(a1, 1)]);
+    e.done("count_zero_settles_nothing")
+}
+
+/// X writes the two moves of X:3 again in two entries. Only the second one settles X:3, but the
+/// first one is already later than X:3. The old log is open.
+fn moves_in_two_entries() -> (Story, [StepNo; 6]) {
+    let mut s = Story::default();
+    let folders = vec![create(D, ROOT, "d"), create(E, ROOT, "e")];
+    let a1 = s.write(A, None, &[], folders);
+    let x1 = s.write(X, None, &[a1], vec![rename(D, E, "d")]);
+    let x2 = s.write(X, Some(x1), &[], vec![]);
+    let moves = vec![rename(D, ROOT, "d"), rename(E, D, "e")];
+    let x3 = s.write(X, Some(x2), &[], moves);
+    let first = vec![rename(D, ROOT, "d"), settle(x3, 0)];
+    let new1 = s.write(X_NEW, None, &[a1, x1], first);
+    let second = vec![rename(E, D, "e"), settle(x3, 1)];
+    let new2 = s.write(X_NEW, Some(new1), &[], second);
+    (s, [a1, x1, x2, x3, new1, new2])
+}
+
+/// `last` is the end of the old log.
+fn after_moves_in_two_entries(e: &mut Expected, [a1, _, _, _, _, new2]: [StepNo; 6], last: StepNo) {
+    e.log(A, &[a1]);
+    e.log(X, &[last]);
+    e.log(X_NEW, &[new2]);
+    e.folder(D, (a1, 0), (ROOT, "d"));
+    e.folder(E, (a1, 1), (D, "e"));
+}
+
+fn places_continue_in_the_next_entry() -> Scenario {
+    let (mut s, steps) = moves_in_two_entries();
+    let [a1, x1, x2, x3, new1, new2] = steps;
+    s.lose(x2);
+
+    let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (new1, 3), (new2, 4)]);
+    after_moves_in_two_entries(&mut e, steps, x1);
+    let missing = e.head(x2);
+    e.stop(x3, Stop::Previous(missing));
+    e.done("places_continue_in_the_next_entry")
+}
+
+fn places_continue_after_the_whole_log() -> Scenario {
+    let (s, steps) = moves_in_two_entries();
+    let [a1, x1, x2, x3, new1, new2] = steps;
+
+    let times = [(a1, 1), (x1, 2), (x2, 3), (x3, 4), (new1, 5), (new2, 6)];
+    let mut e = Expected::new(&s, &times);
+    after_moves_in_two_entries(&mut e, steps, x3);
+    e.done("places_continue_in_the_next_entry")
+}
+
+/// Y was removed. X:2 settles its entries, but X:2 is lost, because X:1 is missing. So `log` writes
+/// the rename of X:2 again and settles X:2. `count` is for the entries of Y.
+fn answer_in_a_lost_entry(log: LogId, count: u32) -> (Story, [StepNo; 5]) {
+    let (mut s, a1) = start();
+    let y1 = s.write(Y, None, &[a1], vec![rename(F, ROOT, "y1")]);
+    let y2 = s.write(Y, Some(y1), &[], vec![rename(F, ROOT, "y2")]);
+    s.cut_device(Y.0, &[]);
+    let x1 = s.write(X, None, &[a1], vec![]);
+    s.lose(x1);
+    let answer = vec![rename(F, ROOT, "x"), settle(y2, 2)];
+    let x2 = s.write(X, Some(x1), &[], answer);
+    s.cut_log(X, None);
+    let again = vec![rename(F, ROOT, "x"), settle(y2, count), settle(x2, 1)];
+    let last = s.write(log, None, &[a1], again);
+    (s, [a1, y1, y2, x2, last])
+}
+
+fn after_an_answer(s: &Story, log: LogId, [a1, _, _, _, last]: [StepNo; 5]) -> Expected {
+    let mut e = Expected::new(s, &[(a1, 1), (last, 2)]);
+    e.log(A, &[a1]);
+    e.log(log, &[last]);
+    e.file(F, (a1, 0), "x", &[(a1, 1)]);
+    e
+}
+
+/// B has seen the entries of Y, so it vouches for them.
+fn after_an_answer_and_b1(
+    s: &mut Story,
+    log: LogId,
+    [a1, y1, y2, _, last]: [StepNo; 5],
+) -> Expected {
+    let b1 = s.write(B, None, &[a1, y2], vec![]);
+    let times = [(a1, 1), (y1, 2), (y2, 3), (b1, 4), (last, 4)];
+    let mut e = Expected::new(s, &times);
+    e.log(A, &[a1]);
+    e.log(B, &[b1]);
+    e.closed(Y, &[y2]);
+    e.log(log, &[last]);
+    e.file(F, (a1, 0), "x", &[(a1, 1)]);
+    e
+}
+
+/// X itself has decided about the entries of Y, so it writes this again too.
+fn answer_is_written_again() -> Scenario {
+    let (s, steps) = answer_in_a_lost_entry(X_NEW, 2);
+    let e = after_an_answer(&s, X_NEW, steps);
+    e.done_in_any_order("answer_is_written_again")
+}
+
+fn answer_written_again_keeps_the_order() -> Scenario {
+    let (mut s, steps) = answer_in_a_lost_entry(X_NEW, 2);
+    let e = after_an_answer_and_b1(&mut s, X_NEW, steps);
+    e.done("answer_is_written_again")
+}
+
+/// C restores X:2 for the user, who was not asked about the entries of Y. So the user still is.
+fn restoring_does_not_answer_for_others() -> Scenario {
+    let (s, steps) = answer_in_a_lost_entry(C, 0);
+    let [_, _, y2, ..] = steps;
+    let mut e = after_an_answer(&s, C, steps);
+    let offered = e.head(y2);
+    e.notice(Notice::Recoverable(offered));
+    e.done_in_any_order("restoring_does_not_answer_for_others")
+}
+
+fn restoring_keeps_the_order() -> Scenario {
+    let (mut s, steps) = answer_in_a_lost_entry(C, 0);
+    let e = after_an_answer_and_b1(&mut s, C, steps);
+    e.done("restoring_does_not_answer_for_others")
 }

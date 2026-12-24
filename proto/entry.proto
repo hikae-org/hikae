@@ -351,9 +351,9 @@
 // an update. Such an entry neither makes others lost nor hides that they are. When the user sees
 // that it waits is described in "Ends of logs".
 //
-// An entry is settled if a Settle names it. Only a Settle in an applied entry of a device
-// that is not removed counts, so not one in an entry that waits. If the device that wrote it is
-// removed later, the entry is not settled any more.
+// An entry is settled if a Settle with a `count` above 0 names it. Only a Settle in an applied
+// entry of a device that is not removed counts, so not one in an entry that waits. If the device
+// that wrote it is removed later, the entry is not settled any more.
 //
 // This ends only the message that the entry is lost. If the entry is applied after all, the user
 // is asked about its Delete and Unpin operations as usual, see "Ends of logs". But its names and
@@ -388,27 +388,31 @@
 //   it only sends or only receives changes in this folder.
 //
 // Whoever writes changes again writes all of them: contents, names, directories, deletions,
-// pins and unpins. The IDs of the nodes stay the same. `base` names the versions that the lost
-// entries had replaced and that are still there. The changes are written so that the lost ones do
-// not come back if the entries are applied after all:
+// pins, unpins and Settle operations. The IDs of the nodes stay the same. `base` names the
+// versions that the lost entries had replaced and that are still there. The changes are written so
+// that the lost ones do not come back if the entries are applied after all:
 //
 // - The `base` of a Put names the lost versions too.
 // - For a node that the lost entries create, there is a Create and a Move with the parent and
 //   name that it has now. For a directory, there is also a Delete of the lost Create operations.
 // - For a node that the lost entries move, there is a Move, even if its place stays the same.
 // - After a new Pin, there is an Unpin of the lost ones.
+// - A lost Settle is written again with the same `last` and `count` if the author of the lost
+//   entries settles the entry that it is in, even if there is nothing else in it. In all other
+//   cases, it gets a `count` of 0, and is left out if its `last` entry is not here. Then the
+//   order stays, and the user decides about those entries separately.
 //
-// All these Move operations are in the same entry as the Settle. In an entry before it, they could
-// still lose against the old ones. They follow the tree that the author has now from the top down:
-// first a directory, then what is in it. Otherwise a Move could be skipped because of a place that
-// a later one changes. There is also a Move for each node that is in another place on the disk of
-// the author than for the others, because the missing entry may have moved it.
+// The first of the new entries already comes later in the order than everything that is written
+// again. For each entry that a later Settle of them names, it has a Settle with the same `last` and
+// a `count` of 0, unless it has another one with this `last`. The author of the lost entries also
+// adds one for the last entry of each of its branches that has stopped, even if that entry is
+// damaged or missing: only its number and hash are needed.
 //
-// If they do not fit, the chain is settled in parts, beginning at its end: each entry has the Move
-// operations for the nodes of the last lost entries that are left, and a Settle of these. It also
-// has the ones for all directories above these nodes that are written again, unless they were in
-// an earlier part. If a single lost entry needs more than fits, some have to be in an entry before
-// the Settle.
+// The Move operations follow the tree that the author has now from the top down: first a directory,
+// then what is in it. Otherwise a Move could be skipped because of a place that a later one
+// changes. If they do not fit, they go on in the next entries of the same branch. There is also a
+// Move for each node that is in another place on the disk of the author than for the others,
+// because the missing entry may have moved it.
 //
 // A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
 // contents comes first, and the new Pin names this Put. The Put or Delete for the present state
@@ -601,7 +605,8 @@ message Unpin {
 }
 
 // The author or the user has decided about these entries. So there is no message about their loss,
-// see "Lost entries" above.
+// see "Lost entries" above. With a `count` of 0, nobody has decided anything and all messages stay.
+// Then the Settle is only about the order.
 //
 // The entry with the Settle and those after it on its branch also come later in the order of
 // operations than the named entries. For this, `last` is like an item of `deps`, even if it is not
@@ -614,12 +619,13 @@ message Unpin {
 // pins, does not end the stop of a log, and does not keep the entries from being applied. It also
 // is no answer to the question about a Delete or an Unpin of a removed device, see "Ends of logs".
 //
-// If the changes were written again, this comes after all of them: later in the same entry, or
-// in a later entry of the same branch. Otherwise it could be applied without them.
+// With a `count` above 0, this comes after all changes that were written again: later in the same
+// entry, or in a later entry of the same branch. Otherwise it could be applied without them. With a
+// `count` of 0, it can be anywhere, and `last` can be any entry, also a damaged or missing one.
 //
-// Only entries that the writing device has read are named. The author of the entries names those
-// that come after a damaged or missing one, even if the log is not closed yet. A device that
-// answers for the user names only what the user is asked about now: entries of a chain that there
+// Only entries that the writing device has read are settled. The author of the entries settles
+// those that come after a damaged or missing one, even if the log is not closed yet. A device that
+// answers for the user settles only what the user is asked about now: entries of a chain that there
 // is a message about.
 //
 // One Settle can name several of them in a row. Between them there can only be entries that this
@@ -636,8 +642,8 @@ message Settle {
   // settled yet. Only the order is as described above. This is not an error, and nothing waits
   // for the entry.
   LogHead last = 1;
-  // How many entries are named: `last` and those before it on its branch. 1 or more, required.
-  // The count ends early at the first entry of the log or before a missing one.
+  // How many entries are settled: `last` and those before it on its branch. The count ends early
+  // at the first entry of the log or before a missing one. With 0, no entry is settled.
   uint32 count = 2;
 }
 

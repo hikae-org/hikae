@@ -405,12 +405,13 @@ const DISTINCT: [(&str, u64, &str); 5] = [
 ];
 
 /// Fields that may be absent although they are not repeated.
-const OPTIONAL: [(&str, u64); 5] = [
+const OPTIONAL: [(&str, u64); 6] = [
     ("body", 3),
     ("put.base", 2),
     ("operation 2", 6),
     ("operation 2", 7),
     ("operation 2", 8),
+    ("operation 10", 2),
 ];
 
 #[test]
@@ -887,10 +888,10 @@ fn removed_fields_are_unknown() {
 }
 
 /// Unlike `deps`, a `Settle` can name an entry of its own log, or one that `deps` name too. A
-/// count that is larger than the number of the entry is not an error either.
+/// count that is larger than the number of the entry is not an error either, and neither is 0.
 #[test]
 fn settle_names_any_entry() {
-    for (seq, count) in [(1, 1), (7, 7), (7, 8), (1, u32::MAX)] {
+    for (seq, count) in [(1, 0), (1, 1), (7, 7), (7, 8), (1, u32::MAX)] {
         let last = LogHead {
             entry: EntryRef {
                 device: DeviceId([0xd2; 32]),
@@ -908,6 +909,32 @@ fn settle_names_any_entry() {
         };
         assert_eq!(decode_body(&encode_body(&body)), Ok(body));
     }
+}
+
+/// As for every number that is not required, a written 0 means the same as no field. The encoder
+/// leaves it out.
+#[test]
+fn count_of_zero_is_left_out() {
+    let last = LogHead {
+        entry: EntryRef {
+            device: DeviceId([0xd2; 32]),
+            incarnation: 1,
+            seq: 7,
+        },
+        hash: Hash32([0xd3; 32]),
+    };
+    let body = EntryBody {
+        deps: vec![],
+        wall_time_ms: 0,
+        ops: vec![Op::Settle { last, count: 0 }],
+    };
+    let with = |count: &[u8]| {
+        let last = len(1, &[entry_ref(1, 0xd2, 1, 7), len(2, &[[0xd3; 32]])]);
+        body_with(&[len(10, &[last.as_slice(), count])])
+    };
+    assert_eq!(encode_body(&body), with(&[]));
+    assert_eq!(decode_body(&with(&[])), Ok(body.clone()));
+    assert_eq!(decode_body(&with(&num(2, 0))), Ok(body));
 }
 
 #[test]
@@ -1246,7 +1273,7 @@ fn numbers_out_of_range_rejected() {
         (
             "operation 10",
             2,
-            &[1, u32::MAX as u64],
+            &[0, 1, u32::MAX as u64],
             &[1 << 32, 1 << 32 | 1],
         ),
         ("settle.last.entry", 3, &[1, u64::MAX], &[]),
@@ -1259,7 +1286,6 @@ fn numbers_out_of_range_rejected() {
         ("body.deps.entry", 3),
         ("put.inline.chunk", 2),
         ("put.segmented", 2),
-        ("operation 10", 2),
         ("settle.last.entry", 3),
     ];
     let mut checked = 0;
@@ -1604,7 +1630,7 @@ fn any_op() -> impl Strategy<Value = Op> {
         hash().prop_map(|group| Op::Ack { group }),
         (node(), any_version()).prop_map(|(node, version)| Op::Pin { node, version }),
         (node(), any_versions(1)).prop_map(|(node, pins)| Op::Unpin { node, pins }),
-        (any_head(), 1..=u32::MAX).prop_map(|(last, count)| Op::Settle { last, count }),
+        (any_head(), any::<u32>()).prop_map(|(last, count)| Op::Settle { last, count }),
     ]
 }
 

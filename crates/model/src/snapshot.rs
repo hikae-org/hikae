@@ -13,11 +13,11 @@
 //! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
 //!   acting entry of a device that was not removed. It names its `last` entry and those before it on
 //!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
-//!   early at the first entry of the log or before a missing one. If the log, the number and the
-//!   hash of `last` do not belong together, or the entry is missing, nothing is settled yet, and
-//!   nothing waits for it. This only ends [`Notice::Recoverable`] for the settled entries.
-//!   They act, or do not act, as before. The `Settle` also counts for [`Order::time`], even if
-//!   nothing is settled yet.
+//!   early at the first entry of the log or before a missing one. With a count of 0, nothing is
+//!   settled. If the log, the number and the hash of `last` do not belong together, or the entry is
+//!   missing, nothing is settled yet, and nothing waits for it. This only ends
+//!   [`Notice::Recoverable`] for the settled entries. They act, or do not act, as before. The
+//!   `Settle` also counts for [`Order::time`], even if nothing is settled.
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
