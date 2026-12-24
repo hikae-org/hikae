@@ -317,6 +317,7 @@ impl FolderState {
     /// entry with these is here.
     ///
     /// If this device has to [vouch](Self::to_vouch) for entries, they are here too, before all others.
+    /// Those for which another device vouches already are left out.
     /// No other entry is here that does not act, because this device would vouch for it.
     pub fn deps_for(&self, log: LogId) -> Vec<LogHead> {
         let vouch = self.logs.to_vouch(self.own, self.applied.ends());
