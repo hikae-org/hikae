@@ -107,11 +107,22 @@ enum Mistake {
     StartsWithoutApplied,
     LearnsOfCutsTooLate,
     LeavesOutApplied,
+    /// The same only after a start, when all entries come at once.
+    LeavesOutAppliedAtStart,
+    /// By their places in the logs, not in the order that decides which operation wins.
+    AppliedInWrongOrder,
+    RepeatsApplied,
     LeavesOutDropped,
     LeavesOutRejected,
     LeavesOutNodes,
     LeavesOutLogs,
     ClosingDropsEntries,
+    /// An entry of this device that only vouches changes nothing.
+    VouchesForNothing,
+    MissesNothing,
+    /// Asks for what an entry names that does not count. A thief can make up such names.
+    MissesUncounted,
+    GoesOnAfterFork,
     Panics,
 }
 
@@ -153,6 +164,13 @@ fn entry_of(input: &Input) -> Option<&Entry> {
     }
 }
 
+fn deps(entry: &Entry) -> &[LogHead] {
+    match &entry.content {
+        Content::Opened(body) => &body.deps,
+        _ => &[],
+    }
+}
+
 fn ops(entry: &Entry) -> &[Op] {
     match &entry.content {
         Content::Opened(body) => &body.ops,
@@ -172,11 +190,11 @@ impl Taught {
     }
 
     fn take(&mut self, inputs: Vec<Input>) -> Changed {
+        let before = self.state.clone();
+        self.received.extend(inputs.iter().cloned());
         if self.has_wrong_rules() {
-            let before = self.state.clone();
-            self.received.extend(inputs);
-            self.build_again();
-            return self.changed_since(&before);
+            let applied = self.build_again();
+            return self.changed_since(&before, &applied);
         }
         let mut entries = vec![];
         let mut changed = Changed::default();
@@ -189,13 +207,19 @@ impl Taught {
         if !entries.is_empty() {
             changed = self.state.insert(entries);
         }
-        for cut in std::mem::take(&mut self.late) {
-            self.state.cut(cut);
+        if self.late.is_empty() {
+            return changed;
         }
-        changed
+        for cut in std::mem::take(&mut self.late) {
+            self.state.cut(cut.clone());
+            self.received.push(Input::Cut(cut));
+        }
+        let applied = self.clone().build_again();
+        self.changed_since(&before, &applied)
     }
 
-    fn build_again(&mut self) {
+    /// Returns all entries that act now, in their order.
+    fn build_again(&mut self) -> Vec<LogHead> {
         let mut inputs = self.received.clone();
         match self.mistake {
             Mistake::ClosesWhatNobodyNamed => close_everything(&mut inputs),
@@ -211,11 +235,11 @@ impl Taught {
         let applied = self.state.applied().clone();
         self.state = FolderState::new(self.own, applied, cuts);
         let entries = inputs.iter().filter_map(entry_of);
-        self.state.insert(entries.cloned());
+        self.state.insert(entries.cloned()).applied
     }
 
     /// Names too much, which is allowed.
-    fn changed_since(&self, before: &FolderState) -> Changed {
+    fn changed_since(&self, before: &FolderState, acting_now: &[LogHead]) -> Changed {
         let [old, new] = [before, &self.state].map(|state| state.snapshot());
         let entries = self.received.iter().filter_map(entry_of);
         let entries: BTreeMap<Hash32, &Entry> = entries.map(|entry| (entry.hash, entry)).collect();
@@ -245,7 +269,11 @@ impl Taught {
         let logs = [&old, &new].map(|snapshot| snapshot.logs.keys());
         let logs = logs.into_iter().flatten().copied();
         Changed {
-            applied: is.difference(&was).copied().collect(),
+            applied: acting_now
+                .iter()
+                .filter(|name| !was.contains(name))
+                .copied()
+                .collect(),
             dropped: was.difference(&is).copied().collect(),
             rejected: refused
                 .filter(|e| !known.contains_key(e))
@@ -363,9 +391,22 @@ impl Rules for Taught {
         if self.mistake == Mistake::Panics && entries.iter().any(unpins) {
             panic!("nobody has thought of an `Unpin`");
         }
+        let mut entries = entries;
+        if self.mistake == Mistake::VouchesForNothing {
+            let own = entries.iter_mut().filter(|e| e.at.device == self.own);
+            for entry in own.filter(|entry| ops(entry).is_empty()) {
+                if let Content::Opened(body) = &mut entry.content {
+                    body.deps.clear();
+                }
+            }
+        }
+        let is_start = entries.len() > 1;
         let mut changed = self.take(entries.into_iter().map(Input::Entry).collect());
         match self.mistake {
             Mistake::LeavesOutApplied => changed.applied.clear(),
+            Mistake::LeavesOutAppliedAtStart if is_start => changed.applied.clear(),
+            Mistake::AppliedInWrongOrder => changed.applied.sort(),
+            Mistake::RepeatsApplied => changed.applied.extend(changed.applied.first().copied()),
             Mistake::LeavesOutRejected => changed.rejected.clear(),
             Mistake::LeavesOutNodes => changed.nodes.clear(),
             Mistake::LeavesOutLogs => changed.logs.clear(),
@@ -428,6 +469,31 @@ impl Rules for Taught {
             Mistake::NamesNothing => vec![],
             _ => self.state.deps_for(log),
         }
+    }
+
+    fn missing(&self) -> Vec<LogHead> {
+        let mut missing = self.state.missing();
+        match self.mistake {
+            Mistake::MissesNothing => missing.clear(),
+            Mistake::MissesUncounted => {
+                let entries: Vec<&Entry> = self.received.iter().filter_map(entry_of).collect();
+                let named = entries.iter().flat_map(|entry| deps(entry));
+                let is_here = |name: &LogHead| entries.iter().any(|e| e.hash == name.hash);
+                missing.extend(named.filter(|name| !is_here(name)));
+                missing.sort_unstable();
+                missing.dedup();
+            }
+            _ => {}
+        }
+        missing
+    }
+
+    fn can_continue(&self, log: LogId) -> bool {
+        let is_forked = || self.state.snapshot().notices.contains(&Notice::Forked(log));
+        self.state.can_continue(log)
+            || self.mistake == Mistake::GoesOnAfterFork
+                && is_forked()
+                && self.state.log(log).is_some_and(|log| log.stops.is_empty())
     }
 }
 
@@ -506,7 +572,7 @@ fn every_wrong_answer_is_found() {
             }
         )
     };
-    let mistakes: [(Mistake, Expected); 14] = [
+    let mistakes: [(Mistake, Expected); 21] = [
         (Mistake::HidesLoss, |f| is_about(f, Answer::Snapshot)),
         (Mistake::HidesRefused, |f| is_about(f, Answer::Rejected)),
         (Mistake::CoversNothing, |f| {
@@ -525,6 +591,22 @@ fn every_wrong_answer_is_found() {
         (Mistake::LeavesOutApplied, |f| {
             is_about(f, Answer::NewlyApplied)
         }),
+        (Mistake::LeavesOutAppliedAtStart, |f| {
+            matches!(
+                f,
+                Failure::DiffersFromReference {
+                    restarted: true,
+                    answer: Answer::NewlyApplied,
+                    ..
+                }
+            )
+        }),
+        (Mistake::AppliedInWrongOrder, |f| {
+            is_about(f, Answer::NewlyApplied)
+        }),
+        (Mistake::RepeatsApplied, |f| {
+            is_about(f, Answer::NewlyApplied)
+        }),
         (Mistake::LeavesOutDropped, |f| is_about(f, Answer::Dropped)),
         (Mistake::LeavesOutRejected, |f| {
             is_about(f, Answer::NewlyRejected)
@@ -539,6 +621,14 @@ fn every_wrong_answer_is_found() {
         ),
         (Mistake::ClosingDropsEntries, |f| {
             matches!(f, Failure::Cancelled { .. })
+        }),
+        (Mistake::VouchesForNothing, |f| {
+            matches!(f, Failure::VouchingIsNotEnough { .. })
+        }),
+        (Mistake::MissesNothing, |f| is_about(f, Answer::Missing)),
+        (Mistake::MissesUncounted, |f| is_about(f, Answer::Missing)),
+        (Mistake::GoesOnAfterFork, |f| {
+            is_about(f, Answer::CanContinue)
         }),
         (Mistake::Panics, |f| {
             matches!(f, Failure::Panicked { place, message }

@@ -296,6 +296,73 @@ impl<'a> Known<'a> {
             .collect()
     }
 
+    /// The entries that a device which has just this has to ask others for.
+    ///
+    /// - What an entry names in `deps`, or as the one before it. If the device of that entry was
+    ///   removed, the entry has to count, because a thief can make up names.
+    /// - What a cut names, and what somebody vouches for. If such an entry is here, but not accepted, the
+    ///   one that is missing before it.
+    ///
+    /// A hash belongs to one entry. If that one is here, there is no other one with this hash.
+    #[cfg(feature = "reference")]
+    pub(crate) fn missing(&self) -> BTreeSet<LogHead> {
+        // It must not be the first one of its log.
+        let name_before = |entry: &Entry| LogHead {
+            entry: EntryRef {
+                seq: entry.at.seq - 1,
+                ..entry.at
+            },
+            hash: entry.prev_hash,
+        };
+        let vouched = self.vouched();
+        let mut missing = BTreeSet::new();
+        let mut wanted: Vec<LogHead> = Vec::new();
+        for entry in self.entries.values() {
+            let is_accepted = self.accepted.contains(&entry.hash);
+            let is_removed = self.is_removed(entry.at.device);
+            let is_counted = is_accepted && (vouched.contains(&entry.hash) || self.is_kept(entry));
+            if self.refused.contains(&entry.hash) || is_removed && !is_counted {
+                continue;
+            }
+            missing.extend(deps(entry));
+            if !is_accepted {
+                missing.insert(name_before(entry));
+            }
+            if is_accepted && !is_removed && self.can_be_read(entry) {
+                wanted.extend(deps(entry));
+            }
+        }
+        let name = |(device, incarnation): LogId, end: &End| LogHead {
+            entry: EntryRef {
+                device,
+                incarnation,
+                seq: end.seq,
+            },
+            hash: end.hash,
+        };
+        for (device, logs) in &self.removals {
+            for (incarnation, ends) in *logs {
+                wanted.extend(ends.iter().map(|end| name((*device, *incarnation), end)));
+            }
+        }
+        for (log, end) in &self.closings {
+            wanted.extend(end.iter().map(|end| name(*log, end)));
+        }
+        for mut name in wanted {
+            // If it is here, it needs the one before it.
+            while let Some(entry) = self.entries.get(&name.hash)
+                && entry.head() == name
+                && !self.accepted.contains(&name.hash)
+                && !self.refused.contains(&name.hash)
+            {
+                name = name_before(entry);
+            }
+            missing.insert(name);
+        }
+        missing.retain(|name| !self.entries.contains_key(&name.hash));
+        missing
+    }
+
     /// Whether an entry before this one is damaged or missing. This one has to be in its place, as far
     /// as this is known.
     pub(crate) fn is_broken_before(&self, hash: Hash32) -> bool {

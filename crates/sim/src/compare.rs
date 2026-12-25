@@ -15,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::sync::Once;
 
 use model::input::{Content, Cut, Entry, Input, LogId};
-use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
+use model::snapshot::{LogEnd, LogView, Misplaced, Notice, OpId, Snapshot, Stop};
 use model::{Changed, FolderState};
 use wire::{DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead, NodeId, Op};
 
@@ -37,6 +37,8 @@ pub trait Rules: Clone {
     fn applied(&self) -> BTreeSet<LogHead>;
     fn covered(&self, entry: Hash32) -> BTreeSet<Hash32>;
     fn deps_for(&self, log: LogId) -> Vec<LogHead>;
+    fn missing(&self) -> Vec<LogHead>;
+    fn can_continue(&self, log: LogId) -> bool;
 }
 
 impl Rules for FolderState {
@@ -71,6 +73,14 @@ impl Rules for FolderState {
     fn deps_for(&self, log: LogId) -> Vec<LogHead> {
         self.deps_for(log)
     }
+
+    fn missing(&self) -> Vec<LogHead> {
+        self.missing()
+    }
+
+    fn can_continue(&self, log: LogId) -> bool {
+        self.can_continue(log)
+    }
 }
 
 /// Starts the program of a device: from the entries that it has applied before, and the cuts that
@@ -87,6 +97,8 @@ pub enum Answer {
     /// The `deps` for the first entry of a new log.
     Deps,
     Covered(Hash32),
+    Missing,
+    CanContinue,
     /// In [`Changed`].
     NewlyApplied,
     Dropped,
@@ -110,6 +122,7 @@ pub enum Failure {
     ChangeNotNamed {
         device: DeviceId,
         step: usize,
+        restarted: bool,
         nodes: BTreeSet<NodeId>,
         logs: BTreeSet<LogId>,
     },
@@ -208,6 +221,13 @@ struct Save<R> {
     applied: BTreeSet<Hash32>,
 }
 
+/// What a device had before it got something new.
+struct Before<'a> {
+    snapshot: &'a Snapshot,
+    acting: &'a BTreeSet<Hash32>,
+    rejected: &'a BTreeMap<LogHead, Misplaced>,
+}
+
 /// Gives a device its events one by one, and asks the model everything after each of them. Returns
 /// what the device has in the end.
 ///
@@ -242,7 +262,7 @@ pub fn replay<R: Rules>(run: &Run, own: DeviceId, start: Start<'_, R>) -> Result
             received: &received,
         };
         now = match *event {
-            Event::Restored(count) => step.restart(&saves[&count], start)?,
+            Event::Restored(count) => step.restart(&saves[&count], start, run)?,
             _ => {
                 let arrival = event.arrival().expect("something has arrived");
                 step.take(now, input_of(&inputs, arrival), run)?
@@ -257,7 +277,7 @@ pub fn replay<R: Rules>(run: &Run, own: DeviceId, start: Start<'_, R>) -> Result
         received: &received,
     };
     step.check_covered(&now.state, false)?;
-    let again = step.restart(&now, start)?;
+    let again = step.restart(&now, start, run)?;
     step.check_covered(&again.state, true)?;
     Ok(now.state)
 }
@@ -284,7 +304,7 @@ impl Step<'_> {
         input: Input,
         run: &Run,
     ) -> Result<Save<R>, Failure> {
-        let refused = old.state.rejected();
+        let rejected = old.state.rejected();
         let is_removal = matches!(input, Input::Cut(Cut::Device { .. }));
         let changed = match input {
             Input::Entry(entry) => old.state.insert(vec![entry]),
@@ -301,50 +321,117 @@ impl Step<'_> {
             });
         }
         let new = self.compare(old.state, old.applied, false)?;
-
-        let heads = |hashes: &mut dyn Iterator<Item = &Hash32>| -> BTreeSet<LogHead> {
-            hashes.map(|hash| self.entries[hash].head()).collect()
+        let before = Before {
+            snapshot: &old.snapshot,
+            acting: &old.acting,
+            rejected: &rejected,
         };
-        let sorted = |list: &[LogHead]| list.iter().copied().collect::<BTreeSet<_>>();
-        self.same(
-            Answer::NewlyApplied,
-            &sorted(&changed.applied),
-            &heads(&mut new.acting.difference(&old.acting)),
-        )?;
-        self.same(
-            Answer::Dropped,
-            &sorted(&changed.dropped),
-            &heads(&mut old.acting.difference(&new.acting)),
-        )?;
-        let is_refused = new.state.rejected();
-        let newly = is_refused.keys().filter(|name| !refused.contains_key(name));
-        let newly: BTreeSet<LogHead> = newly.copied().collect();
-        self.same(Answer::NewlyRejected, &sorted(&changed.rejected), &newly)?;
+        self.check_changed(&changed, &before, &new, false, run)?;
+        Ok(new)
+    }
 
-        let (mut nodes, mut logs) = differences(&old.snapshot, &new.snapshot, run);
+    /// Starts the program again with what it has stored. The entries come all at once.
+    fn restart<R: Rules>(
+        &self,
+        old: &Save<R>,
+        start: Start<'_, R>,
+        run: &Run,
+    ) -> Result<Save<R>, Failure> {
+        let cuts = self.received.iter().filter_map(|input| match input {
+            Input::Cut(cut) => Some(cut.clone()),
+            Input::Entry(_) => None,
+        });
+        let cuts: Vec<Cut> = cuts.collect();
+        let mut state = start(self.own, old.state.applied(), cuts.clone());
+        let entries = self.received.iter().filter_map(entry_of);
+        let changed = state.insert(entries.cloned().collect());
+        let new = self.compare(state, old.applied.clone(), true)?;
+        // Until the entries came, only the cuts were there.
+        let cuts: Vec<Input> = cuts.into_iter().map(Input::Cut).collect();
+        let before = Before {
+            snapshot: &reference::run(&cuts),
+            acting: &BTreeSet::new(),
+            rejected: &BTreeMap::new(),
+        };
+        self.check_changed(&changed, &before, &new, true, run)?;
+        Ok(new)
+    }
+
+    /// Whether the model has said everything that is different now.
+    fn check_changed<R: Rules>(
+        &self,
+        changed: &Changed,
+        before: &Before<'_>,
+        new: &Save<R>,
+        restarted: bool,
+        run: &Run,
+    ) -> Result<(), Failure> {
+        let sorted = |list: &[LogHead]| {
+            let mut list = list.to_vec();
+            list.sort_unstable();
+            list
+        };
+        let dropped = before.acting.difference(&new.acting);
+        let dropped: Vec<LogHead> = dropped.map(|hash| self.entries[hash].head()).collect();
+        let rejected = new.state.rejected().into_keys();
+        let rejected = rejected.filter(|name| !before.rejected.contains_key(name));
+        for (answer, model, reference) in [
+            // Only here the order means something. In none of them, an entry comes twice.
+            (
+                Answer::NewlyApplied,
+                changed.applied.clone(),
+                self.in_order(new.acting.difference(before.acting)),
+            ),
+            (Answer::Dropped, sorted(&changed.dropped), sorted(&dropped)),
+            (
+                Answer::NewlyRejected,
+                sorted(&changed.rejected),
+                rejected.collect(),
+            ),
+        ] {
+            if model != reference {
+                return Err(self.differs(answer, restarted, &model, &reference));
+            }
+        }
+
+        let (mut nodes, mut logs) = differences(before.snapshot, &new.snapshot, run);
         nodes.retain(|id| !changed.nodes.contains(id));
         logs.retain(|id| !changed.logs.contains(id));
         if nodes.is_empty() && logs.is_empty() {
-            return Ok(new);
+            return Ok(());
         }
         Err(Failure::ChangeNotNamed {
             device: self.own,
             step: self.step,
+            restarted,
             nodes,
             logs,
         })
     }
 
-    /// Starts the program again with what it has stored. The entries come all at once.
-    fn restart<R: Rules>(&self, old: &Save<R>, start: Start<'_, R>) -> Result<Save<R>, Failure> {
-        let cuts = self.received.iter().filter_map(|input| match input {
-            Input::Cut(cut) => Some(cut.clone()),
-            Input::Entry(_) => None,
+    /// The order of these acting entries that decides which operation wins.
+    ///
+    /// The reference tells the logical time only for the last entry of a branch. So a device that does
+    /// not exist names each entry in a log of its own. Nothing depends on these logs, and each has the
+    /// time after the one of the entry that it names.
+    fn in_order<'b>(&self, entries: impl Iterator<Item = &'b Hash32>) -> Vec<LogHead> {
+        let entries: Vec<LogHead> = entries.map(|hash| self.entries[hash].head()).collect();
+        if entries.len() < 2 {
+            return entries;
+        }
+        let nobody = DeviceId([0xff; 32]);
+        let named = (1..).zip(&entries);
+        let named = named.map(|(log, name)| first_entry((nobody, log), vec![*name]));
+        let inputs = self.received.iter().cloned();
+        let inputs: Vec<Input> = inputs.chain(named.map(Input::Entry)).collect();
+        let logs = reference::run(&inputs).logs;
+        let times = logs.range((nobody, 0)..).map(|(_, log)| {
+            let mut times = log.tips.values();
+            times.next().expect("nothing is missing for this entry")
         });
-        let mut state = start(self.own, old.state.applied(), cuts.collect());
-        let entries = self.received.iter().filter_map(entry_of);
-        state.insert(entries.cloned().collect());
-        self.compare(state, old.applied.clone(), true)
+        let mut places: Vec<(u64, LogHead)> = times.copied().zip(entries).collect();
+        places.sort_unstable_by_key(|(time, name)| (*time, name.entry, name.hash));
+        places.into_iter().map(|(_, name)| name).collect()
     }
 
     /// Asks everything that depends only on what the device has got. `applied` is what has acted
@@ -393,15 +480,27 @@ impl Step<'_> {
         let log = (self.own, u64::MAX);
         let found = state.deps_for(log);
         let names: BTreeSet<LogHead> = found.iter().copied().collect();
+        let known = Known::new(self.received);
         let tips = snapshot.logs.values().flat_map(|log| log.tips.keys());
         let mut deps: BTreeSet<LogHead> = tips.copied().collect();
         if !to_vouch.is_empty() {
             // The others only wait until this device vouches for the rest.
-            let vouched = Known::new(self.received).vouched();
+            let vouched = known.vouched();
             deps.extend(to_vouch.iter().filter(|end| !vouched.contains(&end.hash)));
         }
         if names != deps {
             return Err(differs(Answer::Deps, &names, &deps));
+        }
+        let (mut asked, missing) = (state.missing(), known.missing());
+        asked.sort_unstable();
+        if !asked.iter().eq(&missing) {
+            return Err(differs(Answer::Missing, &asked, &missing));
+        }
+        for log in self.logs().into_iter().chain([log]) {
+            let (can, expected) = (state.can_continue(log), self.can_continue(log, &snapshot));
+            if can != expected {
+                return Err(differs(Answer::CanContinue, &(log, can), &(log, expected)));
+            }
         }
         if !to_vouch.is_empty() {
             let mut state = state.clone();
@@ -450,16 +549,30 @@ impl Step<'_> {
         acting
     }
 
-    fn same(
-        &self,
-        answer: Answer,
-        model: &BTreeSet<LogHead>,
-        reference: &BTreeSet<LogHead>,
-    ) -> Result<(), Failure> {
-        match model == reference {
-            true => Ok(()),
-            false => Err(self.differs(answer, false, model, reference)),
-        }
+    /// All logs that have entries or cuts here.
+    fn logs(&self) -> BTreeSet<LogId> {
+        let logs = self.received.iter().flat_map(|input| match input {
+            Input::Entry(entry) => vec![entry.at.log()],
+            Input::Cut(Cut::Log { log, .. }) => vec![*log],
+            Input::Cut(Cut::Device { device, logs }) => logs
+                .keys()
+                .map(|incarnation| (*device, *incarnation))
+                .collect(),
+        });
+        logs.collect()
+    }
+
+    /// Whether the device of this log can write into it. `snapshot` is the one of the reference.
+    fn can_continue(&self, log: LogId, snapshot: &Snapshot) -> bool {
+        let is_cut = self.received.iter().any(|input| match input {
+            Input::Entry(_) => false,
+            Input::Cut(Cut::Log { log: cut, .. }) => *cut == log,
+            Input::Cut(Cut::Device { device, .. }) => *device == log.0,
+        });
+        let has_stopped = |log: &LogView| !log.stops.is_empty();
+        !is_cut
+            && !snapshot.notices.contains(&Notice::Forked(log))
+            && !snapshot.logs.get(&log).is_some_and(has_stopped)
     }
 
     fn differs(
@@ -491,17 +604,19 @@ impl Step<'_> {
     }
 }
 
-/// An entry that only vouches.
+/// The first entry of a log that nobody else has. It only has `deps`.
 fn first_entry((device, incarnation): LogId, deps: Vec<LogHead>) -> Entry {
     let seq = 1;
+    // No other entry has it.
+    let mut hash = [0xff; 32];
+    hash[..8].copy_from_slice(&incarnation.to_be_bytes());
     Entry {
         at: EntryRef {
             device,
             incarnation,
             seq,
         },
-        // No other entry has it.
-        hash: Hash32([0xff; 32]),
+        hash: Hash32(hash),
         prev_hash: Hash32([0; 32]),
         epoch: EpochId {
             number: 1,
