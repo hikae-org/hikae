@@ -4082,13 +4082,17 @@ fn new_log_comes_after_an_entry_that_waits() -> Scenario {
 
 // Vouching for entries that need a missing one
 
-/// Two histories, moment by moment. In both, A and C had applied two entries, one of them is lost
-/// everywhere, and X was removed. So the other one, which is from X, needs somebody who vouches for
-/// it. But it does not act then either, because it needs the lost one.
+/// Three histories, moment by moment. In the first two, A and C had applied two entries, one of them
+/// is lost everywhere, and X was removed. So the other one, which is from X, needs somebody who
+/// vouches for it. But it does not act then either, because it needs the lost one.
+///
+/// In the third one, C names the entry of X after an entry that is damaged. This does not count, so A
+/// has to vouch for it.
 pub fn vouching() -> Vec<Vouching> {
     [
         moments_of_vouching("waits_for_a_lost_entry", waits_for_a_lost_entry),
         moments_of_vouching("follows_a_lost_entry", follows_a_lost_entry),
+        voucher_after_an_unreadable_entry(),
     ]
     .concat()
 }
@@ -4129,15 +4133,8 @@ fn moments_of_vouching(
         let (mut s, applied) = history(can_act);
         let of_x = applied[1];
         let mut add = |when: &str, s: &Story, own: LogId, vouch: &[StepNo]| {
-            let e = Expected::new(s, &[]);
-            moments.push(Vouching {
-                name,
-                when: format!("{when}, the entry can act: {can_act}"),
-                own: own.0,
-                applied: applied.iter().map(|step| e.head(*step)).collect(),
-                inputs: s.build(),
-                vouch: vouch.iter().map(|step| e.head(*step)).collect(),
-            });
+            let when = format!("{when}, the entry can act: {can_act}");
+            moments.push(moment(name, when, s, own, &applied, vouch));
         };
         s.cut_device(X.0, &[]);
         add("A before anybody vouches", &s, A, &[of_x]);
@@ -4153,4 +4150,45 @@ fn moments_of_vouching(
         add("A after it has vouched too", &s, A, &[]);
     }
     moments
+}
+
+/// A had applied X:1, and X was removed. C:2 names X:1, but C:1 before it is damaged. So nobody can
+/// tell what C had done before, and C:2 does not vouch for anything. A has to do it, and then X:1
+/// acts.
+fn voucher_after_an_unreadable_entry() -> Vec<Vouching> {
+    let mut s = Story::default();
+    let x1 = s.write(X, None, &[], file(F, "a.txt", "v1"));
+    s.cut_device(X.0, &[]);
+    let c1 = s.unreadable(C, None, Content::Damaged);
+    let mut moments = Vec::new();
+    let mut add = |when: &str, s: &Story, vouch: &[StepNo]| {
+        let name = "voucher_after_an_unreadable_entry";
+        moments.push(moment(name, when.to_owned(), s, A, &[x1], vouch));
+    };
+    add("before anybody names it", &s, &[x1]);
+    s.write(C, Some(c1), &[x1], vec![]);
+    add("after C has named it", &s, &[x1]);
+    s.write(A, None, &[x1], vec![]);
+    add("after A has vouched", &s, &[]);
+    moments
+}
+
+fn moment(
+    name: &'static str,
+    when: String,
+    s: &Story,
+    own: LogId,
+    applied: &[StepNo],
+    vouch: &[StepNo],
+) -> Vouching {
+    let e = Expected::new(s, &[]);
+    let heads = |steps: &[StepNo]| steps.iter().map(|step| e.head(*step)).collect();
+    Vouching {
+        name,
+        when,
+        own: own.0,
+        applied: heads(applied),
+        inputs: s.build(),
+        vouch: heads(vouch),
+    }
 }

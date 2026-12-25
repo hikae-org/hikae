@@ -1435,6 +1435,20 @@ fn vouching_is_not_repeated() {
     scenarios::check_vouching(to_vouch_after);
 }
 
+/// As long as nobody can read the entry before the one that names X:1, X:1 does not act. It acts
+/// once A has vouched for it too.
+#[test]
+fn unreadable_branch_vouches_for_nothing() {
+    let name = "voucher_after_an_unreadable_entry";
+    let moments = scenarios::vouching().into_iter();
+    let moments: Vec<_> = moments.filter(|moment| moment.name == name).collect();
+    assert_eq!(moments.len(), 3);
+    for moment in moments {
+        let acts = tips(&run(&moment.inputs)).is_superset(&moment.applied);
+        assert_eq!(acts, moment.vouch.is_empty(), "{}", moment.when);
+    }
+}
+
 /// X was not removed, so its entries go on to act after the end of the log.
 #[test]
 fn closed_log_needs_no_vouching() {

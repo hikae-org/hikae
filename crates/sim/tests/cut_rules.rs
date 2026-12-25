@@ -2986,7 +2986,10 @@ fn vouching_ends_although_entries_are_lost() {
 
 fn each_loss_of_vouched_entries(entries: usize) {
     const LOGS: &[LogId] = &[X, B, A, C];
-    let [waited, after_a_gap] = [AtomicU64::new(0), AtomicU64::new(0)];
+    // Entries that are here and do not act: after a lost one, or only because they wait.
+    let [after_a_gap, waits] = [AtomicU64::new(0), AtomicU64::new(0)];
+    // How often A has vouched again after C, which was first, was removed.
+    let replaced = AtomicU64::new(0);
     small(&LOGS[..2], entries).each_in_parallel(|items| {
         let all = one(items.len()) - 1;
         let mut before = World::new(LOGS, items, &[2, 3]);
@@ -2998,9 +3001,11 @@ fn each_loss_of_vouched_entries(entries: usize) {
             removals.map(move |removal| (lost, removal))
         }) {
             // Whether the log of B is closed, whether both write before they hear of each other,
-            // and whether C is removed later.
-            for choice in 0..8 {
-                let [is_closed, at_once, removes_c] = [1, 2, 4].map(|bit| choice & bit != 0);
+            // whether C is removed later, and whether C is the first one that learns of the
+            // removal of X.
+            for choice in 0..16 {
+                let [is_closed, at_once, removes_c, c_first] =
+                    [1, 2, 4, 8].map(|bit| choice & bit != 0);
                 let mut world = before.clone();
                 world.lose(0, lost);
                 world.lose(1, lost);
@@ -3009,7 +3014,7 @@ fn each_loss_of_vouched_entries(entries: usize) {
                 }
                 world.cuts.push(removal.clone());
                 let cuts = world.cuts.clone();
-                for device in [0, 1] {
+                for device in if c_first { [1, 0] } else { [0, 1] } {
                     for cut in &cuts {
                         world.give_cut(device, cut);
                     }
@@ -3019,8 +3024,11 @@ fn each_loss_of_vouched_entries(entries: usize) {
                 }
                 world.exchange();
                 if removes_c {
+                    let was_first = world.devices[0].vouched == 0 && world.devices[1].vouched > 0;
                     world.remove(0, C.0);
                     world.exchange();
+                    let is_replaced = was_first && world.devices[0].vouched > 0;
+                    replaced.fetch_add(u64::from(is_replaced), Ordering::Relaxed);
                 }
 
                 let what = || format!("lost: {lost:b} {}", world.describe());
@@ -3033,14 +3041,14 @@ fn each_loss_of_vouched_entries(entries: usize) {
                 world.check_vouching_has_ended();
                 for device in world.honest() {
                     let Device { here, applied, .. } = world.devices[device];
-                    let waiting = applied & of_x & !world.acting(device);
+                    let waiting = applied & of_x & here & !world.acting(device);
                     if waiting == 0 {
                         continue;
                     }
-                    waited.fetch_add(1, Ordering::Relaxed);
-                    let gaps = members(waiting & here)
-                        .filter(|entry| world.history.branch(*entry) & !here != 0);
-                    after_a_gap.fetch_add(gaps.count() as u64, Ordering::Relaxed);
+                    let is_after_a_gap = |entry: &usize| world.history.branch(*entry) & !here != 0;
+                    let gaps = members(waiting).filter(is_after_a_gap).count() as u64;
+                    after_a_gap.fetch_add(gaps, Ordering::Relaxed);
+                    waits.fetch_add(u64::from(waiting.count_ones()) - gaps, Ordering::Relaxed);
                     let once_more = Item {
                         log: world.devices[device].log,
                         prev: world.devices[device].last,
@@ -3068,8 +3076,9 @@ fn each_loss_of_vouched_entries(entries: usize) {
             }
         }
     });
-    assert!(waited.into_inner() > 100);
     assert!(after_a_gap.into_inner() > 100);
+    assert!(waits.into_inner() > 100);
+    assert!(replaced.into_inner() > 100);
 }
 
 /// B vouches, and is restored from a copy that it made at any moment before. Perhaps A has received
