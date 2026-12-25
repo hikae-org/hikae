@@ -4793,8 +4793,9 @@ fn replacement_is_not_an_acknowledgement() {
     assert_eq!(versions(&state, F), [op_id(&story, b1, 0)]);
 }
 
-/// The entries of removed devices that do not count, without the ones that a cut or `deps` name and
-/// those before these: they can be missing, and somebody can ask for them.
+/// The entries of removed devices that do not count, without the ones that a cut, `deps` or the
+/// `prev_hash` of an entry of another device names and those before these: they can be missing, and
+/// somebody can ask for them.
 fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
     let mut removed: BTreeSet<DeviceId> = BTreeSet::new();
     let mut names: Vec<Hash32> = Vec::new();
@@ -4812,6 +4813,15 @@ fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
                 names.extend(logs.values().flatten().map(|end| end.hash));
             }
             Input::Cut(Cut::Log { end, .. }) => names.extend(end.map(|end| end.hash)),
+        }
+    }
+    // An entry that counts can wrongly have one of these before it. What the user is told about it
+    // depends on whether that one is here.
+    for input in inputs {
+        if let Input::Entry(entry) = input
+            && !removed.contains(&entry.at.device)
+        {
+            names.push(entry.prev_hash);
         }
     }
     let mut named = BTreeSet::new();
