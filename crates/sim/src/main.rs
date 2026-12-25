@@ -6,7 +6,7 @@
 
 use std::alloc::System;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -31,14 +31,17 @@ usage: hikae-sim [options]
   --threads N            how many to check at the same time (one for each core)
   --minutes N            stop after this time, even if some are left
   --history-seconds N    the most time for one history (60)
-  --history-megabytes N  the most memory for one history (256)";
+  --history-megabytes N  the most memory for one history (256)
+  --progress-seconds N   how often the progress is printed (10)";
 
 /// The seeds that a process gets at once.
 const PORTION: u64 = 100;
-/// How often the progress is printed.
-const PAUSE: Duration = Duration::from_secs(10);
 /// How long to make a failing history shorter.
 const SHRINKING: Duration = Duration::from_secs(5 * 60);
+/// Only for the tests of this program: what is wrong with the workers. After `hangs`, they never finish
+/// their first history. After `prints 7`, the one that begins with seed 7 prints something that the
+/// program does not expect, and all others hang.
+const WORKER_MISTAKE: &str = "HIKAE_SIM_WORKER_MISTAKE";
 
 #[derive(Debug, Clone)]
 struct Arguments {
@@ -48,6 +51,7 @@ struct Arguments {
     minutes: Option<u64>,
     history_seconds: u64,
     history_megabytes: u64,
+    progress_seconds: u64,
     /// This process checks histories for another one.
     is_worker: bool,
 }
@@ -62,6 +66,7 @@ impl Arguments {
             minutes: None,
             history_seconds: 60,
             history_megabytes: 256,
+            progress_seconds: 10,
             is_worker: false,
         };
         while let Some(name) = words.next() {
@@ -78,6 +83,7 @@ impl Arguments {
                 "--minutes" => read.minutes = Some(number?),
                 "--history-seconds" => read.history_seconds = number?,
                 "--history-megabytes" => read.history_megabytes = number?,
+                "--progress-seconds" => read.progress_seconds = number?,
                 _ => return Err(format!("there is no option {name}")),
             }
         }
@@ -106,13 +112,21 @@ fn main() -> ExitCode {
     supervise(&arguments)
 }
 
+/// `println!` would panic if nobody reads the output any more, as after `hikae-sim | head -1`.
+fn print(text: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{text}")?;
+    out.flush()
+}
+
 /// A panic of another thread is a failure anyway.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // The process that checks histories. It writes a line when it begins one and a line with its cases
-// when it is done. After the line `failed`, everything is for the user.
+// when it is done. After the line `failed`, everything is for the user. It ends when its standard input
+// does.
 
 /// What this process is doing.
 struct Task {
@@ -139,7 +153,8 @@ fn work(arguments: &Arguments) {
     let megabytes = arguments.history_megabytes;
     let task = Arc::new(Mutex::new(Task::new(String::new(), limit)));
     let watched = task.clone();
-    // This thread ends with the process, also after a panic.
+    // These threads end with the process, also after a panic.
+    thread::spawn(end_with_the_program);
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_millis(10));
@@ -149,6 +164,7 @@ fn work(arguments: &Arguments) {
     for seed in arguments.first..arguments.first + arguments.histories {
         *lock(&task) = Task::new(format!("The history of seed {seed}"), limit);
         say(&format!("seed {seed}"));
+        make_mistake(seed);
         let run = Arc::new(generate(seed, &Knobs::ALL, &look));
         lock(&task).run = Some(run.clone());
         if check(&run).is_err() {
@@ -176,10 +192,31 @@ fn work(arguments: &Arguments) {
     }
 }
 
+fn make_mistake(seed: u64) {
+    let Ok(mistake) = std::env::var(WORKER_MISTAKE) else {
+        return;
+    };
+    if mistake == format!("prints {seed}") {
+        say("nobody expects this");
+        return;
+    }
+    eprintln!("a worker hangs");
+    loop {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The program never writes anything, it only keeps the pipe open. So this ends together with the
+/// program, however that happens. It needs a thread of its own, because a history can take long.
+fn end_with_the_program() {
+    // An error means the same.
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    std::process::exit(1);
+}
+
 /// If nobody listens any more, there is no reason to go on.
 fn say(text: &str) {
-    let mut out = std::io::stdout().lock();
-    if writeln!(out, "{text}").and_then(|()| out.flush()).is_err() {
+    if print(text).is_err() {
         std::process::exit(1);
     }
 }
@@ -215,9 +252,54 @@ struct Progress {
     open: BTreeMap<u64, u64>,
     done: u64,
     cases: BTreeMap<String, u64>,
+    /// The process of every thread that is checking a portion.
+    workers: BTreeMap<u64, Child>,
+    /// The thread whose process has found a failure and tells the user about it.
+    reporter: Option<u64>,
     /// Nobody begins anything any more.
     is_over: bool,
     has_failed: bool,
+}
+
+impl Progress {
+    /// Ends all processes, except one that still has something to tell. A history can take long, so
+    /// they are not asked.
+    fn end(&mut self) {
+        self.is_over = true;
+        for (thread, worker) in &mut self.workers {
+            if Some(*thread) != self.reporter {
+                // It may have ended by itself.
+                let _ = worker.kill();
+            }
+        }
+    }
+
+    /// Nothing can be told any more.
+    fn give_up(&mut self) {
+        self.has_failed = true;
+        self.reporter = None;
+        self.end();
+    }
+}
+
+/// Ends the run if its thread panics. Without this, the other threads would go on for ever.
+struct EndOnPanic<'a>(&'a Mutex<Progress>);
+
+impl Drop for EndOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            lock(self.0).give_up();
+        }
+    }
+}
+
+/// For the user. If the output is closed, the run is over. The progress must not be locked.
+fn tell(progress: &Mutex<Progress>, text: &str) {
+    if let Err(error) = print(text) {
+        // Nothing is left to be done if this fails too.
+        let _ = writeln!(io::stderr(), "The output cannot be written: {error}");
+        lock(progress).give_up();
+    }
 }
 
 fn supervise(arguments: &Arguments) -> ExitCode {
@@ -230,46 +312,45 @@ fn supervise(arguments: &Arguments) -> ExitCode {
         .minutes
         .map(|minutes| Duration::from_secs(60 * minutes));
     thread::scope(|scope| {
+        let _guard = EndOnPanic(&progress);
         let threads: Vec<_> = (0..arguments.threads)
             .map(|no| {
                 let progress = &progress;
-                scope.spawn(move || while check_portion(arguments, no, progress) {})
+                scope.spawn(move || {
+                    let _guard = EndOnPanic(progress);
+                    while check_portion(arguments, no, progress) {}
+                })
             })
             .collect();
+        let pause = Duration::from_secs(arguments.progress_seconds);
         let mut printed = began;
         while !threads.iter().all(|thread| thread.is_finished()) {
             if limit.is_some_and(|limit| began.elapsed() >= limit) {
-                lock(&progress).is_over = true;
+                let mut progress = lock(&progress);
+                if !progress.is_over {
+                    progress.end();
+                }
             }
-            if printed.elapsed() >= PAUSE {
+            if printed.elapsed() >= pause {
                 printed = Instant::now();
-                print_progress(arguments, &lock(&progress), began, limit);
+                let text = describe_progress(arguments, &lock(&progress), began, limit);
+                if let Some(text) = text {
+                    tell(&progress, &text);
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
     });
 
-    let progress = lock(&progress);
-    if progress.has_failed {
-        return ExitCode::FAILURE;
+    let has_failed = lock(&progress).has_failed;
+    if !has_failed {
+        let text = describe_result(arguments, &lock(&progress), began);
+        tell(&progress, &text);
     }
-    let (done, first) = (progress.done, arguments.first);
-    if done == arguments.histories {
-        println!("All {done} histories from seed {first} on are right.");
-    } else {
-        println!(
-            "The time is over. All {done} histories that were checked are right. To go on, use \
-             --first-seed {}.",
-            first_open(&progress)
-        );
+    match lock(&progress).has_failed {
+        true => ExitCode::FAILURE,
+        false => ExitCode::SUCCESS,
     }
-    let seconds = began.elapsed().as_secs_f64();
-    println!(
-        "{seconds:.1} seconds, {:.1} per second",
-        done as f64 / seconds
-    );
-    print_cases(&progress);
-    ExitCode::SUCCESS
 }
 
 /// All smaller seeds are done.
@@ -278,15 +359,16 @@ fn first_open(progress: &Progress) -> u64 {
     open.unwrap_or(progress.next).min(progress.next)
 }
 
-fn print_progress(
+/// `None` if there is nothing to say yet, or something more important.
+fn describe_progress(
     arguments: &Arguments,
     progress: &Progress,
     began: Instant,
     limit: Option<Duration>,
-) {
+) -> Option<String> {
     let (done, all) = (progress.done, arguments.histories);
-    if done == 0 || progress.has_failed {
-        return;
+    if done == 0 || progress.is_over {
+        return None;
     }
     let passed = began.elapsed();
     let speed = done as f64 / passed.as_secs_f64();
@@ -294,31 +376,45 @@ fn print_progress(
     if let Some(limit) = limit {
         left = left.min(limit.saturating_sub(passed).as_secs_f64());
     }
-    println!(
+    Some(format!(
         "{done} of {all} histories, {speed:.1} per second, about {:.0} minutes left. All seeds before \
          {} are done.",
         (left / 60.0).ceil(),
         first_open(progress)
-    );
+    ))
 }
 
-fn print_cases(progress: &Progress) {
-    if progress.done == 0 {
-        return;
+fn describe_result(arguments: &Arguments, progress: &Progress, began: Instant) -> String {
+    let (done, first) = (progress.done, arguments.first);
+    let mut text = if done == arguments.histories {
+        format!("All {done} histories from seed {first} on are right.")
+    } else {
+        format!(
+            "The time is over. All {done} histories that were checked are right. To go on, use \
+             --first-seed {}.",
+            first_open(progress)
+        )
+    };
+    let seconds = began.elapsed().as_secs_f64();
+    let speed = done as f64 / seconds;
+    text += &format!("\n{seconds:.1} seconds, {speed:.1} per second");
+    if done == 0 {
+        return text;
     }
-    println!("Histories with each case:");
+    text += "\nHistories with each case:";
     let names = Case::ALL.iter().map(|case| format!("{case:?}"));
     for name in names.chain(Vouching::ALL.iter().map(|case| format!("{case:?}"))) {
         let count = progress.cases.get(&name).copied().unwrap_or(0);
-        let share = count as f64 * 100.0 / progress.done as f64;
-        println!("{share:6.2} %  {name}");
+        let share = count as f64 * 100.0 / done as f64;
+        text += &format!("\n{share:6.2} %  {name}");
     }
+    text
 }
 
 /// Returns `false` if there is nothing more to do.
 fn check_portion(arguments: &Arguments, thread: u64, progress: &Mutex<Progress>) -> bool {
     let end = arguments.first + arguments.histories;
-    let (first, count) = {
+    let (first, output) = {
         let mut progress = lock(progress);
         let first = progress.next;
         let count = PORTION.min(end - first);
@@ -327,54 +423,87 @@ fn check_portion(arguments: &Arguments, thread: u64, progress: &Mutex<Progress>)
         }
         progress.next += count;
         progress.open.insert(thread, first);
-        (first, count)
+        // This stays locked, so whoever ends the run knows all processes.
+        let mut worker = start_worker(arguments, first, count);
+        let output = worker.stdout.take().expect("it is a pipe");
+        progress.workers.insert(thread, worker);
+        (first, output)
     };
-    let mut worker = start_worker(arguments, first, count);
-    let lines = BufReader::new(worker.stdout.take().expect("it is a pipe")).lines();
-    let mut lines = lines.map_while(Result::ok);
-    let mut seed = first;
-    while let Some(line) = lines.next() {
-        let (what, rest) = line.split_once(' ').unwrap_or((&line, ""));
-        let mut progress = lock(progress);
-        if progress.is_over {
-            drop(progress);
-            stop(&mut worker);
-            return false;
-        }
-        match what {
-            "seed" => seed = rest.parse().expect("a worker writes its seeds"),
-            "done" => {
-                progress.done += 1;
-                progress.open.insert(thread, seed + 1);
-                for case in rest.split(' ') {
-                    *progress.cases.entry(case.to_owned()).or_default() += 1;
-                }
-            }
-            "failed" => {
-                progress.is_over = true;
-                progress.has_failed = true;
-                drop(progress);
-                for line in lines {
-                    println!("{line}");
-                }
-                stop(&mut worker);
-                return false;
-            }
-            _ => panic!("a worker does not write {line:?}"),
-        }
+    let is_right = read_worker(thread, first, BufReader::new(output), progress);
+    let worker = lock(progress).workers.remove(&thread);
+    // If it has not ended by itself, nobody needs it any more.
+    let mut worker = worker.expect("only this thread takes it out");
+    if !is_right {
+        let _ = worker.kill();
     }
     let status = worker.wait().expect("the worker was started");
-    let mut progress = lock(progress);
-    if status.success() {
-        progress.open.remove(&thread);
-        return true;
-    }
-    if !progress.is_over {
-        println!("The history of seed {seed} ended its process: {status}.");
-        progress.is_over = true;
+    let seed = {
+        let mut progress = lock(progress);
+        if !is_right || progress.is_over {
+            return false;
+        }
+        if status.success() {
+            progress.open.remove(&thread);
+            return true;
+        }
         progress.has_failed = true;
-    }
+        progress.end();
+        progress.open[&thread]
+    };
+    tell(
+        progress,
+        &format!("The history of seed {seed} ended its process: {status}."),
+    );
     false
+}
+
+/// Notes everything that a worker says, until it ends. Returns `false` if the run is over.
+fn read_worker(thread: u64, first: u64, output: impl BufRead, progress: &Mutex<Progress>) -> bool {
+    let mut seed = first;
+    // The model could print anything, also something that is no text.
+    let mut lines = output.split(b'\n').map(|line| match line {
+        Ok(line) => String::from_utf8_lossy(&line).trim_end().to_owned(),
+        Err(error) => error.to_string(),
+    });
+    while let Some(line) = lines.next() {
+        let (what, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let mut progress_now = lock(progress);
+        if progress_now.is_over {
+            return false;
+        }
+        match (what, rest.parse()) {
+            ("seed", Ok(next)) => seed = next,
+            ("done", _) => {
+                progress_now.done += 1;
+                progress_now.open.insert(thread, seed + 1);
+                for case in rest.split(' ') {
+                    *progress_now.cases.entry(case.to_owned()).or_default() += 1;
+                }
+            }
+            ("failed", _) => {
+                progress_now.has_failed = true;
+                progress_now.reporter = Some(thread);
+                progress_now.end();
+                drop(progress_now);
+                for line in lines {
+                    tell(progress, &line);
+                }
+                return false;
+            }
+            _ => {
+                progress_now.has_failed = true;
+                progress_now.end();
+                drop(progress_now);
+                let text = format!(
+                    "The process that checks the history of seed {seed} has written something \
+                     unexpected: {line:?}."
+                );
+                tell(progress, &text);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn start_worker(arguments: &Arguments, first: u64, count: u64) -> Child {
@@ -389,12 +518,29 @@ fn start_worker(arguments: &Arguments, first: u64, count: u64) -> Child {
     ] {
         command.arg(name).arg(number.to_string());
     }
-    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     command.spawn().expect("the program can be started again")
 }
 
-/// It may have ended by itself.
-fn stop(worker: &mut Child) {
-    let _ = worker.kill();
-    let _ = worker.wait();
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    #[test]
+    fn panic_ends_the_run() {
+        let progress = Mutex::new(Progress::default());
+        drop(EndOnPanic(&progress));
+        assert!(!lock(&progress).is_over);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = EndOnPanic(&progress);
+            // The lock is released after the panic began, but before the guard is dropped.
+            let _lock = lock(&progress);
+            panic!("this is expected");
+        }));
+        assert!(result.is_err());
+        let progress = lock(&progress);
+        assert!(progress.is_over && progress.has_failed);
+    }
 }
