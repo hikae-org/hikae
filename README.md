@@ -93,7 +93,7 @@ cargo deny check
 
 ### Simulator
 
-The simulator makes random histories of a few devices that share a folder: edits, renames and deletions, entries that arrive late, twice or never, wrong clocks, devices restored from old backups, forked logs, removed and stolen devices. Each device gets its entries one by one. After every one, the simulator compares the model with the second implementation. It also checks that all devices end with the same state, that no change is lost without a message, and that a stolen device gets nothing in after its removal unless another device had already applied it.
+The simulator makes random histories of a few devices that share a folder: edits, renames and deletions, entries that arrive late, twice or never, wrong clocks, devices restored from old backups, devices that lose entries, forked logs, removed and stolen devices. Each device gets its entries one by one. After every one, the simulator compares the model with the second implementation. It also checks that all devices end with the same state, that no change is lost without a message, and that a stolen device gets nothing in after its removal unless another device had already applied it.
 
 This is still about the model alone. There is no disk and no network in a history.
 

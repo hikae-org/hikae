@@ -12,7 +12,7 @@ use wire::{
     ChunkRef, DeviceId, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, NodeKind, Op, VersionId,
 };
 
-use crate::deliver::{Arrival, Form, arrive, input_of, steps};
+use crate::deliver::{Arrival, Form, arrive, received, remembered, steps};
 use crate::random::Random;
 use crate::story::{Action, Body, StepNo, Story, node_id, settle, step_of, version};
 
@@ -62,6 +62,9 @@ pub enum Event {
     Damaged(StepNo),
     /// The program of the device was too old for it.
     NewerFormat(StepNo),
+    /// The device was started again after a failure, and this entry is gone. What the device
+    /// remembers about the entries that it had applied is still there.
+    Lost(StepNo),
     /// The device was restored from a backup that it made after this number of its own events.
     Restored(usize),
 }
@@ -91,8 +94,9 @@ pub struct Seen {
 }
 
 /// An implementation of the rules. It gets everything that the device has, in the order of
-/// arrival.
-pub type Look<'a> = &'a dyn Fn(&[Input], DeviceId) -> Seen;
+/// arrival. The names are those of the entries that the device had applied before it lost some, see
+/// [`remembered`].
+pub type Look<'a> = &'a dyn Fn(&BTreeSet<LogHead>, &[Input], DeviceId) -> Seen;
 
 /// In the end, all devices that were not removed have the same entries and cuts.
 pub fn generate(seed: u64, knobs: &Knobs, look: Look<'_>) -> Run {
@@ -212,11 +216,13 @@ pub(crate) struct Device {
 #[derive(Clone)]
 pub(crate) struct Save {
     arrived: Vec<Arrival>,
+    /// See [`remembered`].
+    applied: BTreeSet<LogHead>,
     log: LogId,
     /// The last entry that the device wrote into this log.
     last: Option<StepNo>,
-    /// All entries that the device knows to be its own. After a backup, some can come back from
-    /// others that it does not remember.
+    /// All entries that the device knows to be its own. After a backup or a loss, some can come back
+    /// from others that it does not remember.
     wrote: BTreeSet<StepNo>,
 }
 
@@ -260,6 +266,7 @@ impl<'a> World<'a> {
                     id,
                     saves: vec![Save {
                         arrived: vec![],
+                        applied: BTreeSet::new(),
                         log: (id, 1 + random.below(LOGS) as u64),
                         last: None,
                         wrote: BTreeSet::new(),
@@ -305,8 +312,9 @@ impl<'a> World<'a> {
         match self.random.below(100) {
             0..45 => self.exchange(),
             45..80 => self.write(device),
-            80..84 => self.split_network(),
-            84..88 => self.restore(device),
+            80..83 => self.split_network(),
+            83..86 => self.restore(device),
+            86..88 => self.lose(device),
             88..94 if self.knobs.cuts => self.cut(device),
             94..97 if self.thief => self.steal(device),
             97.. if self.thief => self.hand_out(),
@@ -349,7 +357,8 @@ impl<'a> World<'a> {
     }
 
     fn record(&mut self, device: usize, event: Event) {
-        self.events.push((self.devices[device].id, event));
+        let id = self.devices[device].id;
+        self.events.push((id, event));
         let state = &mut self.devices[device];
         let mut save = match event {
             Event::Restored(count) => state.saves[count].clone(),
@@ -357,6 +366,12 @@ impl<'a> World<'a> {
         };
         arrive(&mut save.arrived, event);
         state.saves.push(save);
+        if let Event::Lost(step) = event {
+            let applied = remembered(self.look, &self.inputs, &self.events_of(device), id);
+            let save = self.devices[device].now_mut();
+            save.applied = applied;
+            save.wrote.remove(&step);
+        }
     }
 
     /// Without a removal, there is nothing to vouch for, so the rules need not be asked.
@@ -390,14 +405,18 @@ impl<'a> World<'a> {
     }
 
     fn inputs_of(&self, device: usize) -> Vec<Input> {
-        let arrived = self.devices[device].now().arrived.iter();
-        arrived
-            .map(|arrival| input_of(&self.inputs, *arrival))
-            .collect()
+        received(&self.inputs, &self.events_of(device))
+    }
+
+    fn events_of(&self, device: usize) -> Vec<Event> {
+        let id = self.devices[device].id;
+        let events = self.events.iter().filter(|(other, _)| *other == id);
+        events.map(|(_, event)| *event).collect()
     }
 
     fn see(&self, device: usize) -> Steps {
-        let seen = (self.look)(&self.inputs_of(device), self.devices[device].id);
+        let state = &self.devices[device];
+        let seen = (self.look)(&state.now().applied, &self.inputs_of(device), state.id);
         let steps = |heads: BTreeSet<LogHead>| {
             let steps = heads.iter().filter_map(|head| self.by_hash.get(&head.hash));
             steps.copied().collect()
@@ -1165,7 +1184,57 @@ impl<'a> World<'a> {
             .collect()
     }
 
-    // Backups
+    // Backups and failures
+
+    /// The device loses all of these at once, so it only remembers the last one of each branch. This is
+    /// the same as if it lost the first one first.
+    fn forget(&mut self, device: usize, mut steps: Vec<StepNo>) {
+        steps.sort_unstable();
+        for step in steps {
+            self.record(device, Event::Lost(step));
+        }
+    }
+
+    /// The device loses some of its entries in a row. Others may still have them.
+    fn lose(&mut self, device: usize) {
+        if self.is_stolen(device) {
+            return;
+        }
+        let id = self.devices[device].id;
+        let removed = self.story.removed();
+        let tips = self.see(device).tips;
+        let is_of = |step: &StepNo, id| self.story.entry(*step).log.0 == id;
+        let own = tips.iter().copied().filter(|tip| is_of(tip, id));
+        let own: Vec<StepNo> = own.collect();
+        // Nobody else brings these back into the state by itself.
+        let in_danger = tips.iter().copied().filter(|tip| {
+            let author = self.story.entry(*tip).log.0;
+            author != id && (removed.contains(&author) || self.stolen.contains(&author))
+        });
+        let in_danger: Vec<StepNo> = in_danger.collect();
+        let groups = [own, in_danger, tips, self.entries_of(device)];
+        let groups: Vec<&[StepNo]> = groups
+            .iter()
+            .map(|g| &g[..])
+            .filter(|g| !g.is_empty())
+            .collect();
+        let Some(group) = self.random.pick(&groups) else {
+            return;
+        };
+        let mut lost = Vec::new();
+        let mut next = self.random.pick(group);
+        while let Some(step) = next.filter(|step| self.entries_of(device).contains(step)) {
+            lost.push(step);
+            next = self.story.entry(step).prev;
+            if self.random.once_in(2) {
+                break;
+            }
+        }
+        self.forget(device, lost);
+        // The device notices at once that its own log has stopped.
+        self.devices[device].careless = false;
+        self.vouch(device);
+    }
 
     fn restore(&mut self, device: usize) {
         let mut restored = vec![device];
@@ -1199,6 +1268,9 @@ impl<'a> World<'a> {
             return;
         }
         if self.random.once_in(5) && self.remove_unseen(device) {
+            return;
+        }
+        if self.random.once_in(25) && self.remove_after_loss(device) {
             return;
         }
         let removed = self.story.removed();
@@ -1332,6 +1404,38 @@ impl<'a> World<'a> {
         if self.random.once_in(2) {
             self.review(other);
         }
+        true
+    }
+
+    /// A device loses the last entries of a branch that it has applied. Their author is removed by
+    /// somebody who does not know the last one. So this one only acts again if the device gets it back,
+    /// with those before it, and vouches for it. By chance, this is rare.
+    fn remove_after_loss(&mut self, admin: usize) -> bool {
+        let mut others = self.good_devices();
+        others.retain(|other| *other != admin);
+        others.retain(|other| !self.knows_removal(*other, self.devices[*other].id));
+        if others.len() < 2 {
+            return false;
+        }
+        let removed = others.swap_remove(self.random.below(others.len()));
+        let other = self.random.pick(&others).expect("one of two is left");
+        let id = self.devices[removed].id;
+        let Sight {
+            tips, vouch, view, ..
+        } = self.sight(removed);
+        let ops = self.change(&view);
+        let step = self.write_entry(removed, &tips, &vouch, ops);
+        self.publish(removed, step);
+        self.bring(other, step);
+        let prev = self.story.entry(step).prev;
+        let prev = prev.filter(|prev| self.devices[other].has(*prev));
+        self.forget(other, prev.into_iter().chain([step]).collect());
+        self.remove(admin, id);
+        let mut cuts = self.story.numbers().into_iter();
+        let cut = cuts.rfind(|step| !self.is_entry(*step));
+        self.happen(other, Event::Got(cut.expect("the removal")));
+        self.bring(admin, step);
+        self.happen(other, Event::Got(step));
         true
     }
 

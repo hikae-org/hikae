@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use model::input::{Input, LogId};
 use wire::{ChunkRef, DeviceId, Hash32, Manifest, Mtime, NodeId, Op, VersionId};
 
-use crate::deliver::{held, readable, received, wrote};
+use crate::deliver::{held, readable, received, sees, wrote};
 use crate::generate::{Event, Look, Run};
 use crate::oracle::Known;
 use crate::story::{Action, Body, RIGHT, Step, StepNo, Story, Write, node_id, step_of};
@@ -97,7 +97,7 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
         let settles = ops.iter().any(|op| matches!(op, Op::Settle { .. }));
         if settles || !deps.is_empty() {
             let received = received(&inputs, before);
-            let seen = look(&received, author);
+            let seen = sees(look, &inputs, before, author);
             // This takes long, and only a few entries need it.
             let needs_more = settles || run.wanted.contains_key(&step);
             let known = needs_more.then(|| Known::new(&received));
@@ -145,7 +145,7 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
         if readable(&events) != arrived {
             broken.insert(Broken::IsIncomplete(*device));
         }
-        if !look(&received(&inputs, &events), *device).vouch.is_empty() {
+        if !sees(look, &inputs, &events, *device).vouch.is_empty() {
             broken.insert(Broken::HasToVouch(*device));
         }
     }
@@ -232,7 +232,7 @@ fn remove_step(run: &mut Run, step: StepNo) {
     run.wanted
         .retain(|voucher, wanted| ![*voucher, *wanted].contains(&step));
     remove_events(run, |event| {
-        event.arrival().is_some_and(|arrival| arrival.step == step)
+        event == Event::Lost(step) || event.arrival().is_some_and(|arrival| arrival.step == step)
     });
 }
 
@@ -252,7 +252,7 @@ fn arrived(story: &Story) -> BTreeSet<StepNo> {
     steps.filter(|step| !story.step(*step).lost).collect()
 }
 
-/// A device, a restored backup, an arrival that could not be read or a second one. Other arrivals
+/// A device, a restored backup, a loss, an arrival that could not be read or a second one. Other arrivals
 /// stay, or the devices would not have the same steps.
 fn shrink_events(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
     for device in run.devices() {
@@ -405,6 +405,7 @@ fn renumbered(run: &Run) -> Run {
             Event::Locked(step) => Event::Locked(new(step)),
             Event::Damaged(step) => Event::Damaged(new(step)),
             Event::NewerFormat(step) => Event::NewerFormat(new(step)),
+            Event::Lost(step) => Event::Lost(new(step)),
             Event::Restored(_) => *event,
         };
         (*device, event)
@@ -434,6 +435,7 @@ pub fn as_code(run: &Run) -> String {
             Event::Locked(step) => format!("Locked(s{})", step.0),
             Event::Damaged(step) => format!("Damaged(s{})", step.0),
             Event::NewerFormat(step) => format!("NewerFormat(s{})", step.0),
+            Event::Lost(step) => format!("Lost(s{})", step.0),
             Event::Restored(count) => format!("Restored({count})"),
         };
         format!("({}, {event})", print_device(*device))
@@ -467,7 +469,14 @@ pub fn as_code(run: &Run) -> String {
     let imports: [(&str, &[&str]); 6] = [
         (
             EVENTS,
-            &["Damaged", "Got", "Locked", "NewerFormat", "Restored"],
+            &[
+                "Damaged",
+                "Got",
+                "Locked",
+                "Lost",
+                "NewerFormat",
+                "Restored",
+            ],
         ),
         ("hikae_sim::generate", &["Run"]),
         (
@@ -759,7 +768,7 @@ mod tests {
         use crate::generate::Seen;
         use crate::reference;
 
-        keep_promises(300, &|inputs, device| {
+        keep_promises(300, &|applied, inputs, device| {
             let state = reference::run(inputs);
             let tips = state.logs.values().flat_map(|log| log.tips.keys());
             let lost = state.notices.iter().filter_map(|notice| match notice {
@@ -768,7 +777,7 @@ mod tests {
             });
             Seen {
                 tips: tips.copied().collect(),
-                vouch: reference::to_vouch(inputs, device),
+                vouch: reference::to_vouch_after(applied, inputs, device),
                 lost: lost.collect(),
             }
         });

@@ -679,7 +679,7 @@ mod tests {
             }
         };
         let (tip, message) = (head(b1), head(x3));
-        let look = |_: &[Input], _| Seen {
+        let look = |_: &BTreeSet<LogHead>, _: &[Input], _| Seen {
             tips: BTreeSet::from([tip]),
             vouch: BTreeSet::new(),
             lost: BTreeSet::from([message]),

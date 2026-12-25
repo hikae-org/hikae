@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
 use wire::{DeviceId, Hash32, LogHead, Manifest, NodeId, NodeKind, Op, VersionId};
 
-use crate::deliver::{Arrival, Form, arrive, everything_received, held, input_of, received, steps};
+use crate::deliver::{Arrival, Form, arrive, everything_received, held, input_of, sees, steps};
 use crate::generate::{Event, Look, Run};
 use crate::oracle::{Known, is_change};
 use crate::story::StepNo;
@@ -147,6 +147,14 @@ cases! {
     /// The device goes on in its old log and makes a second branch.
     RestoredWithFork,
     SeveralRestored,
+    /// A device loses an entry of another one that it has applied, but remembers that it has.
+    LostApplied,
+    /// The same with the last entry of its own log.
+    LostOwnEnd,
+    /// The device knows that the author was removed, and does not have the entry back.
+    LostOfRemoved,
+    /// Then the entry comes back, but not the one before it, which the device has lost too.
+    LostBeforeReturned,
     Fork,
     /// An entry that only its author ever had. The author stays in the group.
     NeverSent,
@@ -253,15 +261,18 @@ pub enum Vouching {
     VoucherRemoved,
     /// The user wants something back, and it is enough to vouch for it.
     Restored,
+    /// The device had lost the entry, and got it back from others.
+    AfterLoss,
 }
 
 impl Vouching {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Vouched,
         Self::LostInCrash,
         Self::Again,
         Self::VoucherRemoved,
         Self::Restored,
+        Self::AfterLoss,
     ];
 }
 
@@ -292,7 +303,7 @@ pub fn vouching(run: &Run, look: Look<'_>) -> BTreeSet<Vouching> {
             if entry.at.device != *device || !is_new || deps.is_empty() {
                 continue;
             }
-            let seen = look(&received(&inputs, &events[..at]), *device);
+            let seen = sees(look, &inputs, &events[..at], *device);
             for dep in deps.iter().filter(|dep| seen.vouch.contains(dep)) {
                 found.insert(Vouching::Vouched);
                 if !vouched.insert(*dep) {
@@ -301,6 +312,11 @@ pub fn vouching(run: &Run, look: Look<'_>) -> BTreeSet<Vouching> {
                 if removed.contains(device) {
                     found.insert(Vouching::VoucherRemoved);
                 }
+                let is_dep = |step: &StepNo| hash_of(&inputs[step]) == Some(dep.hash);
+                let is_loss = |event: &Event| matches!(event, Event::Lost(step) if is_dep(step));
+                if events[..at].iter().any(is_loss) {
+                    found.insert(Vouching::AfterLoss);
+                }
                 if matches!(events.get(at + 1), Some(Event::Restored(count)) if *count <= at) {
                     found.insert(Vouching::LostInCrash);
                 }
@@ -308,6 +324,13 @@ pub fn vouching(run: &Run, look: Look<'_>) -> BTreeSet<Vouching> {
         }
     }
     found
+}
+
+fn hash_of(input: &Input) -> Option<Hash32> {
+    match input {
+        Input::Entry(entry) => Some(entry.hash),
+        Input::Cut(_) => None,
+    }
 }
 
 fn is_readable(entry: &Entry) -> bool {
@@ -664,15 +687,29 @@ impl<'a> Replay<'a> {
         let mut restored: BTreeSet<DeviceId> = BTreeSet::new();
         // The steps that each device had before it was restored.
         let mut forgotten: BTreeMap<DeviceId, Vec<StepNo>> = BTreeMap::new();
+        // The applied entries that each device has lost since then.
+        let mut lost: BTreeMap<DeviceId, BTreeSet<StepNo>> = BTreeMap::new();
+        // What each device had before that, if this was the last thing that happened to it.
+        let mut before_loss: BTreeMap<DeviceId, Vec<Arrival>> = BTreeMap::new();
         for (at, (device, event)) in self.run.events.clone().into_iter().enumerate() {
             let saves = saves.entry(device).or_insert_with(|| vec![vec![]]);
             let mut arrived = saves[saves.len() - 1].clone();
             let held = steps(&arrived);
+            if !matches!(event, Event::Lost(_)) {
+                before_loss.remove(&device);
+            }
             match event {
                 Event::Restored(count) => {
                     restored.insert(device);
                     forgotten.insert(device, held);
                     arrived = saves[count].clone();
+                    lost.remove(&device);
+                }
+                Event::Lost(step) => {
+                    let before = before_loss.entry(device).or_insert(arrived.clone());
+                    if self.look_at_loss(device, step, before) {
+                        lost.entry(device).or_default().insert(step);
+                    }
                 }
                 Event::Got(step) if written.insert(step) => {
                     if self.run.stolen.contains(&device) {
@@ -709,6 +746,24 @@ impl<'a> Replay<'a> {
                 }
             }
             arrive(&mut arrived, event);
+            let held = steps(&arrived);
+            let is_of_removed = lost.get(&device).into_iter().flatten().any(|step| {
+                let author = self.inputs_author(*step);
+                author != device && !held.contains(step) && self.knows_removal(&held, author)
+            });
+            let is_left = !self.knows_removal(&held, device);
+            self.add_if(Case::LostOfRemoved, is_of_removed && is_left);
+            if let (Event::Got(step), Some(lost)) = (event, lost.get(&device))
+                && lost.contains(&step)
+            {
+                let is_gone = |step| lost.contains(&step) && !held.contains(&step);
+                let is_of_removed = self.knows_removal(&held, self.inputs_author(step));
+                let is_broken = self.run.story.entry(step).prev.is_some_and(is_gone);
+                self.add_if(
+                    Case::LostBeforeReturned,
+                    is_of_removed && is_left && is_broken,
+                );
+            }
             if let Event::Got(step) = event {
                 let is_honest = !self.run.stolen.contains(&device);
                 let learns = is_honest && self.knows_removal(&[step], device);
@@ -745,6 +800,20 @@ impl<'a> Replay<'a> {
             matches!(&self.inputs[step],
                 Input::Cut(Cut::Device { device: removed, .. }) if *removed == device)
         })
+    }
+
+    /// Whether the device had applied the entry that it loses now.
+    fn look_at_loss(&mut self, device: DeviceId, step: StepNo, arrived: &[Arrival]) -> bool {
+        let inputs = self.inputs_of(arrived);
+        let tips = everything_received(&BTreeSet::new(), &inputs, device).tips;
+        let tips = tips.iter().filter_map(|tip| self.find_entry(tip.hash));
+        let mut tips = tips.collect::<Vec<_>>().into_iter();
+        let is_own = self.inputs_author(step) == device;
+        let is_end = tips.clone().any(|tip| tip == step);
+        let is_applied = tips.any(|tip| self.branch(tip).any(|applied| applied == step));
+        self.add_if(Case::LostApplied, is_applied && !is_own);
+        self.add_if(Case::LostOwnEnd, is_end && is_own);
+        is_applied
     }
 
     /// The first entry after a backup was restored.
@@ -864,8 +933,9 @@ impl<'a> Replay<'a> {
             .filter(|(other, _)| *other == device)
             .map_while(|(_, event)| match event {
                 Event::Restored(_) => None,
-                _ => event.arrival().map(|arrival| arrival.step),
+                _ => Some(event.arrival().map(|arrival| arrival.step)),
             })
+            .flatten()
             .collect();
         let comes_later = |hash| {
             let step = self.find_entry(hash);
@@ -1442,7 +1512,7 @@ impl<'a> Replay<'a> {
             .map(|step| self.inputs[step].clone())
             .collect();
         let mut acting: Vec<StepNo> = Vec::new();
-        for tip in everything_received(&inputs, device).tips {
+        for tip in everything_received(&BTreeSet::new(), &inputs, device).tips {
             let mut next = self.find_entry(tip.hash);
             while let Some(step) = next.filter(|step| !acting.contains(step)) {
                 acting.push(step);

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use hikae_sim::cases::{Case, Vouching, cases, vouching};
-use hikae_sim::deliver::{everything_received, held, readable, received};
+use hikae_sim::deliver::{everything_received, held, readable, received, sees};
 use hikae_sim::generate::{Event, Knobs, Look, Run, Seen, generate};
 use hikae_sim::oracle::{imposed, lost_versions};
 use hikae_sim::random::Random;
@@ -143,7 +143,7 @@ fn random_numbers_match_the_reference() {
 
 /// Changes whenever anything about the first histories does. Then a seed from an old failure
 /// stands for another history, so this must not happen by accident.
-const FIRST_100_HISTORIES: u64 = 0xf91f_2247_5527_bbcb;
+const FIRST_100_HISTORIES: u64 = 0x54f8_87b3_fc47_a48b;
 
 #[test]
 fn one_seed_gives_one_history() {
@@ -306,7 +306,7 @@ fn users_do_everything_without_mistakes() {
 
 /// Not the real rules. Entries of a removed device act only if a device that is left has named
 /// them or a later one, and until then everybody has to vouch for them.
-fn vouch_for_everything(inputs: &[Input], device: DeviceId) -> Seen {
+fn vouch_for_everything(applied: &BTreeSet<LogHead>, inputs: &[Input], device: DeviceId) -> Seen {
     let removed: BTreeSet<DeviceId> = inputs
         .iter()
         .filter_map(|input| match input {
@@ -314,7 +314,7 @@ fn vouch_for_everything(inputs: &[Input], device: DeviceId) -> Seen {
             _ => None,
         })
         .collect();
-    let mut seen = everything_received(inputs, device);
+    let mut seen = everything_received(applied, inputs, device);
     let is_left = |entry: &&Entry| !removed.contains(&entry.at.device);
     let named: BTreeSet<LogHead> = inputs
         .iter()
@@ -342,8 +342,12 @@ fn honest_devices_vouch_until_nothing_is_left() {
         let inputs = run.story.numbered();
         assert!(inputs.len() < 200, "seed {seed}: vouching goes on forever");
         for device in left(run) {
-            let received = received(&inputs, &run.events_of(device));
-            let seen = vouch_for_everything(&received, device);
+            let seen = sees(
+                &vouch_for_everything,
+                &inputs,
+                &run.events_of(device),
+                device,
+            );
             assert_eq!(seen.vouch, BTreeSet::new(), "seed {seed}, {device:?}");
         }
         for case in vouching(run, &vouch_for_everything) {
@@ -416,7 +420,7 @@ fn entry_is_read_once_its_key_comes() {
     let contents = |events: &[Event]| {
         let received = received(&inputs, events);
         let entries: Vec<&Entry> = received.iter().filter_map(entry_of).collect();
-        let tips = everything_received(&received, id).tips;
+        let tips = everything_received(&BTreeSet::new(), &received, id).tips;
         let tips: Vec<u64> = tips.iter().map(|tip| tip.entry.seq).collect();
         let locked = entries.iter().map(|entry| entry.content == Content::Locked);
         (locked.collect::<Vec<_>>(), tips)
@@ -519,7 +523,7 @@ fn honest_device_names_only_what_it_sees() {
                 if run.stolen.contains(&author) {
                     continue;
                 }
-                let seen = look(&received(&inputs, &before), author);
+                let seen = sees(&look, &inputs, &before, author);
                 for dep in deps_of(entry) {
                     let is_seen = seen.tips.contains(dep) || seen.vouch.contains(dep);
                     let wanted = run.wanted.get(&step).map(|wanted| &inputs[wanted]);
@@ -575,7 +579,7 @@ fn contents_that_are_written_again_close_only_what_they_did() {
             let received = received(&inputs, &before);
             let known = by_hash(&received);
             let mut acting = BTreeSet::new();
-            for tip in everything_received(&received, author).tips {
+            for tip in everything_received(&BTreeSet::new(), &received, author).tips {
                 let mut next = known.get(&tip.hash);
                 while let Some(entry) = next.filter(|entry| acting.insert(entry.hash)) {
                     next = known.get(&entry.prev_hash);
@@ -629,6 +633,7 @@ fn wrote(run: &Run, author: DeviceId, before: &[Event]) -> BTreeSet<StepNo> {
     for (at, event) in before.iter().enumerate() {
         match event {
             Event::Restored(count) => kept.clone_from(&saves[*count]),
+            Event::Lost(step) => kept.retain(|at| before[*at] != Event::Got(*step)),
             _ => kept.push(at),
         }
         saves.push(kept.clone());
@@ -706,7 +711,7 @@ fn check_settled(run: &Run, look: Look<'_>, name: &str) -> (u32, u32) {
 
         let received = received(&inputs, &before);
         let known = by_hash(&received);
-        let seen = look(&received, author);
+        let seen = sees(look, &inputs, &before, author);
         let acting = with_earlier(&known, &seen.tips);
         let wrote = wrote(run, author, &before).into_iter();
         let wrote: BTreeSet<Hash32> = wrote
@@ -838,7 +843,7 @@ mod with_the_rules {
     use super::*;
     use hikae_sim::reference;
 
-    fn rules(inputs: &[Input], device: DeviceId) -> Seen {
+    fn rules(applied: &BTreeSet<LogHead>, inputs: &[Input], device: DeviceId) -> Seen {
         let state = reference::run(inputs);
         let lost = state.notices.iter().filter_map(|notice| match notice {
             Notice::Recoverable(last) => Some(*last),
@@ -850,7 +855,7 @@ mod with_the_rules {
                 .values()
                 .flat_map(|log| log.tips.keys().copied())
                 .collect(),
-            vouch: reference::to_vouch(inputs, device),
+            vouch: reference::to_vouch_after(applied, inputs, device),
             lost: lost.collect(),
         }
     }
@@ -883,7 +888,7 @@ mod with_the_rules {
                 Event::Locked(step) | Event::Damaged(step) | Event::NewerFormat(step) => {
                     is_unreadable(step)
                 }
-                Event::Got(_) | Event::Restored(_) => false,
+                Event::Got(_) | Event::Lost(_) | Event::Restored(_) => false,
             })
         });
         let count = counts.iter().filter(|is_there| **is_there).count();
@@ -903,9 +908,9 @@ mod with_the_rules {
                 let entries = [&step, wanted].map(|step| entry_of(&inputs[step]).expect("one"));
                 let [voucher, wanted] = entries;
                 assert!(deps_of(voucher).contains(&wanted.head()), "seed {seed}");
+                let seen = sees(&rules, &inputs, &before, author);
                 let before = received(&inputs, &before);
                 let known = by_hash(&before);
-                let seen = rules(&before, author);
                 assert!(!seen.tips.contains(&wanted.head()), "seed {seed}");
                 let is_asked = with_earlier(&known, &seen.lost).contains(&wanted.hash);
                 assert!(is_asked, "seed {seed}: {step:?} vouches without a question");
@@ -1290,7 +1295,12 @@ fn every_case_gets_short() {
         let short = shorten(first_failure(fails), fails);
         assert!(fails(&short), "{case:?}: {}", as_code(&short));
         let steps = short.story.numbers().len();
-        assert!(steps <= 6, "{case:?}: {}", as_code(&short));
+        // To unpin something once more, somebody has to write it, pin it and unpin it before.
+        let most = match case {
+            Case::RemovedAfterAnswer | Case::AnswererRemoved => 7,
+            _ => 6,
+        };
+        assert!(steps <= most, "{case:?}: {}", as_code(&short));
     });
 }
 
@@ -1309,7 +1319,7 @@ fn assert_honest(run: &Run, look: Look<'_>) {
         let events = run.events_of(author);
         let count = events.iter().position(|event| *event == Event::Got(*step));
         let before = &events[..count.unwrap_or(0)];
-        let seen = look(&received(&inputs, before), author);
+        let seen = sees(look, &inputs, before, author);
         for dep in deps_of(entry) {
             assert!(
                 seen.tips.contains(dep) || seen.vouch.contains(dep),
@@ -1319,7 +1329,7 @@ fn assert_honest(run: &Run, look: Look<'_>) {
         }
     }
     for device in left(run) {
-        let seen = look(&received(&inputs, &run.events_of(device)), device);
+        let seen = sees(look, &inputs, &run.events_of(device), device);
         assert!(
             seen.vouch.is_empty(),
             "{device:?} has not vouched: {}",
@@ -1669,6 +1679,7 @@ fn everything() -> Run {
             (b, Event::Locked(a1)),
             (b, Event::Damaged(a1)),
             (b, Event::NewerFormat(a1)),
+            (b, Event::Lost(a1)),
             (a, Event::Got(closing)),
             (a, Event::Got(removal)),
         ],

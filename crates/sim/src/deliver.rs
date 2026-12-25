@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use model::input::{Content, Cut, Entry, Input};
-use wire::{DeviceId, Hash32};
+use wire::{DeviceId, EntryRef, Hash32, LogHead};
 
-use crate::generate::{Event, Run, Seen, World};
+use crate::generate::{Event, Look, Run, Seen, World};
 use crate::oracle::{Known, is_change};
 use crate::story::{Action, Body, StepNo};
 
@@ -33,15 +33,18 @@ impl Event {
             Self::Locked(step) => (step, Form::Locked),
             Self::Damaged(step) => (step, Form::Damaged),
             Self::NewerFormat(step) => (step, Form::NewerFormat),
-            Self::Restored(_) => return None,
+            Self::Lost(_) | Self::Restored(_) => return None,
         };
         Some(Arrival { step, form })
     }
 }
 
-/// Adds what is new for a device that already has `arrived`. An entry is new once more if it can be
-/// read better or worse than before.
+/// Adds what is new for a device that already has `arrived`, or takes out what it loses. An entry is
+/// new once more if it can be read better or worse than before.
 pub(crate) fn arrive(arrived: &mut Vec<Arrival>, event: Event) {
+    if let Event::Lost(step) = event {
+        arrived.retain(|arrival| arrival.step != step);
+    }
     if let Some(new) = event.arrival()
         && !arrived.contains(&new)
     {
@@ -49,14 +52,25 @@ pub(crate) fn arrive(arrived: &mut Vec<Arrival>, event: Event) {
     }
 }
 
-fn arrivals(events: &[Event]) -> Vec<Arrival> {
+/// The events without the backups and what these have undone.
+fn lasting(events: &[Event]) -> Vec<Event> {
     let restored = events.iter().rposition(|e| matches!(e, Event::Restored(_)));
-    let (mut arrived, later) = match restored.map(|at| (at, events[at])) {
-        Some((at, Event::Restored(count))) => (arrivals(&events[..count]), &events[at + 1..]),
+    let (mut lasting, later) = match restored.map(|at| (at, events[at])) {
+        Some((at, Event::Restored(count))) => (lasting(&events[..count]), &events[at + 1..]),
         _ => (vec![], events),
     };
-    for event in later {
-        arrive(&mut arrived, *event);
+    lasting.extend(later);
+    lasting
+}
+
+fn last_loss(events: &[Event]) -> Option<usize> {
+    events.iter().rposition(|e| matches!(e, Event::Lost(_)))
+}
+
+fn arrivals(events: &[Event]) -> Vec<Arrival> {
+    let mut arrived = Vec::new();
+    for event in lasting(events) {
+        arrive(&mut arrived, event);
     }
     arrived
 }
@@ -85,7 +99,7 @@ pub fn readable(events: &[Event]) -> BTreeSet<StepNo> {
 }
 
 /// The entries that a device remembers as its own after these events. If one came back from others
-/// after a backup, the device does not know it. `is_own` tells whether the device is the author.
+/// after a backup or a loss, the device does not know it. `is_own` tells whether the device is the author.
 pub(crate) fn wrote(events: &[Event], is_own: impl Fn(StepNo) -> bool) -> BTreeSet<StepNo> {
     let mut saves: Vec<BTreeSet<StepNo>> = vec![BTreeSet::new()];
     let mut known = BTreeSet::new();
@@ -93,6 +107,9 @@ pub(crate) fn wrote(events: &[Event], is_own: impl Fn(StepNo) -> bool) -> BTreeS
         let mut wrote = saves[saves.len() - 1].clone();
         match event {
             Event::Restored(count) => wrote.clone_from(&saves[*count]),
+            Event::Lost(step) => {
+                wrote.remove(step);
+            }
             // An author has its entry first, and before all others.
             Event::Got(step) if known.insert(*step) && is_own(*step) => {
                 wrote.insert(*step);
@@ -106,9 +123,80 @@ pub(crate) fn wrote(events: &[Event], is_own: impl Fn(StepNo) -> bool) -> BTreeS
 
 /// What the device gives to the rules after these events. `inputs` are those of the story. An
 /// entry is here several times if it could not always be read in the same way.
+///
+/// After a loss, the program starts again. It begins with the cuts that it has.
 pub fn received(inputs: &BTreeMap<StepNo, Input>, events: &[Event]) -> Vec<Input> {
-    let arrived = arrivals(events).into_iter();
+    let events = lasting(events);
+    let mut arrived = arrivals(&events);
+    if let Some(loss) = last_loss(&events) {
+        let stored = arrivals(&events[..=loss]).len();
+        arrived[..stored].sort_by_key(|arrival| matches!(inputs[&arrival.step], Input::Entry(_)));
+    }
+    let arrived = arrived.into_iter();
     arrived.map(|arrival| input_of(inputs, arrival)).collect()
+}
+
+/// The last entries of the branches that the device had applied before it lost some of them. It
+/// remembers these names. Empty if it has lost nothing.
+///
+/// `look` has to be the one that made the history.
+pub fn remembered(
+    look: Look<'_>,
+    inputs: &BTreeMap<StepNo, Input>,
+    events: &[Event],
+    device: DeviceId,
+) -> BTreeSet<LogHead> {
+    let events = lasting(events);
+    let Some(loss) = last_loss(&events) else {
+        return BTreeSet::new();
+    };
+    let before = &events[..loss];
+    let is_cut = |at: &usize| {
+        let arrival = before[*at].arrival();
+        arrival.is_some_and(|arrival| matches!(inputs[&arrival.step], Input::Cut(_)))
+    };
+    let mut applied = remembered(look, inputs, before, device);
+    // An entry only stops acting because of a cut.
+    for count in (0..loss).filter(is_cut).chain([loss]) {
+        applied.extend(sees(look, inputs, &before[..count], device).tips);
+    }
+    last_of(applied, &received(inputs, before))
+}
+
+/// The names that are not before another one on its branch. If an entry is not among the inputs,
+/// nobody knows what is before it.
+pub(crate) fn last_of(mut names: BTreeSet<LogHead>, inputs: &[Input]) -> BTreeSet<LogHead> {
+    let entries = entries(inputs);
+    for name in names.clone() {
+        let mut next = entries.get(&name.hash);
+        while let Some(entry) = next.filter(|entry| entry.at.seq > 1) {
+            names.remove(&name_before(entry));
+            next = entries.get(&entry.prev_hash);
+        }
+    }
+    names
+}
+
+/// The name that the entry gives to the one before it. The entry must not be the first of its log.
+pub(crate) fn name_before(entry: &Entry) -> LogHead {
+    LogHead {
+        entry: EntryRef {
+            seq: entry.at.seq - 1,
+            ..entry.at
+        },
+        hash: entry.prev_hash,
+    }
+}
+
+/// What the device sees after these events.
+pub fn sees(
+    look: Look<'_>,
+    inputs: &BTreeMap<StepNo, Input>,
+    events: &[Event],
+    device: DeviceId,
+) -> Seen {
+    let applied = remembered(look, inputs, events, device);
+    look(&applied, &received(inputs, events), device)
 }
 
 pub(crate) fn input_of(inputs: &BTreeMap<StepNo, Input>, arrival: Arrival) -> Input {
@@ -166,7 +254,7 @@ impl Run {
 /// Stands in for the synchronization rules. An entry acts once it can be read and the entry
 /// before it and all of its `deps` act. Cuts change nothing of this, and there is nothing to vouch
 /// for. In a log with a cut, entries behind a damaged or missing one are lost.
-pub fn everything_received(inputs: &[Input], _: DeviceId) -> Seen {
+pub fn everything_received(_: &BTreeSet<LogHead>, inputs: &[Input], _: DeviceId) -> Seen {
     let entries = entries(inputs);
     let mut acting: BTreeSet<Hash32> = BTreeSet::new();
     loop {

@@ -1,7 +1,7 @@
 //! The code that `shrunk_history_is_printed_as_a_test` expects, laid out by the formatter.
 
 pub fn history() -> hikae_sim::generate::Run {
-    use hikae_sim::generate::Event::{Damaged, Got, Locked, NewerFormat, Restored};
+    use hikae_sim::generate::Event::{Damaged, Got, Locked, Lost, NewerFormat, Restored};
     use hikae_sim::generate::Run;
     use hikae_sim::story::{Story, node_id, settle, version};
     use model::input::Content;
@@ -160,6 +160,7 @@ pub fn history() -> hikae_sim::generate::Run {
             (DeviceId([2; 32]), Locked(s0)),
             (DeviceId([2; 32]), Damaged(s0)),
             (DeviceId([2; 32]), NewerFormat(s0)),
+            (DeviceId([2; 32]), Lost(s0)),
             (DeviceId([1; 32]), Got(s4)),
             (DeviceId([1; 32]), Got(s6)),
         ],
