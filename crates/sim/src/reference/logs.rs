@@ -59,8 +59,9 @@ impl<'a> Logs<'a> {
     /// - its device was not removed: even entries of a removed device that count never vouch;
     /// - it is accepted, and it can be read together with all entries before it.
     ///
-    /// It may wait for something.
-    fn find_vouched_for(&self) -> BTreeSet<Hash32> {
+    /// It may wait for something. If an entry before a named one is missing, the named one is not
+    /// accepted and does not count yet, but it will once the other one arrives.
+    pub(crate) fn find_vouched_for(&self) -> BTreeSet<Hash32> {
         let mut vouched_for = BTreeSet::new();
         for hash in &self.entries.accepted {
             let entry = self.entries.known[hash];
@@ -71,7 +72,7 @@ impl<'a> Logs<'a> {
                 continue;
             }
             for name in deps(entry) {
-                if let Some(named) = self.entries.named_accepted(name) {
+                if let Some(named) = self.entries.named(name) {
                     let branch = self.entries.branch(named.hash);
                     vouched_for.extend(branch.iter().map(|entry| entry.hash));
                 }

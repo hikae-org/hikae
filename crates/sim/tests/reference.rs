@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hikae_sim::reference::{covered, rejected, run, to_vouch};
+use hikae_sim::reference::{covered, rejected, run, to_vouch, to_vouch_after};
 use hikae_sim::scenarios;
 use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Entry, Input, LogId};
@@ -1398,7 +1398,8 @@ fn last_entries_of_all_branches_are_vouched_for() {
 }
 
 /// Both removals name entries that are missing. Nobody vouches for Y:1, so X:1 waits for it, and
-/// B:1 waits for X:1. All three have acted before, but B was not removed.
+/// B:1 waits for X:1. All three have acted before, but B was not removed. B:1 already vouches for
+/// X:1, so for B and for A only Y:1 is left. Once somebody vouches for it too, all of them act.
 #[test]
 fn only_entries_of_removed_devices_are_vouched_for() {
     let mut s = Story::default();
@@ -1415,7 +1416,36 @@ fn only_entries_of_removed_devices_are_vouched_for() {
     for last in removals {
         let inputs = with_last(&s, last);
         assert_eq!(tips(&run(&inputs)), BTreeSet::new());
-        assert_eq!(to_vouch(&inputs, B.0), heads(&s, &[y1, x1]));
+        for own in [A, B] {
+            assert_eq!(to_vouch(&inputs, own.0), heads(&s, &[y1]));
+        }
+
+        let mut s = s.clone();
+        let a1 = s.write(A, None, &[y1], vec![]);
+        let inputs = with_last(&s, a1);
+        assert_eq!(to_vouch(&inputs, A.0), BTreeSet::new());
+        assert_eq!(tips(&run(&inputs)), heads(&s, &[a1, y1, x1, b1]));
+    }
+}
+
+/// An entry that waits for a lost one does not act, whoever vouches for it. So a device must not go
+/// on vouching until it acts: that would never end.
+#[test]
+fn vouching_is_not_repeated() {
+    scenarios::check_vouching(to_vouch_after);
+}
+
+/// As long as nobody can read the entry before the one that names X:1, X:1 does not act. It acts
+/// once A has vouched for it too.
+#[test]
+fn unreadable_branch_vouches_for_nothing() {
+    let name = "voucher_after_an_unreadable_entry";
+    let moments = scenarios::vouching().into_iter();
+    let moments: Vec<_> = moments.filter(|moment| moment.name == name).collect();
+    assert_eq!(moments.len(), 3);
+    for moment in moments {
+        let acts = tips(&run(&moment.inputs)).is_superset(&moment.applied);
+        assert_eq!(acts, moment.vouch.is_empty(), "{}", moment.when);
     }
 }
 

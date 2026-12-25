@@ -144,6 +144,9 @@ pub(crate) struct Arrival {
     /// At how many entries and names the call has looked to find out whether that can be avoided.
     pub(crate) looked: usize,
     pub(crate) rejected: Vec<LogHead>,
+    /// Entries that had to wait for the one before them to be accepted. Some of them may be accepted
+    /// now.
+    pub(crate) held: Vec<LogHead>,
     /// Accepted entries that can be read now, whether they act or not.
     pub(crate) opened: Vec<EntryNo>,
     /// The logs that may look different now.
@@ -241,7 +244,10 @@ impl Logs {
         self.log_mut(log).early.insert(entry.hash);
         arrival.logs.insert(log);
         self.followers.insert((entry.prev_hash, entry.hash));
+        let head = entry.head();
         self.early.insert(entry.hash, entry);
+        self.vouched.hold(&head, before_early(&self.early, head));
+        arrival.held.push(head);
     }
 
     fn accept(&mut self, entry: Entry, before: Option<EntryNo>, arrival: &mut Arrival) -> EntryNo {
@@ -334,7 +340,10 @@ impl Logs {
         for name in names {
             match self.named(&name) {
                 Some(no) => found.push(no),
-                None => self.vouched.add_missing(name),
+                None => {
+                    let before = before_early(&self.early, name);
+                    self.vouched.add_missing(name, before);
+                }
             }
         }
         found
@@ -479,8 +488,7 @@ impl Logs {
 
     /// Goes on with the first entry that does not act on the branch up to this one.
     fn start_branch(&mut self, no: EntryNo, arrival: &mut Arrival) {
-        let branch = self.branch(no);
-        if let Some(first) = branch.take_while(|no| !self.acts(*no)).last() {
+        if let Some(first) = self.first_late(no, |no| !self.acts(no)) {
             self.start(first, arrival);
         }
     }
@@ -1074,6 +1082,13 @@ impl Logs {
         Some(name)
     }
 
+    /// The names of the entries before one that is not accepted, as far as they are known, the last one
+    /// first. A branch does not leave its log. Whether all of them are in the right place is not known
+    /// yet.
+    pub(crate) fn before_early(&self, name: LogHead) -> impl Iterator<Item = LogHead> {
+        before_early(&self.early, name)
+    }
+
     /// The entries that this device has to vouch for. `applied` are the ends of the branches that it
     /// has applied.
     pub(crate) fn to_vouch(&self, own: DeviceId, applied: &BTreeSet<LogHead>) -> Vec<LogHead> {
@@ -1083,21 +1098,22 @@ impl Logs {
         let removed = applied
             .iter()
             .filter(|name| self.cuts.is_removed(name.entry.device));
-        let inactive = removed.filter(|name| self.named(name).is_some_and(|no| !self.acts(no)));
-        inactive.copied().collect()
+        let left = removed.filter(|name| match self.named(name) {
+            Some(no) => !self.acts(no) && !self.vouched.contains(no),
+            None => {
+                let is_here = self.early.contains_key(&name.hash);
+                is_here && !self.vouched.contains_missing(name)
+            }
+        });
+        left.copied().collect()
     }
 
-    /// First the entries that this device has to [vouch](Self::to_vouch) for. Those for which somebody
-    /// vouches already are left out: they only wait for others.
+    /// First the entries in `deps`: those that this device has to [vouch](Self::to_vouch) for.
     ///
     /// Then the ends of all branches of other logs that this log does not cover yet. An end is covered
     /// only if it is named itself: nothing after an end acts. If this log has several ends, it cannot
     /// go on, and nothing is left out.
     pub(crate) fn deps_for(&self, id: LogId, mut deps: Vec<LogHead>) -> Vec<LogHead> {
-        deps.retain(|name| {
-            self.named(name)
-                .is_some_and(|no| !self.vouched.contains(no))
-        });
         deps.truncate(MAX_DEPS);
         let own = self.logs.get(&id).filter(|log| log.tips.len() == 1);
         let is_named = |tip: &EntryNo| own.is_some_and(|log| log.named.contains(tip));
@@ -1137,27 +1153,41 @@ impl Logs {
 
     /// An entry and those before it, the last one first.
     pub(crate) fn branch(&self, no: EntryNo) -> impl Iterator<Item = EntryNo> {
-        std::iter::successors(Some(no), |no| self.before(*no))
+        std::iter::successors(Some(no), |no| {
+            self.count_step();
+            self.before(*no)
+        })
     }
 
     /// The last entry on the branch up to this one that is not late. If an entry is late, so are all
     /// after it.
+    fn last_before(&self, no: EntryNo, is_late: impl Fn(EntryNo) -> bool) -> Option<EntryNo> {
+        match self.first_late(no, is_late) {
+            Some(first) => self.before(first),
+            None => Some(no),
+        }
+    }
+
+    /// The first late entry on the branch up to this one. If an entry is late, so are all after it.
     ///
     /// This is the way to find an ancestor from the paper "An applicative random-access stack" by
     /// Eugene Myers. A search takes at most three steps for each bit of the length of the branch.
-    fn last_before(&self, mut no: EntryNo, is_late: impl Fn(EntryNo) -> bool) -> Option<EntryNo> {
-        while is_late(no) {
+    fn first_late(&self, no: EntryNo, is_late: impl Fn(EntryNo) -> bool) -> Option<EntryNo> {
+        let mut first = None;
+        let mut next = Some(no).filter(|no| is_late(*no));
+        while let Some(no) = next {
             self.count_step();
+            first = next;
             let Accepted {
                 before, far_before, ..
             } = *self.accepted(no);
-            no = if is_late(far_before) && far_before != no {
-                far_before
+            next = if is_late(far_before) && far_before != no {
+                Some(far_before)
             } else {
-                before?
+                before.filter(|no| is_late(*no))
             };
         }
-        Some(no)
+        first
     }
 
     /// `far_before` of an entry after this one.
@@ -1354,6 +1384,16 @@ fn first_name((device, incarnation): LogId) -> LogHead {
         },
         hash: NO_ENTRY,
     }
+}
+
+/// See [`Logs::before_early`].
+fn before_early(early: &BTreeMap<Hash32, Entry>, name: LogHead) -> impl Iterator<Item = LogHead> {
+    let last = early.get(&name.hash).filter(|last| last.at == name.entry);
+    let entries = std::iter::successors(last, move |entry| {
+        let before = early.get(&entry.prev_hash);
+        before.filter(|before| before.at.log() == name.entry.log())
+    });
+    entries.map(name_of_previous)
 }
 
 fn name_of_previous(entry: &Entry) -> LogHead {

@@ -483,11 +483,7 @@ impl Step<'_> {
         let known = Known::new(self.received);
         let tips = snapshot.logs.values().flat_map(|log| log.tips.keys());
         let mut deps: BTreeSet<LogHead> = tips.copied().collect();
-        if !to_vouch.is_empty() {
-            // The others only wait until this device vouches for the rest.
-            let vouched = known.vouched();
-            deps.extend(to_vouch.iter().filter(|end| !vouched.contains(&end.hash)));
-        }
+        deps.extend(&to_vouch);
         if names != deps {
             return Err(differs(Answer::Deps, &names, &deps));
         }

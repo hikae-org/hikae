@@ -359,6 +359,11 @@ fn random_story(choices: &[Choice]) -> Story {
             .filter(|step| !is_own(step))
             .map(|(step, _)| *step)
             .collect();
+        // The hash of an entry of another log, as the one before it.
+        let prev = match choice.mistake {
+            8 => pick(&others, choice.any).or(prev),
+            _ => prev,
+        };
         // Half of the names are among the newest entries, as devices write them. The names of
         // versions and pins come from all entries, and `deps` do not have to name those.
         let newest = &others[others.len().saturating_sub(3)..];
@@ -4165,6 +4170,38 @@ fn with_unreadable(inputs: Vec<Input>, seed: u64) -> Vec<Input> {
     all
 }
 
+/// The entries that somebody vouches for, as [`FolderState::to_vouch`] explains it.
+fn vouched(
+    state: &FolderState,
+    entries: &[Entry],
+    removed: &BTreeSet<DeviceId>,
+) -> BTreeSet<LogHead> {
+    let entries = entries.iter().map(|entry| (entry.hash, entry));
+    let entries: BTreeMap<Hash32, &Entry> = entries.collect();
+    // An entry in a wrong place does not belong to a branch, and the ones after it wait forever.
+    let branch = |last: &LogHead| {
+        let last = entries
+            .get(&last.hash)
+            .filter(|entry| entry.head() == *last);
+        let branch = std::iter::successors(last, |entry| entries.get(&entry.prev_hash));
+        let branch = branch.take_while(|entry| !state.rejected().contains_key(&entry.head()));
+        branch.copied().collect::<Vec<&Entry>>()
+    };
+    let can_vouch = |entry: &Entry| {
+        let branch = branch(&entry.head());
+        let mut all = branch.iter();
+        !removed.contains(&entry.at.device)
+            && branch.last().is_some_and(|first| first.at.seq == 1)
+            && all.all(|entry| matches!(entry.content, Content::Opened(_)))
+    };
+    let vouching = entries.values().filter(|entry| can_vouch(entry));
+    let names = vouching.flat_map(|entry| match &entry.content {
+        Content::Opened(body) => &body.deps[..],
+        _ => &[],
+    });
+    names.flat_map(branch).map(Entry::head).collect()
+}
+
 /// Everything that a device can be asked. What it has to vouch for depends on the order in which it
 /// got the entries, and so do their names in `deps_for`.
 fn answers(state: &FolderState, entries: &[Entry]) -> impl PartialEq + std::fmt::Debug + use<> {
@@ -4243,7 +4280,7 @@ proptest! {
             prop_assert_eq!(state.applied(), &ends);
             if start > 0 && !removed.contains(&B.0) {
                 let acting = acting(&state, &entries);
-                let mut vouch = ends.clone();
+                let mut vouch = &ends - &vouched(&state, &entries, &removed);
                 vouch.retain(|end| removed.contains(&end.entry.device) && !acting.contains(end));
                 prop_assert_eq!(state.to_vouch(), vouch);
             }
@@ -4350,6 +4387,51 @@ proptest! {
                 prop_assert_eq!(state.to_vouch(), reference::to_vouch(inputs, own));
             }
             before = after;
+        }
+    }
+
+    /// The program starts again, and some entries are lost everywhere. Whatever the device has applied
+    /// before, it vouches for the same entries as the reference, and it comes to an end.
+    #[cfg(feature = "reference")]
+    #[test]
+    fn random_vouching_is_like_in_the_reference(
+        choices in choices(30),
+        cuts in cut_choices(),
+        lost in prop::collection::vec(0..usize::MAX, 0..5),
+        seed: u64,
+    ) {
+        use hikae_sim::reference;
+
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let before = random_order(&story, seed);
+        let hashes: Vec<Hash32> = entries.iter().map(|entry| entry.hash).collect();
+        let lost = lost.into_iter().filter_map(|number| pick(&hashes, number));
+        let lost: BTreeSet<Hash32> = lost.collect();
+        let mut after = with_unreadable(random_order(&story, seed.rotate_left(32)), seed);
+        after.retain(|input| match input {
+            Input::Entry(entry) => !lost.contains(&entry.hash),
+            Input::Cut(_) => true,
+        });
+        for own in [A.0, B.0, X.0] {
+            let mut state = FolderState::new(own, BTreeSet::new(), []);
+            let mut ever = BTreeSet::new();
+            for input in &before {
+                ever.extend(give(&mut state, input.clone()).applied);
+            }
+            // The caller keeps only the ends of the branches.
+            for applied in [state.applied().clone(), ever] {
+                let mut state = FolderState::new(own, applied.clone(), []);
+                for (no, input) in after.iter().enumerate() {
+                    give(&mut state, input.clone());
+                    let vouch = reference::to_vouch_after(&applied, &after[..=no], own);
+                    prop_assert_eq!(state.to_vouch(), vouch, "{}", no);
+                }
+                let left = state.to_vouch();
+                let new = (own, 9);
+                let named = state.deps_for(new);
+                prop_assert!(left.iter().all(|name| named.contains(name)));
+                prop_assert_eq!(vouch(&mut state, new), u8::from(!left.is_empty()));
+            }
         }
     }
 }
@@ -4711,8 +4793,9 @@ fn replacement_is_not_an_acknowledgement() {
     assert_eq!(versions(&state, F), [op_id(&story, b1, 0)]);
 }
 
-/// The entries of removed devices that do not count, without the ones that a cut or `deps` name and
-/// those before these: they can be missing, and somebody can ask for them.
+/// The entries of removed devices that do not count, without the ones that a cut, `deps` or the
+/// `prev_hash` of an entry of another device names and those before these: they can be missing, and
+/// somebody can ask for them.
 fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
     let mut removed: BTreeSet<DeviceId> = BTreeSet::new();
     let mut names: Vec<Hash32> = Vec::new();
@@ -4730,6 +4813,15 @@ fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
                 names.extend(logs.values().flatten().map(|end| end.hash));
             }
             Input::Cut(Cut::Log { end, .. }) => names.extend(end.map(|end| end.hash)),
+        }
+    }
+    // An entry that counts can wrongly have one of these before it. What the user is told about it
+    // depends on whether that one is here.
+    for input in inputs {
+        if let Input::Entry(entry) = input
+            && !removed.contains(&entry.at.device)
+        {
+            names.push(entry.prev_hash);
         }
     }
     let mut named = BTreeSet::new();
@@ -4853,6 +4945,295 @@ fn vouching_restores_the_tree() {
     assert_eq!(vouch(&mut state, B), 1);
     assert_eq!(state.snapshot().nodes, before.nodes);
     assert_eq!(state.to_vouch(), BTreeSet::new());
+}
+
+/// If the entry needs one that is lost, vouching does not make it act, however often it is repeated.
+#[test]
+fn vouching_is_not_repeated() {
+    scenarios::check_vouching(|applied, inputs, own| {
+        let mut state = FolderState::new(own, applied.clone(), []);
+        for input in inputs {
+            give(&mut state, input.clone());
+        }
+        state.to_vouch()
+    });
+}
+
+/// B has applied X:1 to X:3, X was removed, and some of these entries are lost. B vouches once for the
+/// last ones that are here, whether they wait for a lost one or not. If B has kept only the end, X:3,
+/// it does not know of those before a lost one.
+#[test]
+fn lost_entries_need_one_vouching() {
+    let (story, [a1, x1, x2, x3], removal) = removed_in_the_middle();
+    let mut story = story.without(removal);
+    let complete = story.clone();
+    story.cut_device(X.0, &[]);
+    let all = heads(&story, &[a1, x1, x2, x3]);
+    let ends = state_of(&complete).applied().clone();
+    assert_eq!(ends, heads(&story, &[a1, x3]));
+    for (applied, lost, last) in [
+        (&all, &[x1][..], &[x3][..]),
+        (&all, &[x2], &[x1, x3]),
+        (&all, &[x3], &[x2]),
+        (&all, &[x1, x2], &[x3]),
+        (&all, &[x2, x3], &[x1]),
+        (&all, &[x1, x2, x3], &[]),
+        (&ends, &[x1], &[x3]),
+        (&ends, &[x2], &[x3]),
+        (&ends, &[x3], &[]),
+        (&ends, &[x1, x2], &[x3]),
+        (&ends, &[x2, x3], &[]),
+        (&ends, &[x1, x2, x3], &[]),
+    ] {
+        let mut story = story.clone();
+        lost.iter().for_each(|step| story.lose(*step));
+        for mut order in orders(&story.build()) {
+            if *applied == ends {
+                // The program knows the removal when it starts. Otherwise X:1 could act before it.
+                order.sort_by_key(|input| matches!(input, Input::Entry(_)));
+            }
+            let mut state = FolderState::new(B.0, applied.clone(), []);
+            for input in order {
+                give(&mut state, input);
+            }
+            let last = heads(&story, last);
+            assert_eq!(state.to_vouch(), last, "{lost:?}");
+            assert_eq!(vouch(&mut state, B), u8::from(!last.is_empty()));
+            assert_eq!(state.node(G), None);
+
+            // They arrive after all. B can have to vouch for X:3 only now.
+            state.insert(lost.iter().map(|step| entry(&complete, *step)));
+            let last = lost.iter().filter(|step| **step == x3).copied();
+            let last: Vec<StepNo> = last.collect();
+            assert_eq!(state.to_vouch(), heads(&story, &last));
+            assert!(state.applied().contains(&head(&story, x3)));
+        }
+    }
+}
+
+/// X:1 is lost. C vouches for X:4, and so for X:2, which is the last one that B has applied. If C is
+/// removed, B has to do it.
+#[test]
+fn vouching_covers_the_waiting_entries_before() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let x4 = story.write(X, Some(x3), &[], vec![]);
+    let c1 = story.write(C, None, &[x4], vec![]);
+    story.cut_device(X.0, &[]);
+    story.lose(x1);
+    let applied = heads(&story, &[x2]);
+    let delivered = orders(&story.build());
+    let removal = story.cut_device(C.0, &[c1]);
+    for order in delivered {
+        let mut state = FolderState::new(B.0, applied.clone(), []);
+        for input in order {
+            give(&mut state, input);
+        }
+        assert_eq!(state.to_vouch(), BTreeSet::new());
+        give(&mut state, input(&story, removal));
+        assert_eq!(state.to_vouch(), applied);
+        assert_eq!(vouch(&mut state, B), 1);
+        assert_eq!(state.missing(), [head(&story, x1)]);
+    }
+}
+
+/// Y:1 is lost, so Y:2 and Y:3 wait. X:4 names Y:3 as the one before it, but a branch does not leave its
+/// log. So C vouches for X:4 and not for the entries of Y.
+#[test]
+fn vouching_does_not_leave_the_log() {
+    let mut story = Story::default();
+    let y1 = story.write(Y, None, &[], file(F));
+    let y2 = story.write(Y, Some(y1), &[], file(G));
+    let y3 = story.write(Y, Some(y2), &[], vec![]);
+    let x4 = story.write(X, Some(y3), &[], vec![]);
+    let c1 = story.write(C, None, &[x4], vec![]);
+    let [without_x, without_y] = [X, Y].map(|log| story.cut_device(log.0, &[]));
+    for last in [y2, y3] {
+        let applied = heads(&story, &[last]);
+        for order in orders(&[y2, y3, x4, c1, without_x, without_y]) {
+            let mut state = FolderState::new(B.0, applied.clone(), []);
+            for step in order {
+                give(&mut state, input(&story, step));
+            }
+            assert_eq!(state.to_vouch(), applied);
+            give(&mut state, input(&story, y1));
+            assert_eq!(state.to_vouch(), applied);
+            assert_eq!(vouch(&mut state, B), 1);
+            assert!(node(&state, G).shown);
+        }
+    }
+}
+
+/// B has applied X:1 and X:2. After the program was started again, one of them is here but cannot be
+/// read. B still vouches for them, so they act as soon as it can.
+#[test]
+fn unreadable_entries_are_vouched_for() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let applied = state_of(&story).applied().clone();
+    assert_eq!(applied, heads(&story, &[x2]));
+    let removal = story.cut_device(X.0, &[]);
+    for content in [Content::Locked, Content::Damaged, Content::NewerFormat] {
+        for unreadable in [x1, x2] {
+            for order in orders(&[x1, x2, removal]) {
+                let mut state = FolderState::new(B.0, applied.clone(), []);
+                for step in order {
+                    let mut input = input(&story, step);
+                    if let Input::Entry(entry) = &mut input
+                        && step == unreadable
+                    {
+                        entry.content = content.clone();
+                    }
+                    give(&mut state, input);
+                }
+                assert_eq!(state.to_vouch(), applied);
+                assert_eq!(vouch(&mut state, B), 1);
+                assert_eq!(state.node(G), None);
+                give(&mut state, input(&story, unreadable));
+                assert!(node(&state, G).shown);
+                assert_eq!(state.to_vouch(), BTreeSet::new());
+            }
+        }
+    }
+}
+
+/// X:1 is lost, so all entries after it wait. Only the last one that B has applied is named.
+#[test]
+fn only_the_last_waiting_entry_is_vouched_for() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let x4 = story.write(X, Some(x3), &[], vec![]);
+    story.cut_device(X.0, &[]);
+    story.lose(x1);
+    for applied in [&[x4][..], &[x2, x4], &[x1, x4], &[x1, x2, x3, x4]] {
+        for order in orders(&story.build()) {
+            let mut state = FolderState::new(B.0, heads(&story, applied), []);
+            for input in order {
+                give(&mut state, input);
+            }
+            assert_eq!(state.to_vouch(), heads(&story, &[x4]));
+            assert_eq!(state.applied(), &heads(&story, &[x4]));
+        }
+    }
+}
+
+/// C:2 names X:1, but nobody knows for sure what C:1 says. So C:2 does not count, and A has to vouch.
+#[test]
+fn vouching_after_a_broken_entry_does_not_count() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let c1 = story.write(C, None, &[], vec![]);
+    story.write(C, Some(c1), &[x1], vec![]);
+    story.cut_device(X.0, &[]);
+    let applied = heads(&story, &[x1]);
+    let contents = [Content::Locked, Content::Damaged, Content::NewerFormat];
+    for content in contents.into_iter().map(Some).chain([None]) {
+        let mut inputs = story.numbered();
+        match (inputs.remove(&c1), content) {
+            (Some(Input::Entry(entry)), Some(content)) => {
+                inputs.insert(c1, Input::Entry(Entry { content, ..entry }));
+            }
+            (_, None) => {}
+            (other, _) => panic!("this is no entry: {other:?}"),
+        }
+        let inputs: Vec<Input> = inputs.into_values().collect();
+        for order in orders(&inputs) {
+            let mut state = FolderState::new(A.0, applied.clone(), []);
+            for input in order {
+                give(&mut state, input);
+            }
+            assert_eq!(state.to_vouch(), applied);
+            // Once C:1 can be read, A does not have to vouch any more.
+            let mut complete = state.clone();
+            give(&mut complete, input(&story, c1));
+            assert_eq!(complete.to_vouch(), BTreeSet::new());
+
+            assert_eq!(vouch(&mut state, A), 1);
+            for state in [complete, state] {
+                assert!(node(&state, F).shown);
+            }
+        }
+    }
+}
+
+/// C and Y vouch for X:1. A has to do it if both are removed, whatever comes first. This does not
+/// depend on whether X:1 waits for a lost entry.
+#[test]
+fn removed_vouchers_do_not_count_in_any_order() {
+    for is_waiting in [false, true] {
+        let mut story = Story::default();
+        let b1 = story.write(B, None, &[], vec![]);
+        let deps = if is_waiting { vec![b1] } else { vec![] };
+        let x1 = story.write(X, None, &deps, file(F));
+        let c1 = story.write(C, None, &[x1], vec![]);
+        let y1 = story.write(Y, None, &[x1], vec![]);
+        let removals = [(X, None), (C, Some(c1)), (Y, Some(y1))]
+            .map(|(log, end)| story.cut_device(log.0, end.as_slice()));
+        let [without_x, without_c, without_y] = removals;
+        let applied = heads(&story, &[x1]);
+        for order in orders(&[x1, c1, y1, without_x, without_c, without_y]) {
+            let mut state = FolderState::new(A.0, applied.clone(), []);
+            for (no, step) in order.iter().enumerate() {
+                give(&mut state, input(&story, *step));
+                let is_here = |step| order[..=no].contains(&step);
+                let vouches = |entry, removal| is_here(entry) && !is_here(removal);
+                let is_vouched = vouches(c1, without_c) || vouches(y1, without_y);
+                let is_left = is_here(x1) && is_here(without_x) && !is_vouched;
+                let expected = if is_left { &applied } else { &BTreeSet::new() };
+                assert_eq!(&state.to_vouch(), expected, "{:?}", &order[..=no]);
+            }
+            assert_eq!(state.to_vouch(), applied);
+            assert_eq!(vouch(&mut state, A), 1);
+            assert_eq!(state.node(F).is_some(), !is_waiting);
+        }
+    }
+}
+
+/// X:1 is lost, so X:2 and X:3 wait. C has a wrong number for X:3, so it vouches for nothing.
+#[test]
+fn wrong_number_does_not_vouch() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    let c1 = story.write(C, None, &[x3], vec![]);
+    story.misnumber(c1, x3, 4);
+    story.cut_device(X.0, &[]);
+    story.lose(x1);
+    for order in orders(&story.build()) {
+        let mut state = FolderState::new(B.0, heads(&story, &[x2]), []);
+        for input in order {
+            give(&mut state, input);
+        }
+        assert_eq!(state.to_vouch(), heads(&story, &[x2]));
+    }
+}
+
+/// C names X:3, but X:2 turns out to be in a wrong place. So nobody vouches for X:1.
+#[test]
+fn vouching_does_not_go_past_a_misplaced_entry() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let x3 = story.write(X, Some(x2), &[], vec![]);
+    story.set_epoch(x1, epoch(2));
+    story.set_epoch(x2, epoch(1));
+    story.write(C, None, &[x3], vec![]);
+    story.cut_device(X.0, &[]);
+    for order in orders(&story.build()) {
+        let mut state = FolderState::new(B.0, heads(&story, &[x1]), []);
+        for input in order {
+            give(&mut state, input);
+        }
+        assert_eq!(state.node(F), None);
+        assert_eq!(state.rejected().len(), 1);
+        assert_eq!(state.to_vouch(), heads(&story, &[x1]));
+    }
 }
 
 /// Whoever has not applied an entry of a removed device before the removal never vouches for it.
