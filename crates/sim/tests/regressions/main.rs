@@ -9,7 +9,9 @@ use hikae_sim::compare::{check, describe};
 mod every_settle_counts_for_the_time;
 mod folder_placed_again;
 mod order_of_two_branches;
+mod order_of_two_branches_reversed;
 mod removal_takes_back_a_rename;
+mod settle_ends_with_a_removal;
 mod vouching_after_a_backup;
 
 macro_rules! check_histories {
@@ -30,6 +32,8 @@ check_histories! {
     every_settle_counts_for_the_time,
     folder_placed_again,
     order_of_two_branches,
+    order_of_two_branches_reversed,
     removal_takes_back_a_rename,
+    settle_ends_with_a_removal,
     vouching_after_a_backup,
 }
