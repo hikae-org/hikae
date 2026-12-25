@@ -103,21 +103,21 @@ fn history_over_a_limit_ends_the_run() {
     }
 }
 
-/// The rest can be checked later from there on.
+/// Otherwise nobody would notice that the simulator does nothing any more.
 #[test]
-fn run_ends_after_its_time() {
-    let output = run(&[
-        "--histories",
-        "1000000000",
-        "--minutes",
-        "0",
-        "--threads",
-        "1",
-    ]);
+fn run_without_any_history_fails() {
+    let mut command = command(&ENDLESS);
+    command
+        .args(["--minutes", "0"])
+        .env("HIKAE_SIM_WORKER_MISTAKE", "hangs");
+    let output = start(&mut command)
+        .wait_with_output()
+        .expect("the program ends");
     let text = text(&output);
-    assert!(output.status.success(), "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("The time is over"), "{text}");
-    assert!(text.contains("--first-seed "), "{text}");
+    assert!(text.contains("no history was checked"), "{text}");
+    assert!(!text.contains("ended its process"), "{text}");
 }
 
 /// As with `hikae-sim | head -1`.
@@ -135,6 +135,37 @@ fn run_ends_when_nobody_reads_its_output() {
     assert!(!text.contains("panicked"), "{text}");
     let status = program.wait().expect("the program ends");
     assert_eq!(status.code(), Some(1), "{text}");
+}
+
+/// There is much to tell about a failure, but the first line already does not get through.
+#[test]
+fn closed_output_is_reported_once() {
+    let mut program = start(command(&ENDLESS).args(["--history-megabytes", "0"]));
+    drop(program.stdout.take());
+    let error = program.stderr.take().expect("it is a pipe");
+    let text = read_to_end(&mut program, error);
+    let count = text.matches("The output cannot be written").count();
+    assert_eq!(count, 1, "{text}");
+    let status = program.wait().expect("the program ends");
+    assert_eq!(status.code(), Some(1), "{text}");
+}
+
+/// The program must not keep all of it.
+#[test]
+fn endless_line_of_a_worker_ends_the_run() {
+    let mut command = command(&ENDLESS);
+    command
+        .args(["--first-seed", "7"])
+        .env("HIKAE_SIM_WORKER_MISTAKE", "floods 7");
+    let mut program = start(&mut command);
+    let error = program.stderr.take().expect("it is a pipe");
+    read_to_end(&mut program, error);
+    let output = program.wait_with_output().expect("the program ends");
+    let text = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("the history of seed 7 "), "{text}");
+    assert!(text.contains("more than 1 MB"), "{text}");
+    assert!(text.len() < 10_000, "{} bytes", text.len());
 }
 
 /// Something in the model prints, for example. The histories of the other processes are not waited for.
