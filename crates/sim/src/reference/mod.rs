@@ -46,20 +46,36 @@ pub fn rejected(inputs: &[Input]) -> BTreeMap<LogHead, Misplaced> {
 /// What the device `own` has to vouch for if it has received all of this in this order.
 ///
 /// These are the entries of removed devices that acted after some delivery and do not act in the
-/// end. Only the last of them on each branch are listed: they vouch for the ones before them.
+/// end, except those that somebody already vouches for. Such an entry only waits for others, and
+/// vouching for it again would not help. Only the last of them on each branch are listed: they
+/// vouch for the ones before them.
 pub fn to_vouch(inputs: &[Input], own: DeviceId) -> BTreeSet<LogHead> {
+    to_vouch_after(&BTreeSet::new(), inputs, own)
+}
+
+/// The same for a device that had applied some entries before, and has received all of this since
+/// then. Entries that it had applied can be missing now. If they do not arrive again, those that
+/// need them do not act here, although they did before.
+pub fn to_vouch_after(
+    applied: &BTreeSet<LogHead>,
+    inputs: &[Input],
+    own: DeviceId,
+) -> BTreeSet<LogHead> {
     let logs = Logs::new(inputs);
     // A removed device vouches for nothing.
     if logs.cuts.is_removed(own) {
         return BTreeSet::new();
     }
-    let mut lost = BTreeSet::new();
+    // An entry that is missing cannot be vouched for.
+    let here = applied.iter().filter_map(|name| logs.entries.named(name));
+    let mut lost: BTreeSet<Hash32> = here.map(|entry| entry.hash).collect();
     for received in 1..=inputs.len() {
         lost.extend(Logs::new(&inputs[..received]).acting);
     }
+    let vouched_for = logs.find_vouched_for();
     lost.retain(|hash| {
         let device = logs.entries.known[hash].at.device;
-        logs.cuts.is_removed(device) && !logs.acting.contains(hash)
+        logs.cuts.is_removed(device) && !logs.acting.contains(hash) && !vouched_for.contains(hash)
     });
     logs.entries.last_of_branches(&lost)
 }

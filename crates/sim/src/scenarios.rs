@@ -264,6 +264,37 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
     }
 }
 
+/// What one device has to vouch for at some moment, if it had applied entries that are missing now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vouching {
+    /// Which history this is.
+    pub name: &'static str,
+    /// The moment in the history.
+    pub when: String,
+    pub own: DeviceId,
+    /// What the device had applied before.
+    pub applied: BTreeSet<LogHead>,
+    /// What is here now.
+    pub inputs: Vec<Input>,
+    pub vouch: BTreeSet<LogHead>,
+}
+
+/// Checks all moments of [`vouching`] with an implementation of the rules, in every order of the
+/// inputs. `run` gets `applied`, the inputs and the device. Panics if an answer is wrong.
+pub fn check_vouching(run: impl Fn(&BTreeSet<LogHead>, &[Input], DeviceId) -> BTreeSet<LogHead>) {
+    for moment in vouching() {
+        for order in orders(moment.inputs.len()) {
+            let delivered: Vec<Input> = order.iter().map(|i| moment.inputs[*i].clone()).collect();
+            let vouch = run(&moment.applied, &delivered, moment.own);
+            assert_eq!(
+                vouch, moment.vouch,
+                "{}, {}, inputs delivered in the order {order:?}",
+                moment.name, moment.when
+            );
+        }
+    }
+}
+
 /// The readable entries of removed devices that do not act in this state.
 fn not_acting(inputs: &[Input], state: &Snapshot) -> BTreeSet<LogHead> {
     let entries: BTreeMap<Hash32, &Entry> = inputs
@@ -4047,4 +4078,79 @@ fn new_log_comes_after_an_entry_that_waits() -> Scenario {
     e.log(X_NEW, &[new1]);
     e.file(F, (a1, 0), "new", &[(x1, 1)]);
     e.done("new_log_comes_after_an_entry_that_waits")
+}
+
+// Vouching for entries that need a missing one
+
+/// Two histories, moment by moment. In both, A and C had applied two entries, one of them is lost
+/// everywhere, and X was removed. So the other one, which is from X, needs somebody who vouches for
+/// it. But it does not act then either, because it needs the lost one.
+pub fn vouching() -> Vec<Vouching> {
+    [
+        moments_of_vouching("waits_for_a_lost_entry", waits_for_a_lost_entry),
+        moments_of_vouching("follows_a_lost_entry", follows_a_lost_entry),
+    ]
+    .concat()
+}
+
+/// X:1 names B:1 in `deps`. Once the log of B is closed, X:1 does not wait any more.
+fn waits_for_a_lost_entry(can_act: bool) -> (Story, [StepNo; 2]) {
+    let mut s = Story::default();
+    let b1 = s.write(B, None, &[], file(F, "a.txt", "v1"));
+    let edit = vec![put(F, &[version(b1, 1)], "v2")];
+    let x1 = s.write(X, None, &[b1], edit);
+    s.lose(b1);
+    if can_act {
+        s.cut_log(B, None);
+    }
+    (s, [b1, x1])
+}
+
+/// X:2 comes after X:1. So an entry that names X:2 vouches for nothing until X:1 is here again.
+fn follows_a_lost_entry(can_act: bool) -> (Story, [StepNo; 2]) {
+    let mut s = Story::default();
+    let x1 = s.write(X, None, &[], file(F, "a.txt", "v1"));
+    let edit = vec![put(F, &[version(x1, 1)], "v2")];
+    let x2 = s.write(X, Some(x1), &[], edit);
+    if !can_act {
+        s.lose(x1);
+    }
+    (s, [x1, x2])
+}
+
+/// `history` gets whether the entry of X acts if somebody vouches for it. The answers do not depend
+/// on this. It returns the two entries that were applied, the one of X last.
+fn moments_of_vouching(
+    name: &'static str,
+    history: impl Fn(bool) -> (Story, [StepNo; 2]),
+) -> Vec<Vouching> {
+    let mut moments = Vec::new();
+    for can_act in [false, true] {
+        let (mut s, applied) = history(can_act);
+        let of_x = applied[1];
+        let mut add = |when: &str, s: &Story, own: LogId, vouch: &[StepNo]| {
+            let e = Expected::new(s, &[]);
+            moments.push(Vouching {
+                name,
+                when: format!("{when}, the entry can act: {can_act}"),
+                own: own.0,
+                applied: applied.iter().map(|step| e.head(*step)).collect(),
+                inputs: s.build(),
+                vouch: vouch.iter().map(|step| e.head(*step)).collect(),
+            });
+        };
+        s.cut_device(X.0, &[]);
+        add("A before anybody vouches", &s, A, &[of_x]);
+        add("C before anybody vouches", &s, C, &[of_x]);
+        let c1 = s.write(C, None, &applied, vec![]);
+        add("A after C has vouched", &s, A, &[]);
+        add("C after it has vouched", &s, C, &[]);
+        // Entries of a removed device do not vouch, not even those that count.
+        s.cut_device(C.0, &[c1]);
+        add("A after C was removed", &s, A, &[of_x]);
+        add("C after it was removed", &s, C, &[]);
+        s.write(A, None, &applied, vec![]);
+        add("A after it has vouched too", &s, A, &[]);
+    }
+    moments
 }
