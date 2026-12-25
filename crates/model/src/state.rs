@@ -361,6 +361,10 @@ impl FolderState {
     /// others can have more entries of its log than `applied` names, and the next one would make a fork.
     /// So before writing, the caller also has to check that [`missing`](Self::missing) names no entry of
     /// this log.
+    ///
+    /// Nor can it know about an entry that this device has written and lost before it acted, because
+    /// `applied` never had it. The caller has to keep the last entry that it wrote in every log of its
+    /// own, and must not go on with the log while that one is not here.
     pub fn can_continue(&self, log: LogId) -> bool {
         self.logs.can_continue(log, self.applied.ends())
     }
