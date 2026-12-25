@@ -19,7 +19,7 @@ use model::snapshot::{LogEnd, LogView, Misplaced, Notice, OpId, Snapshot, Stop};
 use model::{Changed, FolderState};
 use wire::{DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead, NodeId, Op};
 
-use crate::deliver::{input_of, received};
+use crate::deliver::{input_of, last_of, received};
 use crate::generate::{Event, Run, Seen};
 use crate::oracle::{Known, imposed, lost_versions};
 use crate::reference;
@@ -216,9 +216,11 @@ fn variant(value: &impl Debug) -> String {
 struct Save<R> {
     state: R,
     snapshot: Snapshot,
-    /// The entries that act, and those that have ever acted here.
     acting: BTreeSet<Hash32>,
-    applied: BTreeSet<Hash32>,
+    /// The last ones of the entries that have ever acted here. Some can be lost.
+    applied: BTreeSet<LogHead>,
+    /// The same at the time of the last loss. Empty if nothing was lost.
+    remembered: BTreeSet<LogHead>,
 }
 
 /// What a device had before it got something new.
@@ -231,8 +233,8 @@ struct Before<'a> {
 /// Gives a device its events one by one, and asks the model everything after each of them. Returns
 /// what the device has in the end.
 ///
-/// A device that is restored from a backup is started again with what it had at that time, and so is
-/// every device at the end.
+/// A device that is restored from a backup is started again with what it had at that time, and one that
+/// loses an entry with everything else. In the end, every device is started again.
 pub fn replay<R: Rules>(run: &Run, own: DeviceId, start: Start<'_, R>) -> Result<R, Failure> {
     let inputs = run.story.numbered();
     let entries = inputs.values().filter_map(entry_of);
@@ -248,6 +250,7 @@ pub fn replay<R: Rules>(run: &Run, own: DeviceId, start: Start<'_, R>) -> Result
         snapshot: Snapshot::default(),
         acting: BTreeSet::new(),
         applied: BTreeSet::new(),
+        remembered: BTreeSet::new(),
     };
     let mut saves: BTreeMap<usize, Save<R>> = BTreeMap::new();
     for (step, event) in events.iter().enumerate() {
@@ -255,13 +258,20 @@ pub fn replay<R: Rules>(run: &Run, own: DeviceId, start: Start<'_, R>) -> Result
             saves.insert(step, now.clone());
         }
         let received = received(&inputs, &events[..=step]);
+        let remembered = match event {
+            Event::Lost(_) => &now.applied,
+            Event::Restored(count) => &saves[count].remembered,
+            _ => &now.remembered,
+        };
         let step = Step {
             own,
             step,
             entries: &entries,
             received: &received,
+            remembered: &remembered.clone(),
         };
         now = match *event {
+            Event::Lost(_) => step.restart(&now, start, run)?,
             Event::Restored(count) => step.restart(&saves[&count], start, run)?,
             _ => {
                 let arrival = event.arrival().expect("something has arrived");
@@ -275,6 +285,7 @@ pub fn replay<R: Rules>(run: &Run, own: DeviceId, start: Start<'_, R>) -> Result
         step: events.len().saturating_sub(1),
         entries: &entries,
         received: &received,
+        remembered: &now.remembered,
     };
     step.check_covered(&now.state, false)?;
     let again = step.restart(&now, start, run)?;
@@ -295,6 +306,8 @@ struct Step<'a> {
     step: usize,
     entries: &'a BTreeMap<Hash32, &'a Entry>,
     received: &'a [Input],
+    /// See [`Save`].
+    remembered: &'a BTreeSet<LogHead>,
 }
 
 impl Step<'_> {
@@ -439,7 +452,7 @@ impl Step<'_> {
     fn compare<R: Rules>(
         &self,
         state: R,
-        mut applied: BTreeSet<Hash32>,
+        mut applied: BTreeSet<LogHead>,
         restarted: bool,
     ) -> Result<Save<R>, Failure> {
         let differs = |answer, model: &dyn Debug, reference: &dyn Debug| {
@@ -459,21 +472,18 @@ impl Step<'_> {
         if found != refused {
             return Err(differs(Answer::Rejected, &found, &refused));
         }
-        let to_vouch = to_vouch(self.received, self.own);
+        let to_vouch = to_vouch(self.remembered, self.received, self.own);
         let found = state.to_vouch();
         if found != to_vouch {
             return Err(differs(Answer::ToVouch, &found, &to_vouch));
         }
 
         let acting = self.acting(&snapshot);
-        applied.extend(&acting);
-        let followed = applied.iter().map(|hash| self.entries[hash].prev_hash);
-        let followed: BTreeSet<Hash32> = followed.collect();
-        let last = applied.difference(&followed);
-        let last: BTreeSet<LogHead> = last.map(|hash| self.entries[hash].head()).collect();
+        applied.extend(acting.iter().map(|hash| self.entries[hash].head()));
+        let applied = last_of(applied, self.received);
         let found = state.applied();
-        if found != last {
-            return Err(differs(Answer::Applied, &found, &last));
+        if found != applied {
+            return Err(differs(Answer::Applied, &found, &applied));
         }
 
         // A new log has named nothing yet. There are far too few entries here for the limit.
@@ -487,13 +497,17 @@ impl Step<'_> {
         if names != deps {
             return Err(differs(Answer::Deps, &names, &deps));
         }
-        let (mut asked, missing) = (state.missing(), known.missing());
+        let (mut asked, missing) = (state.missing(), known.missing(&applied));
         asked.sort_unstable();
         if !asked.iter().eq(&missing) {
             return Err(differs(Answer::Missing, &asked, &missing));
         }
-        for log in self.logs().into_iter().chain([log]) {
-            let (can, expected) = (state.can_continue(log), self.can_continue(log, &snapshot));
+        // Behind an entry that it had and lost, the device would make a second branch.
+        let lost = applied.iter().filter(|name| !known.has_accepted(name));
+        let lost: BTreeSet<LogId> = lost.map(|name| name.entry.log()).collect();
+        for log in self.logs().into_iter().chain([log]).chain(lost.clone()) {
+            let expected = !lost.contains(&log) && self.can_continue(log, &snapshot);
+            let can = state.can_continue(log);
             if can != expected {
                 return Err(differs(Answer::CanContinue, &(log, can), &(log, expected)));
             }
@@ -515,6 +529,7 @@ impl Step<'_> {
             snapshot,
             acting,
             applied,
+            remembered: self.remembered.clone(),
         })
     }
 
@@ -558,7 +573,8 @@ impl Step<'_> {
         logs.collect()
     }
 
-    /// Whether the device of this log can write into it. `snapshot` is the one of the reference.
+    /// Whether the device of this log can write into it if nothing of it was lost. `snapshot` is the one
+    /// of the reference.
     fn can_continue(&self, log: LogId, snapshot: &Snapshot) -> bool {
         let is_cut = self.received.iter().any(|input| match input {
             Input::Entry(_) => false,
@@ -790,7 +806,7 @@ fn nothing_is_lost(run: &Run, _: DeviceId, end: &Snapshot) -> Option<Failure> {
 
 /// What the reference says that a device sees. This makes the histories, so a seed stands for the
 /// same one whatever the model does.
-pub fn look(inputs: &[Input], device: DeviceId) -> Seen {
+pub fn look(applied: &BTreeSet<LogHead>, inputs: &[Input], device: DeviceId) -> Seen {
     let state = reference::run(inputs);
     let tips = state.logs.values().flat_map(|log| log.tips.keys());
     let lost = state.notices.iter().filter_map(|notice| match notice {
@@ -799,17 +815,17 @@ pub fn look(inputs: &[Input], device: DeviceId) -> Seen {
     });
     Seen {
         tips: tips.copied().collect(),
-        vouch: to_vouch(inputs, device),
+        vouch: to_vouch(applied, inputs, device),
         lost: lost.collect(),
     }
 }
 
 /// Without a removal, there is nothing to vouch for. The reference needs half of the whole time to
 /// find that out.
-fn to_vouch(inputs: &[Input], own: DeviceId) -> BTreeSet<LogHead> {
+fn to_vouch(applied: &BTreeSet<LogHead>, inputs: &[Input], own: DeviceId) -> BTreeSet<LogHead> {
     let is_removal = |input: &Input| matches!(input, Input::Cut(Cut::Device { .. }));
     match inputs.iter().any(is_removal) {
-        true => reference::to_vouch(inputs, own),
+        true => reference::to_vouch_after(applied, inputs, own),
         false => BTreeSet::new(),
     }
 }

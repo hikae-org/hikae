@@ -4434,6 +4434,83 @@ proptest! {
             }
         }
     }
+
+    /// The program starts again, and some entries are lost here. Those that the device has applied
+    /// before are asked for, and their logs cannot go on. Nothing else changes. If another device
+    /// answers, all of them are here in the end.
+    #[test]
+    fn random_lost_entries_are_asked_for(
+        choices in choices(30),
+        cuts in cut_choices(),
+        lost in prop::collection::vec(0..usize::MAX, 0..8),
+        seed: u64,
+    ) {
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let hashes: Vec<Hash32> = entries.iter().map(|entry| entry.hash).collect();
+        let lost = lost.into_iter().filter_map(|number| pick(&hashes, number));
+        let lost: BTreeSet<Hash32> = lost.collect();
+        let mut after = with_unreadable(random_order(&story, seed.rotate_left(32)), seed);
+        after.retain(|input| match input {
+            Input::Entry(entry) => !lost.contains(&entry.hash),
+            Input::Cut(_) => true,
+        });
+        let mut state = new_state();
+        let mut ever = BTreeSet::new();
+        for input in random_order(&story, seed) {
+            ever.extend(give(&mut state, input).applied);
+        }
+        for applied in [state.applied().clone(), ever] {
+            let mut state = FolderState::new(C.0, applied.clone(), []);
+            let mut other = new_state();
+            let mut here = BTreeMap::new();
+            for input in &after {
+                give(&mut state, input.clone());
+                give(&mut other, input.clone());
+                if let Input::Entry(entry) = input {
+                    here.insert(entry.hash, entry.clone());
+                }
+                let mut missing: BTreeSet<LogHead> = other.missing().into_iter().collect();
+                missing.extend(applied.iter().filter_map(|name| first_lost(*name, &here)));
+                prop_assert_eq!(state.missing(), Vec::from_iter(missing));
+                for log in [A, B, X, X_NEW] {
+                    let own = applied.iter().filter(|name| name.entry.log() == log);
+                    let is_complete = own.copied().all(|name| first_lost(name, &here).is_none());
+                    let can_continue = other.can_continue(log) && is_complete;
+                    prop_assert_eq!(state.can_continue(log), can_continue);
+                }
+                prop_assert_eq!(state.snapshot(), other.snapshot());
+            }
+            loop {
+                let asked = state.missing();
+                let found = entries.iter().filter(|entry| asked.contains(&entry.head()));
+                let found: Vec<Entry> = found.cloned().collect();
+                if found.is_empty() {
+                    break;
+                }
+                here.extend(found.iter().map(|entry| (entry.hash, entry.clone())));
+                state.insert(found);
+            }
+            let is_here = |name: &LogHead| first_lost(*name, &here).is_none();
+            prop_assert!(applied.iter().all(is_here));
+        }
+    }
+}
+
+/// The last entry that is not here, of this one and those before it.
+fn first_lost(mut name: LogHead, here: &BTreeMap<Hash32, Entry>) -> Option<LogHead> {
+    while let Some(entry) = here.get(&name.hash) {
+        if entry.at.seq == 1 {
+            return None;
+        }
+        name = LogHead {
+            entry: EntryRef {
+                seq: entry.at.seq - 1,
+                ..entry.at
+            },
+            hash: entry.prev_hash,
+        };
+    }
+    Some(name)
 }
 
 // Lost entries
@@ -5528,6 +5605,183 @@ fn vouched_entry_is_asked_for() {
     let changed = give(&mut state, input(&story, x1.0));
     assert!(changed.applied.contains(&x3.1));
     assert_eq!(state.missing(), []);
+}
+
+/// The program was started again, and some of A:1 to A:3 are not here any more. Every device that has
+/// applied them asks for them, also A itself.
+#[test]
+fn applied_entries_that_are_lost_are_asked_for() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let a2 = story.write(A, Some(a1), &[], vec![put(F, &[version(a1, 1)], 2)]);
+    let a3 = story.write(A, Some(a2), &[], file(G));
+    story.write(B, None, &[a1], file(L));
+    let complete = state_of(&story);
+    // What is asked for at first, and after each answer.
+    let steps: &[(&[StepNo], &[StepNo])] = &[
+        (&[], &[]),
+        (&[a3], &[a3]),
+        (&[a2], &[a2]),
+        (&[a2, a3], &[a3, a2]),
+        (&[a1, a3], &[a3, a1]),
+        (&[a1, a2, a3], &[a3, a2, a1]),
+    ];
+    for (lost, asked) in steps {
+        for own in [A, C] {
+            let mut state = FolderState::new(own.0, complete.applied().clone(), []);
+            let mut left = story.clone();
+            lost.iter().for_each(|step| left.lose(*step));
+            state.insert(entries(&left));
+            for step in *asked {
+                let mut missing = heads(&story, &[*step]);
+                // A:1 is asked for anyway, because B has it in `deps`.
+                if lost.contains(&a1) {
+                    missing.insert(head(&story, a1));
+                }
+                assert_eq!(state.missing(), Vec::from_iter(missing), "{lost:?}");
+                give(&mut state, input(&story, *step));
+            }
+            assert_eq!(state.missing(), []);
+            assert_eq!(state.snapshot(), complete.snapshot());
+            assert_eq!(state.applied(), complete.applied());
+        }
+    }
+}
+
+/// A has lost its last entries. Nothing that is here tells about them, but if A went on after the one
+/// before them, its log would have a fork.
+#[test]
+fn log_cannot_go_on_without_its_last_entry() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let a2 = story.write(A, Some(a1), &[], file(G));
+    let a3 = story.write(A, Some(a2), &[], vec![]);
+    let b1 = story.write(B, None, &[], file(L));
+    let closing = story.cut_log(A, Some(a3));
+    let applied = state_of(&story.without(closing)).applied().clone();
+    let mut state = FolderState::new(A.0, applied, []);
+    assert!(!state.can_continue(A));
+    give(&mut state, input(&story, a1));
+    // It is not forgotten if the program is started again before they arrive.
+    let mut again = FolderState::new(A.0, state.applied().clone(), []);
+    give(&mut again, input(&story, a1));
+    for state in [state, again] {
+        // What arrives, and what A asks for before that. With A:2 alone, A still knows of A:3.
+        for order in [[(a2, a3), (a3, a3)], [(a3, a3), (a2, a2)]] {
+            let mut state = state.clone();
+            for (step, asked) in order {
+                let missing = heads(&story, &[asked, b1]);
+                assert_eq!(state.missing(), Vec::from_iter(missing));
+                assert!(!state.can_continue(A));
+                // A new log does not have to wait.
+                assert!(state.can_continue((A.0, 2)));
+                give(&mut state, input(&story, step));
+            }
+            // The entry of B is still missing, but that is another log.
+            assert_eq!(state.missing(), [head(&story, b1)]);
+            assert!(state.can_continue(A));
+            assert!(!state.can_continue(B));
+            give(&mut state, input(&story, closing));
+            assert!(!state.can_continue(A));
+        }
+    }
+}
+
+/// X was removed. The entries that B has applied are asked for, wherever the removal ends the log. Then
+/// B vouches for those that do not count.
+#[test]
+fn lost_entry_of_a_removed_device_is_asked_for() {
+    let (story, [a1, x1, x2, x3], removal) = removed_in_the_middle();
+    let story = story.without(removal);
+    let applied = state_of(&story).applied().clone();
+    let [n1, n2, n3] = [x1, x2, x3].map(|step| head(&story, step));
+    for (end, is_vouching_needed) in [(None, true), (Some(x1), true), (Some(x3), false)] {
+        let mut story = story.clone();
+        let removal = story.cut_device(X.0, end.as_slice());
+        for is_first in [true, false] {
+            let mut state = FolderState::new(B.0, applied.clone(), []);
+            let mut steps = vec![a1, x1];
+            steps.insert(if is_first { 0 } else { 2 }, removal);
+            for step in steps {
+                give(&mut state, input(&story, step));
+            }
+            // Only what is here can be vouched for. If X:1 has acted before the removal came, it stops,
+            // unless it is the end itself: nobody knows yet that it comes before X:3.
+            let has_stopped = !is_first && end != Some(x1);
+            assert_eq!(state.to_vouch().contains(&n1), has_stopped);
+            assert_eq!(state.to_vouch().len(), usize::from(has_stopped));
+            assert_eq!(state.missing(), [n3]);
+            give(&mut state, input(&story, x3));
+            assert_eq!(state.missing(), [n2]);
+            // X:3 waits, so nobody knows yet that it counts.
+            assert!(state.to_vouch().contains(&n3));
+            give(&mut state, input(&story, x2));
+            assert_eq!(state.missing(), []);
+            assert_eq!(!state.to_vouch().is_empty(), is_vouching_needed);
+            vouch(&mut state, B);
+            assert!(node(&state, G).shown);
+        }
+    }
+}
+
+/// The log of A was closed at A:1, but nobody has removed A. So A:2 and A:3 still count, and they are
+/// asked for although they come after the end.
+#[test]
+fn lost_entry_after_the_end_of_a_closed_log_is_asked_for() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], file(F));
+    let a2 = story.write(A, Some(a1), &[], vec![put(F, &[version(a1, 1)], 2)]);
+    let a3 = story.write(A, Some(a2), &[], file(G));
+    let complete = state_of(&story);
+    for end in [None, Some(a1), Some(a2), Some(a3)] {
+        let mut story = story.clone();
+        let closing = story.cut_log(A, end);
+        let mut state = FolderState::new(C.0, complete.applied().clone(), []);
+        for step in [closing, a1] {
+            give(&mut state, input(&story, step));
+        }
+        assert!(state.missing().contains(&head(&story, a3)));
+        give(&mut state, input(&story, a3));
+        assert_eq!(state.missing(), [head(&story, a2)]);
+        give(&mut state, input(&story, a2));
+        assert_eq!(state.missing(), []);
+        assert_eq!(state.snapshot().nodes, complete.snapshot().nodes);
+    }
+}
+
+/// The user does not want X:2 back, but others may have it and let it act. So the device that has applied
+/// it still asks for it.
+#[test]
+fn settled_entry_that_is_lost_is_asked_for() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let c1 = story.write(C, None, &[], vec![settle(x2, 1)]);
+    let applied = heads(&story, &[x2]);
+    for is_removed in [true, false] {
+        let mut story = story.clone();
+        let closing = match is_removed {
+            true => story.cut_device(X.0, &[x1]),
+            false => story.cut_log(X, Some(x1)),
+        };
+        for order in orders(&[x1, c1, closing]) {
+            let mut state = FolderState::new(B.0, applied.clone(), []);
+            for step in order {
+                give(&mut state, input(&story, step));
+                assert!(state.missing().contains(&head(&story, x2)));
+            }
+            give(&mut state, input(&story, x2));
+            assert_eq!(state.missing(), []);
+            let uncounted = if is_removed {
+                applied.clone()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(state.to_vouch(), uncounted);
+            vouch(&mut state, B);
+            assert!(node(&state, G).shown);
+        }
+    }
 }
 
 /// A thief can write names that nobody knows. Once its device is removed, nobody asks for them, unless

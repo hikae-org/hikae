@@ -8,6 +8,8 @@ use hikae_sim::compare::{check, describe};
 
 mod every_settle_counts_for_the_time;
 mod folder_placed_again;
+mod lost_branch_of_a_removed_device;
+mod lost_end_of_the_own_log;
 mod order_of_two_branches;
 mod order_of_two_branches_reversed;
 mod removal_takes_back_a_rename;
@@ -31,6 +33,8 @@ macro_rules! check_histories {
 check_histories! {
     every_settle_counts_for_the_time,
     folder_placed_again,
+    lost_branch_of_a_removed_device,
+    lost_end_of_the_own_log,
     order_of_two_branches,
     order_of_two_branches_reversed,
     removal_takes_back_a_rename,

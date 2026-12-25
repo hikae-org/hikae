@@ -124,7 +124,13 @@ enum Mistake {
     MissesNothing,
     /// Asks for what an entry names that does not count. A thief can make up such names.
     MissesUncounted,
+    /// Does not ask for what it had applied and lost.
+    ForgetsWhatIsLost,
+    /// Asks only for the last entry of such a branch, and not for those before it once that is here.
+    MissesOnlyLastLost,
     GoesOnAfterFork,
+    /// Does not notice that an entry of the log is gone that it had applied.
+    GoesOnAfterLoss,
     Panics,
 }
 
@@ -238,6 +244,21 @@ impl Taught {
         self.state = FolderState::new(self.own, applied, cuts);
         let entries = inputs.iter().filter_map(entry_of);
         self.state.insert(entries.cloned()).applied
+    }
+
+    fn missing_without_applied(&self) -> Vec<LogHead> {
+        self.without_applied().missing()
+    }
+
+    /// The model of a device that has the same, but had applied nothing before.
+    fn without_applied(&self) -> FolderState {
+        let cuts = self.received.iter().filter_map(|input| match input {
+            Input::Cut(cut) => Some(cut.clone()),
+            Input::Entry(_) => None,
+        });
+        let mut state = FolderState::new(self.own, BTreeSet::new(), cuts);
+        state.insert(self.received.iter().filter_map(entry_of).cloned());
+        state
     }
 
     /// Names too much, which is allowed.
@@ -394,7 +415,7 @@ impl Rules for Taught {
             panic!("nobody has thought of an `Unpin`");
         }
         let mut entries = entries;
-        if self.mistake == Mistake::VouchesForNothing {
+        if self.mistake == Mistake::VouchesForNothing && !self.state.to_vouch().is_empty() {
             let own = entries.iter_mut().filter(|e| e.at.device == self.own);
             for entry in own.filter(|entry| ops(entry).is_empty()) {
                 if let Content::Opened(body) = &mut entry.content {
@@ -485,6 +506,12 @@ impl Rules for Taught {
                 missing.sort_unstable();
                 missing.dedup();
             }
+            Mistake::ForgetsWhatIsLost => missing = self.missing_without_applied(),
+            Mistake::MissesOnlyLastLost => {
+                let others = self.missing_without_applied();
+                let applied = self.state.applied();
+                missing.retain(|name| others.contains(name) || applied.contains(name));
+            }
             _ => {}
         }
         missing
@@ -496,6 +523,7 @@ impl Rules for Taught {
             || self.mistake == Mistake::GoesOnAfterFork
                 && is_forked()
                 && self.state.log(log).is_some_and(|log| log.stops.is_empty())
+            || self.mistake == Mistake::GoesOnAfterLoss && self.without_applied().can_continue(log)
     }
 }
 
@@ -574,7 +602,7 @@ fn every_wrong_answer_is_found() {
             }
         )
     };
-    let mistakes: [(Mistake, Expected); 21] = [
+    let mistakes: [(Mistake, Expected); 24] = [
         (Mistake::HidesLoss, |f| is_about(f, Answer::Snapshot)),
         (Mistake::HidesRefused, |f| is_about(f, Answer::Rejected)),
         (Mistake::CoversNothing, |f| {
@@ -629,7 +657,14 @@ fn every_wrong_answer_is_found() {
         }),
         (Mistake::MissesNothing, |f| is_about(f, Answer::Missing)),
         (Mistake::MissesUncounted, |f| is_about(f, Answer::Missing)),
+        (Mistake::ForgetsWhatIsLost, |f| is_about(f, Answer::Missing)),
+        (Mistake::MissesOnlyLastLost, |f| {
+            is_about(f, Answer::Missing)
+        }),
         (Mistake::GoesOnAfterFork, |f| {
+            is_about(f, Answer::CanContinue)
+        }),
+        (Mistake::GoesOnAfterLoss, |f| {
             is_about(f, Answer::CanContinue)
         }),
         (Mistake::Panics, |f| {
