@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use hikae_sim::reference::{covered, rejected, run, to_vouch};
+use hikae_sim::reference::{covered, rejected, run, to_vouch, to_vouch_after};
 use hikae_sim::story::{StepNo, Story, settle, version};
 use model::input::{Content, Cut, End, Entry, Input, LogId};
 use model::snapshot::{LogEnd, NodeView, Notice, OpId, Snapshot, Stop};
@@ -519,6 +519,30 @@ impl History {
         vouching.fold(0, |set, entry| {
             set | self.branches(self.items[entry].deps & accepted)
         })
+    }
+
+    /// The entry and those before it, as far as a device with these entries can follow the hashes. It
+    /// knows the hash before a missing entry only if the next one is here.
+    fn known_branch(&self, entry: usize, here: Set) -> Set {
+        let mut known = one(entry);
+        let mut last = entry;
+        while let Some(prev) = self.items[last].prev.filter(|_| has(here, last)) {
+            known |= one(prev);
+            last = prev;
+        }
+        known
+    }
+
+    /// The entries that somebody vouches for already, whether they can act or not, or are here at
+    /// all: an entry of a device that was not removed names them, or one after them. This entry and
+    /// all before it are here and can be read.
+    fn named_by_vouchers(&self, here: Set, cuts: &[SmallCut]) -> Set {
+        let vouchers = members(self.accepted(here)).filter(|entry| {
+            !self.is_removed(self.items[*entry].log, cuts)
+                && self.branch(*entry) & !self.readable == 0
+        });
+        let named = vouchers.flat_map(|entry| members(self.items[entry].deps));
+        named.fold(0, |set, entry| set | self.known_branch(entry, here))
     }
 
     fn counted(&self, here: Set, cuts: &[SmallCut]) -> Set {
@@ -2142,6 +2166,8 @@ struct Device {
     vouched: usize,
     /// It wrote an entry that names all that it had to vouch for, and still had to.
     is_unsettled: bool,
+    /// Entries are not here any more, although they have acted. The device still knows which ones.
+    has_lost: bool,
 }
 
 #[derive(Clone)]
@@ -2172,6 +2198,7 @@ impl World {
             applied_through_a_thief: 0,
             vouched: 0,
             is_unsettled: false,
+            has_lost: false,
         };
         Self {
             history: History::new(logs, items, own_files),
@@ -2261,36 +2288,57 @@ impl World {
     }
 
     /// The last entries of the branches of removed devices that have acted here and do not act any
-    /// more. A removed device vouches for nothing.
+    /// more, without those that somebody vouches for already. Nobody can vouch for an entry that is
+    /// not here itself. A removed device vouches for nothing.
     fn to_vouch(&self, device: usize) -> Set {
-        let Device { log, got, cuts, .. } = &self.devices[device];
-        let ends = self
-            .history
-            .find_all(&to_vouch(got, self.device_id(device)));
-        let of_removed = (0..self.history.logs.len())
-            .filter(|log| self.history.is_removed(*log, cuts))
-            .fold(0, |set, log| set | self.history.of_log(log));
-        let mut lost = self.devices[device].applied & !self.acting(device) & of_removed;
-        if self.history.is_removed(*log, cuts) {
+        let own = self.device_id(device);
+        let history = &self.history;
+        let Device {
+            log,
+            got,
+            here,
+            cuts,
+            applied,
+            has_lost,
+            ..
+        } = &self.devices[device];
+        let ends = history.find_all(&to_vouch_after(&history.heads(*applied), got, own));
+        if !has_lost {
+            let same = history.find_all(&to_vouch(got, own));
+            assert_eq!(ends, same, "{}", self.describe());
+        }
+
+        let of_removed = (0..history.logs.len())
+            .filter(|log| history.is_removed(*log, cuts))
+            .fold(0, |set, log| set | history.of_log(log));
+        let mut lost = applied & of_removed & here & !self.acting(device);
+        lost &= !history.named_by_vouchers(*here, cuts);
+        if history.is_removed(*log, cuts) {
             lost = 0;
         }
-        let expected = self.history.last_of_branches(lost);
-        assert_eq!(ends, expected, "{}", self.describe());
+        let before = members(lost).fold(0, |set, entry| {
+            set | history.known_branch(entry, *here) & !one(entry)
+        });
+        let text = || history.describe(*here, cuts) + &format!("applied: {applied:b}");
+        assert_eq!(ends, lost & !before, "{}", text());
         ends
     }
 
-    /// A device does this after each delivery. As long as it knows no removal, there is nothing to
-    /// vouch for.
+    /// A device does this after each delivery. It writes until there is nothing left to vouch for. As
+    /// long as it knows no removal, there is nothing.
     fn vouch(&mut self, device: usize) {
         if !self.devices[device].cuts.iter().any(|cut| cut.is_removal) {
             return;
         }
-        let ends = self.to_vouch(device);
-        if ends != 0 {
+        let mut ends = self.to_vouch(device);
+        let mut count = 0;
+        while ends != 0 {
+            assert!(count < 3, "vouching does not end: {}", self.describe());
             self.write(device, ends);
-            let is_unsettled = self.to_vouch(device) != 0;
+            ends = self.to_vouch(device);
+            count += 1;
             self.devices[device].vouched += 1;
-            self.devices[device].is_unsettled |= is_unsettled;
+            self.devices[device].is_unsettled |= ends != 0;
         }
     }
 
@@ -2305,6 +2353,20 @@ impl World {
         }
         self.give_cut(administrator, &cut);
         cut
+    }
+
+    /// The device cannot read these entries from its disk any more. It still knows what it has
+    /// applied.
+    fn lose(&mut self, device: usize, entries: Set) {
+        let hashes: Vec<Hash32> = members(entries)
+            .map(|entry| self.history.entries[entry].hash)
+            .collect();
+        let device = &mut self.devices[device];
+        device.here &= !entries;
+        device
+            .got
+            .retain(|input| !matches!(input, Input::Entry(entry) if hashes.contains(&entry.hash)));
+        device.has_lost = true;
     }
 
     /// The device is as it was after so many deliveries, and starts a new log.
@@ -2907,6 +2969,107 @@ fn vouching_ends() {
             assert!(device.vouched <= world.cuts.len(), "{}", world.describe());
         }
     }
+}
+
+/// A and C have applied everything. Then some entries are lost everywhere, and X is removed. An
+/// entry of X can need a lost one: it comes after it, or it waits for it. So it does not act,
+/// whoever vouches for it, and a device must not go on trying. It writes one entry for each removal
+/// at most, also if C is removed after it has vouched, and A has to do it again. What the devices
+/// leave out does not act with one more entry that vouches either.
+///
+/// Then the lost entries are found, one after the other, and everything acts again. A device writes
+/// one more entry at most for each one of X that it did not have.
+#[test]
+fn vouching_ends_although_entries_are_lost() {
+    each_loss_of_vouched_entries(3);
+}
+
+fn each_loss_of_vouched_entries(entries: usize) {
+    const LOGS: &[LogId] = &[X, B, A, C];
+    let [waited, after_a_gap] = [AtomicU64::new(0), AtomicU64::new(0)];
+    small(&LOGS[..2], entries).each_in_parallel(|items| {
+        let all = one(items.len()) - 1;
+        let mut before = World::new(LOGS, items, &[2, 3]);
+        for device in [0, 1] {
+            before.give(device, all);
+        }
+        for (lost, removal) in subsets(all).filter(|lost| *lost != 0).flat_map(|lost| {
+            let removals = before.history.removals(X.0).into_iter();
+            removals.map(move |removal| (lost, removal))
+        }) {
+            // Whether the log of B is closed, whether both write before they hear of each other,
+            // and whether C is removed later.
+            for choice in 0..8 {
+                let [is_closed, at_once, removes_c] = [1, 2, 4].map(|bit| choice & bit != 0);
+                let mut world = before.clone();
+                world.lose(0, lost);
+                world.lose(1, lost);
+                if is_closed {
+                    world.cuts.push(world.history.closing(1, None));
+                }
+                world.cuts.push(removal.clone());
+                let cuts = world.cuts.clone();
+                for device in [0, 1] {
+                    for cut in &cuts {
+                        world.give_cut(device, cut);
+                    }
+                    if !at_once {
+                        world.exchange();
+                    }
+                }
+                world.exchange();
+                if removes_c {
+                    world.remove(0, C.0);
+                    world.exchange();
+                }
+
+                let what = || format!("lost: {lost:b} {}", world.describe());
+                let of_x = world.history.of_device(X.0);
+                for device in &world.devices {
+                    let removals = device.cuts.iter().filter(|cut| cut.is_removal).count();
+                    assert!(!device.is_unsettled, "{}", what());
+                    assert!(device.vouched <= removals, "{}", what());
+                }
+                world.check_vouching_has_ended();
+                for device in world.honest() {
+                    let Device { here, applied, .. } = world.devices[device];
+                    let waiting = applied & of_x & !world.acting(device);
+                    if waiting == 0 {
+                        continue;
+                    }
+                    waited.fetch_add(1, Ordering::Relaxed);
+                    let gaps = members(waiting & here)
+                        .filter(|entry| world.history.branch(*entry) & !here != 0);
+                    after_a_gap.fetch_add(gaps.count() as u64, Ordering::Relaxed);
+                    let once_more = Item {
+                        log: world.devices[device].log,
+                        prev: world.devices[device].last,
+                        deps: waiting,
+                    };
+                    let history = with(&world.history, once_more, vec![]);
+                    let here = here | one(history.items.len() - 1);
+                    let state = history.state(here, &world.cuts);
+                    assert_eq!(state.acting & waiting, 0, "{}", what());
+                }
+
+                let before: Vec<usize> = world.devices.iter().map(|other| other.vouched).collect();
+                world.hidden = lost;
+                world.exchange();
+                world.check_nothing_applied_is_lost();
+                world.check_vouching_has_ended();
+                for (device, before) in world.devices.iter().zip(before) {
+                    let more = device.vouched - before;
+                    assert!(
+                        more <= (lost & of_x).count_ones() as usize,
+                        "{}",
+                        world.describe()
+                    );
+                }
+            }
+        }
+    });
+    assert!(waited.into_inner() > 100);
+    assert!(after_a_gap.into_inner() > 100);
 }
 
 /// B vouches, and is restored from a copy that it made at any moment before. Perhaps A has received
@@ -5948,6 +6111,12 @@ fn large_double_raids() {
         world.check_vouching_has_ended();
     });
     println!("{count:?} raids");
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn large_losses_of_vouched_entries() {
+    each_loss_of_vouched_entries(4);
 }
 
 #[test]
