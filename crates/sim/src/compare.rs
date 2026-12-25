@@ -21,7 +21,7 @@ use wire::{DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead, NodeId, Op};
 
 use crate::deliver::{input_of, last_of, received};
 use crate::generate::{Event, Run, Seen};
-use crate::oracle::{Known, Missing, imposed, lost_versions};
+use crate::oracle::{Known, imposed, lost_versions};
 use crate::reference;
 use crate::shrink::{as_code, print_node, shrink};
 use crate::story::{Action, StepNo, Story};
@@ -497,15 +497,17 @@ impl Step<'_> {
         if names != deps {
             return Err(differs(Answer::Deps, &names, &deps));
         }
-        let Missing { needed, undecided } = known.missing(&applied, &acting);
-        let mut asked = state.missing();
+        let (mut asked, missing) = (state.missing(), known.missing(&applied));
         asked.sort_unstable();
-        let has_to_ask = |name: &&LogHead| needed.contains(name) || !undecided.contains(name);
-        if !asked.iter().filter(has_to_ask).eq(&needed) {
-            return Err(differs(Answer::Missing, &asked, &needed));
+        if !asked.iter().eq(&missing) {
+            return Err(differs(Answer::Missing, &asked, &missing));
         }
-        for log in self.logs().into_iter().chain([log]) {
-            let (can, expected) = (state.can_continue(log), self.can_continue(log, &snapshot));
+        // Behind an entry that it had and lost, the device would make a second branch.
+        let lost = applied.iter().filter(|name| !known.has_accepted(name));
+        let lost: BTreeSet<LogId> = lost.map(|name| name.entry.log()).collect();
+        for log in self.logs().into_iter().chain([log]).chain(lost.clone()) {
+            let expected = !lost.contains(&log) && self.can_continue(log, &snapshot);
+            let can = state.can_continue(log);
             if can != expected {
                 return Err(differs(Answer::CanContinue, &(log, can), &(log, expected)));
             }
@@ -571,7 +573,8 @@ impl Step<'_> {
         logs.collect()
     }
 
-    /// Whether the device of this log can write into it. `snapshot` is the one of the reference.
+    /// Whether the device of this log can write into it if nothing of it was lost. `snapshot` is the one
+    /// of the reference.
     fn can_continue(&self, log: LogId, snapshot: &Snapshot) -> bool {
         let is_cut = self.received.iter().any(|input| match input {
             Input::Entry(_) => false,

@@ -107,15 +107,6 @@ fn is_pinned(end: &Snapshot, node: NodeId, pin: OpId) -> bool {
     pins.any(|(id, _)| *id == pin)
 }
 
-/// The names of missing entries, see [`Known::missing`].
-#[cfg(feature = "reference")]
-pub(crate) struct Missing {
-    pub(crate) needed: BTreeSet<LogHead>,
-    /// The device has applied these, but they are settled, or their log was closed before them. The
-    /// rules do not say clearly whether it asks for them, so both answers are right.
-    pub(crate) undecided: BTreeSet<LogHead>,
-}
-
 /// The entries and cuts that somebody has.
 pub(crate) struct Known<'a> {
     entries: BTreeMap<Hash32, &'a Entry>,
@@ -209,6 +200,12 @@ impl<'a> Known<'a> {
     fn named(&self, name: &LogHead) -> Option<&'a Entry> {
         let entry = *self.entries.get(&name.hash)?;
         (entry.head() == *name && self.accepted.contains(&name.hash)).then_some(entry)
+    }
+
+    /// Whether everything is here up to the entry with this name.
+    #[cfg(feature = "reference")]
+    pub(crate) fn has_accepted(&self, name: &LogHead) -> bool {
+        self.named(name).is_some()
     }
 
     /// For every removal of the author, the ends of the log of this entry. An end that is not
@@ -313,20 +310,16 @@ impl<'a> Known<'a> {
     ///   removed, the entry has to count, because a thief can make up names.
     /// - What a cut names, and what somebody vouches for. If such an entry is here, but not accepted, the
     ///   one that is missing before it.
-    ///
     /// - The last entries of the branches that it has applied, whoever has written them. If such an
     ///   entry is here again, but not accepted, the one that is missing before it. So the whole
-    ///   branch comes back, one entry at a time.
+    ///   branch comes back, one entry at a time. It does not matter if the entry is settled or its log
+    ///   closed: it still acts on the devices that have it.
     ///
     /// A hash belongs to one entry. If that one is here, there is no other one with this hash.
     ///
-    /// `applied` has the names of these last entries, and `acting` what acts now.
+    /// `applied` has the names of these last entries.
     #[cfg(feature = "reference")]
-    pub(crate) fn missing(
-        &self,
-        applied: &BTreeSet<LogHead>,
-        acting: &BTreeSet<Hash32>,
-    ) -> Missing {
+    pub(crate) fn missing(&self, applied: &BTreeSet<LogHead>) -> BTreeSet<LogHead> {
         let vouched = self.vouched();
         let mut missing = BTreeSet::new();
         let mut wanted: Vec<LogHead> = Vec::new();
@@ -361,19 +354,10 @@ impl<'a> Known<'a> {
         for (log, end) in &self.closings {
             wanted.extend(end.iter().map(|end| name(*log, end)));
         }
+        wanted.extend(applied);
         missing.extend(wanted.into_iter().map(|name| self.first_missing(name)));
-        let settled = self.settled_names(acting);
-        let applied = applied.iter().map(|name| self.first_missing(*name));
-        let (undecided, applied): (BTreeSet<LogHead>, BTreeSet<LogHead>) = applied
-            .partition(|name| settled.contains(name) || self.is_behind_a_closing(&name.entry));
-        missing.extend(applied);
-        let is_missing = |name: &LogHead| !self.entries.contains_key(&name.hash);
-        missing.retain(is_missing);
-        let undecided = undecided.difference(&missing).copied();
-        Missing {
-            undecided: undecided.filter(is_missing).collect(),
-            needed: missing,
-        }
+        missing.retain(|name| !self.entries.contains_key(&name.hash));
+        missing
     }
 
     /// The name itself, or if its entry is here and waits, the one that is missing before it. If
@@ -388,44 +372,6 @@ impl<'a> Known<'a> {
             name = name_before(entry);
         }
         name
-    }
-
-    /// The names that the acting entries of members settle, whether their entries are here or not.
-    #[cfg(feature = "reference")]
-    fn settled_names(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<LogHead> {
-        let mut names = BTreeSet::new();
-        let entries = acting.iter().filter_map(|hash| self.entries.get(hash));
-        for entry in entries.filter(|entry| !self.is_removed(entry.at.device)) {
-            for (_, op) in ops(entry) {
-                let Op::Settle { last, count } = op else {
-                    continue;
-                };
-                let mut next = Some(*last);
-                for _ in 0..*count {
-                    let Some(name) = next else {
-                        break;
-                    };
-                    names.insert(name);
-                    let entry = self.entries.get(&name.hash);
-                    let entry = entry.filter(|entry| entry.head() == name && name.entry.seq > 1);
-                    next = entry.map(|entry| name_before(entry));
-                }
-            }
-        }
-        names
-    }
-
-    /// Whether somebody has closed the log at an end that the missing entry is not before: the end is
-    /// here, or has a smaller number. A removal does not count.
-    #[cfg(feature = "reference")]
-    fn is_behind_a_closing(&self, at: &EntryRef) -> bool {
-        let mut closings = self.closings.iter().filter(|(log, _)| *log == at.log());
-        closings.any(|(_, end)| {
-            end.is_none_or(|End { seq, hash }| {
-                let entry = EntryRef { seq, ..*at };
-                seq < at.seq || self.named(&LogHead { entry, hash }).is_some()
-            })
-        })
     }
 
     /// Whether an entry before this one is damaged or missing. This one has to be in its place, as far
@@ -869,51 +815,41 @@ mod tests {
         }
     }
 
-    /// What a device has to ask for that has applied `applied` and has everything but `lost`, and what
-    /// is not decided. Everything of A and B acts.
+    /// What a device has to ask for that has applied `applied` and has everything but `lost`.
     #[cfg(feature = "reference")]
-    fn missing(
-        story: &Story,
-        applied: &[StepNo],
-        lost: &[StepNo],
-    ) -> (BTreeSet<StepNo>, BTreeSet<StepNo>) {
+    fn missing(story: &Story, applied: &[StepNo], lost: &[StepNo]) -> Vec<StepNo> {
         let inputs = story.numbered();
         let here = inputs.iter().filter(|(step, _)| !lost.contains(step));
         let here: Vec<Input> = here.map(|(_, input)| input.clone()).collect();
-        let known = Known::new(&here);
-        let acting = known.entries.values().filter(|e| e.at.device != X.0);
-        let acting = acting.map(|entry| entry.hash).collect();
         let heads = inputs.iter().filter_map(|(step, input)| match input {
             Input::Entry(entry) => Some((entry.head(), *step)),
             Input::Cut(_) => None,
         });
         let steps: BTreeMap<LogHead, StepNo> = heads.collect();
         let applied = steps.iter().filter(|(_, step)| applied.contains(step));
-        let missing = known.missing(&applied.map(|(head, _)| *head).collect(), &acting);
-        let [needed, undecided] = [missing.needed, missing.undecided]
-            .map(|names| names.iter().map(|name| steps[name]).collect());
-        (needed, undecided)
+        let applied = applied.map(|(head, _)| *head).collect();
+        let missing = Known::new(&here).missing(&applied);
+        missing.iter().map(|name| steps[name]).collect()
     }
 
     #[cfg(feature = "reference")]
     #[test]
     fn device_asks_for_what_it_had_applied() {
-        let none = BTreeSet::new;
         for log in [A, X] {
             let mut story = Story::default();
             let first = story.write(log, None, &[], vec![]);
             let second = story.write(log, Some(first), &[], vec![]);
             let third = story.write(log, Some(second), &[], vec![]);
             let ask = |lost: &[StepNo]| missing(&story, &[third], lost);
-            assert_eq!(ask(&[]), (none(), none()));
-            assert_eq!(ask(&[third]), (BTreeSet::from([third]), none()));
+            assert_eq!(ask(&[]), []);
+            assert_eq!(ask(&[third]), [third]);
             // Nobody knows the name of the second one before the third one is here again.
             let lost = [first, second, third];
-            assert_eq!(ask(&lost), (BTreeSet::from([third]), none()));
-            assert_eq!(ask(&lost[..2]), (BTreeSet::from([second]), none()));
-            assert_eq!(ask(&lost[..1]), (BTreeSet::from([first]), none()));
+            assert_eq!(ask(&lost), [third]);
+            assert_eq!(ask(&lost[..2]), [second]);
+            assert_eq!(ask(&lost[..1]), [first]);
             // It has applied nothing.
-            assert_eq!(missing(&story, &[], &[third]), (none(), none()));
+            assert_eq!(missing(&story, &[], &[third]), []);
         }
     }
 
@@ -926,52 +862,32 @@ mod tests {
         let x2 = story.write(X, Some(x1), &[], vec![]);
         let x3 = story.write(X, Some(x2), &[], vec![]);
         story.cut_device(X.0, &[x1]);
-        let only = |step| (BTreeSet::from([step]), BTreeSet::new());
-        assert_eq!(missing(&story, &[x3], &[x2, x3]), only(x3));
-        assert_eq!(missing(&story, &[x3], &[x2]), only(x2));
+        assert_eq!(missing(&story, &[x3], &[x2, x3]), [x3]);
+        assert_eq!(missing(&story, &[x3], &[x2]), [x2]);
         // Another device had X:3, and this one has not applied it.
-        let nothing = (BTreeSet::new(), BTreeSet::new());
-        assert_eq!(missing(&story, &[x1], &[x2]), nothing);
+        assert_eq!(missing(&story, &[x1], &[x2]), []);
     }
 
+    /// Such an entry acts on the devices that have it, so this one would have another state.
     #[cfg(feature = "reference")]
     #[test]
-    fn applied_entries_that_somebody_has_given_up_are_undecided() {
-        let undecided = |step| (BTreeSet::new(), BTreeSet::from([step]));
-        let needed = |step| (BTreeSet::from([step]), BTreeSet::new());
+    fn device_asks_for_applied_entries_that_are_settled_or_in_a_closed_log() {
         let mut story = Story::default();
         let x1 = story.write(X, None, &[], vec![]);
         let x2 = story.write(X, Some(x1), &[], vec![]);
         let x3 = story.write(X, Some(x2), &[], vec![]);
-
-        let mut closed = story.clone();
-        closed.cut_log(X, Some(x2));
-        assert_eq!(missing(&closed, &[x3], &[x3]), undecided(x3));
-        // The closing itself names X:2, and needs what is before it.
-        assert_eq!(missing(&closed, &[x2], &[x2]), needed(x2));
-        assert_eq!(missing(&closed, &[x3], &[x1]), needed(x1));
-        let mut empty = story.clone();
-        empty.cut_log(X, None);
-        assert_eq!(missing(&empty, &[x3], &[x3]), undecided(x3));
-
-        let settled = |count| {
+        for end in [None, Some(x1), Some(x2), Some(x3)] {
+            let mut story = story.clone();
+            story.cut_log(X, end);
+            assert_eq!(missing(&story, &[x3], &[x3]), [x3], "{end:?}");
+            assert_eq!(missing(&story, &[x3], &[x2]), [x2], "{end:?}");
+        }
+        for count in 0..3 {
             let mut story = story.clone();
             story.write(A, None, &[], vec![settle(x3, count)]);
-            story
-        };
-        assert_eq!(missing(&settled(1), &[x3], &[x3]), undecided(x3));
-        // As long as X is a member, the device needs X:2 for X:3 anyway.
-        assert_eq!(missing(&settled(2), &[x3], &[x2]), needed(x2));
-        for (count, expected) in [(2, undecided(x2)), (1, needed(x2))] {
-            let mut removed = settled(count);
-            removed.cut_device(X.0, &[]);
-            assert_eq!(missing(&removed, &[x3], &[x2]), expected);
+            assert_eq!(missing(&story, &[x3], &[x3]), [x3], "{count}");
+            assert_eq!(missing(&story, &[x3], &[x2]), [x2], "{count}");
         }
-        assert_eq!(missing(&settled(0), &[x3], &[x3]), needed(x3));
-        // Whoever was removed settles nothing.
-        let mut removed = settled(1);
-        removed.cut_device(A.0, &[]);
-        assert_eq!(missing(&removed, &[x3], &[x3]), needed(x3));
     }
 
     /// B has settled X:2, and the user of A has not seen that entry.

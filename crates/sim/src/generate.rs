@@ -610,7 +610,7 @@ impl<'a> World<'a> {
         }
     }
 
-    /// A log that has stopped, is closed or has another branch is left alone.
+    /// A log that has stopped, is closed, has another branch or has lost an applied entry is left alone.
     fn can_continue(&self, device: usize, tips: &[StepNo]) -> bool {
         let state = &self.devices[device];
         let Save { log, last, .. } = *state.now();
@@ -623,7 +623,12 @@ impl<'a> World<'a> {
             !matches!(self.story.step(*step).action, Action::CutLog { log: cut, .. } if cut == log)
         });
         let acts = last.is_none_or(|last| tips.contains(&last)) || state.careless;
-        is_whole && is_open && acts
+        let held = state.now().steps();
+        let applied = state.now().applied.iter();
+        let applied = applied.filter(|name| name.entry.log() == log);
+        let applied: Vec<StepNo> = applied.map(|name| self.by_hash[&name.hash]).collect();
+        let lost_nothing = self.with_earlier(&applied).iter().all(|e| held.contains(e));
+        is_whole && is_open && acts && lost_nothing
     }
 
     fn start_log(&mut self, device: usize) {

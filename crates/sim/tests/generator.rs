@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use hikae_sim::cases::{Case, Vouching, cases, vouching};
-use hikae_sim::deliver::{everything_received, held, readable, received, sees};
+use hikae_sim::deliver::{everything_received, held, readable, received, remembered, sees};
 use hikae_sim::generate::{Event, Knobs, Look, Run, Seen, generate};
 use hikae_sim::oracle::{imposed, lost_versions};
 use hikae_sim::random::Random;
@@ -1052,6 +1052,15 @@ fn honest_device_does_not_go_on_where_it_must_not() {
                 let is_closed =
                     |log| cuts().any(|cut| matches!(cut, Cut::Log { log: cut, .. } if *cut == log));
                 assert!(!is_closed(log), "seed {seed}: {step:?} is in a closed log");
+                // It would make a fork without knowing it.
+                let applied = remembered(&look, &inputs, &before, author).into_iter();
+                let mut applied = applied.filter(|name| name.entry.log() == log);
+                let known = by_hash(&had);
+                let is_whole = applied.all(|name| {
+                    let chain = with_earlier(&known, &BTreeSet::from([name]));
+                    chain.len() as u64 == name.entry.seq
+                });
+                assert!(is_whole, "seed {seed}: {step:?} goes on after a loss");
                 let own = by_hash(&had).into_values();
                 let own = own.filter(|old| old.at.device == author);
                 let own: Vec<&Entry> = own.collect();
