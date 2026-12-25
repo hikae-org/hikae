@@ -145,6 +145,11 @@ impl FolderState {
     /// and that do not act any more, whatever the reason. Only the last one of each branch is here.
     /// Empty as long as no device is removed, and if this device is removed itself.
     ///
+    /// Entries for which a device vouches already are left out, this one or another that was not
+    /// removed. If they still do not act, they wait for others, and to vouch for them again would
+    /// change nothing. If all of these devices are removed, the entries are here again. An entry that
+    /// this device has lost is not here until it arrives again.
+    ///
     /// To vouch for them, the caller writes entries with [`deps_for`](Self::deps_for) until this is
     /// empty. Only then it changes files on the disk. It can wait with this while
     /// [`missing_ends`](LogView::missing_ends) of a removed device is not empty. If its own log
@@ -321,8 +326,8 @@ impl FolderState {
     /// entry with these is here.
     ///
     /// If this device has to [vouch](Self::to_vouch) for entries, they are here too, before all others.
-    /// Those for which another device vouches already are left out.
-    /// No other entry is here that does not act, because this device would vouch for it.
+    /// Once an entry names them, they are not here any more, even if they still do not act. No other
+    /// entry is here that does not act, because this device would vouch for it.
     pub fn deps_for(&self, log: LogId) -> Vec<LogHead> {
         let vouch = self.logs.to_vouch(self.own, self.applied.ends());
         self.logs.deps_for(log, vouch)
