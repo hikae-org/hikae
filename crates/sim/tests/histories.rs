@@ -49,6 +49,8 @@ fn random_run(seed: u64) -> Run {
     generate(seed, &Knobs::ALL, &look)
 }
 
+/// They run in the process of the test, so nothing ends one that takes all memory or never ends.
+/// `hikae-sim` has limits for that, and tells the seed.
 #[test]
 fn fixed_histories() {
     let found = first(HISTORIES, |seed| {

@@ -97,13 +97,13 @@ The simulator makes random histories of a few devices that share a folder: edits
 
 This is still about the model alone. There is no disk and no network in a history.
 
-`cargo test` checks a fixed set of histories. To check more, run:
+`cargo test` checks a fixed set of histories, without limits of time or memory for each of them. To check more, and with these limits, run:
 
 ```sh
 cargo run --profile sim -p hikae-sim -- --histories 1000000 --first-seed 0
 ```
 
-It uses all cores unless you give `--threads`. While it runs, it prints its speed, the time left and the seed from which an interrupted run can go on. At the end it prints how many histories had each kind of situation. `--minutes` ends it after some time. A history that takes more than 60 seconds or 256 MB counts as a failure. `--history-seconds` and `--history-megabytes` change these limits.
+It uses all cores unless you give `--threads`. While it runs, it prints its speed, the time left and the seed from which an interrupted run can go on. If it ends for any reason, all processes that it has started end too. At the end it prints how many histories had each kind of situation. `--minutes` ends it after some time. A history that takes more than 60 seconds or 256 MB counts as a failure. `--history-seconds` and `--history-megabytes` change these limits.
 
 A seed always gives the same history, as long as the simulator itself does not change. If a history fails, the program stops, prints its seed, makes the history shorter, and prints it as Rust code together with what is wrong. To keep it as a test, put the code into a file in `crates/sim/tests/regressions/` and add its name to `main.rs` there.
 
