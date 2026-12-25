@@ -59,3 +59,9 @@ opt-level = 3
 
 [profile.dev.package.fastcdc]
 opt-level = 3
+
+# For `hikae-sim`: as fast as a release, but with all checks for overflow and other mistakes.
+[profile.sim]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

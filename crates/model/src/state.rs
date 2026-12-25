@@ -304,6 +304,10 @@ impl FolderState {
     /// The ends of all cuts are here too, and the entries of removed devices that somebody vouches for.
     /// What an entry names that does not count is left out, because a thief can make up names.
     ///
+    /// If such an end or an entry that somebody vouches for is here, but not accepted, the one that is
+    /// missing before it is here instead. A name with the hash of a [rejected](Self::rejected) entry is
+    /// left out: that entry has arrived, and there is no other one with its hash.
+    ///
     /// Entries that are named only in `base`, `Pin` or `Unpin` are left out. Such a name is only a
     /// hash, so nobody knows the log and the number.
     pub fn missing(&self) -> Vec<LogHead> {
@@ -317,6 +321,7 @@ impl FolderState {
     /// entry with these is here.
     ///
     /// If this device has to [vouch](Self::to_vouch) for entries, they are here too, before all others.
+    /// Those for which another device vouches already are left out.
     /// No other entry is here that does not act, because this device would vouch for it.
     pub fn deps_for(&self, log: LogId) -> Vec<LogHead> {
         let vouch = self.logs.to_vouch(self.own, self.applied.ends());

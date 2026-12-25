@@ -619,7 +619,7 @@ fn print_log((device, incarnation): LogId) -> String {
     format!("({}, {incarnation})", print_device(device))
 }
 
-fn print_node(node: NodeId) -> String {
+pub(crate) fn print_node(node: NodeId) -> String {
     if node == NodeId::ROOT {
         return "NodeId::ROOT".to_owned();
     }

@@ -486,6 +486,7 @@ dependencies = [
  "hikae-wire",
  "proptest",
  "serde_json",
+ "stats_alloc",
 ]
 
 [[package]]

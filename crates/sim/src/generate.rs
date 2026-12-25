@@ -1292,9 +1292,21 @@ impl<'a> World<'a> {
         let removed = others.swap_remove(self.random.below(others.len()));
         let other = self.random.pick(&others).expect("one of two is left");
         let id = self.devices[removed].id;
+        let mut sight = self.sight(removed);
+        let files = sight.view.live(|kind| kind != NodeKind::Dir);
+        // Without a pin, there is nothing to unpin.
+        if sight.view.pins.is_empty()
+            && let Some(node) = self.random.pick(&files)
+            && let Some(version) = self.random.pick(&sight.view.open(node))
+        {
+            let pin = vec![Op::Pin { node, version }];
+            let step = self.write_entry(removed, &sight.tips, &sight.vouch, pin);
+            self.publish(removed, step);
+            sight = self.sight(removed);
+        }
         let Sight {
             tips, vouch, view, ..
-        } = self.sight(removed);
+        } = sight;
         let node = match self.random.once_in(3) {
             true => self.random.pick(&view.live(|kind| kind != NodeKind::Dir)),
             false => None,
@@ -1484,6 +1496,11 @@ impl<'a> World<'a> {
                     false => vec![],
                 };
                 ops.extend(settles);
+                // Another log can reach further than the first one.
+                let other = self.random.pick(&others);
+                if let Some(other) = other.filter(|step| Some(*step) != named) {
+                    ops.push(settle(other, 1));
+                }
                 ops
             }
             0 | 5 => {
