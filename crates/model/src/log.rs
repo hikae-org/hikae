@@ -488,8 +488,7 @@ impl Logs {
 
     /// Goes on with the first entry that does not act on the branch up to this one.
     fn start_branch(&mut self, no: EntryNo, arrival: &mut Arrival) {
-        let branch = self.branch(no);
-        if let Some(first) = branch.take_while(|no| !self.acts(*no)).last() {
+        if let Some(first) = self.first_late(no, |no| !self.acts(no)) {
             self.start(first, arrival);
         }
     }
@@ -1084,7 +1083,8 @@ impl Logs {
     }
 
     /// The names of the entries before one that is not accepted, as far as they are known, the last one
-    /// first. Whether all of them are in the right place is not known yet.
+    /// first. A branch does not leave its log. Whether all of them are in the right place is not known
+    /// yet.
     pub(crate) fn before_early(&self, name: LogHead) -> impl Iterator<Item = LogHead> {
         before_early(&self.early, name)
     }
@@ -1153,27 +1153,41 @@ impl Logs {
 
     /// An entry and those before it, the last one first.
     pub(crate) fn branch(&self, no: EntryNo) -> impl Iterator<Item = EntryNo> {
-        std::iter::successors(Some(no), |no| self.before(*no))
+        std::iter::successors(Some(no), |no| {
+            self.count_step();
+            self.before(*no)
+        })
     }
 
     /// The last entry on the branch up to this one that is not late. If an entry is late, so are all
     /// after it.
+    fn last_before(&self, no: EntryNo, is_late: impl Fn(EntryNo) -> bool) -> Option<EntryNo> {
+        match self.first_late(no, is_late) {
+            Some(first) => self.before(first),
+            None => Some(no),
+        }
+    }
+
+    /// The first late entry on the branch up to this one. If an entry is late, so are all after it.
     ///
     /// This is the way to find an ancestor from the paper "An applicative random-access stack" by
     /// Eugene Myers. A search takes at most three steps for each bit of the length of the branch.
-    fn last_before(&self, mut no: EntryNo, is_late: impl Fn(EntryNo) -> bool) -> Option<EntryNo> {
-        while is_late(no) {
+    fn first_late(&self, no: EntryNo, is_late: impl Fn(EntryNo) -> bool) -> Option<EntryNo> {
+        let mut first = None;
+        let mut next = Some(no).filter(|no| is_late(*no));
+        while let Some(no) = next {
             self.count_step();
+            first = next;
             let Accepted {
                 before, far_before, ..
             } = *self.accepted(no);
-            no = if is_late(far_before) && far_before != no {
-                far_before
+            next = if is_late(far_before) && far_before != no {
+                Some(far_before)
             } else {
-                before?
+                before.filter(|no| is_late(*no))
             };
         }
-        Some(no)
+        first
     }
 
     /// `far_before` of an entry after this one.
@@ -1375,7 +1389,10 @@ fn first_name((device, incarnation): LogId) -> LogHead {
 /// See [`Logs::before_early`].
 fn before_early(early: &BTreeMap<Hash32, Entry>, name: LogHead) -> impl Iterator<Item = LogHead> {
     let last = early.get(&name.hash).filter(|last| last.at == name.entry);
-    let entries = std::iter::successors(last, |entry| early.get(&entry.prev_hash));
+    let entries = std::iter::successors(last, move |entry| {
+        let before = early.get(&entry.prev_hash);
+        before.filter(|before| before.at.log() == name.entry.log())
+    });
     entries.map(name_of_previous)
 }
 

@@ -359,6 +359,11 @@ fn random_story(choices: &[Choice]) -> Story {
             .filter(|step| !is_own(step))
             .map(|(step, _)| *step)
             .collect();
+        // The hash of an entry of another log, as the one before it.
+        let prev = match choice.mistake {
+            8 => pick(&others, choice.any).or(prev),
+            _ => prev,
+        };
         // Half of the names are among the newest entries, as devices write them. The names of
         // versions and pins come from all entries, and `deps` do not have to name those.
         let newest = &others[others.len().saturating_sub(3)..];
@@ -4409,21 +4414,24 @@ proptest! {
         });
         for own in [A.0, B.0, X.0] {
             let mut state = FolderState::new(own, BTreeSet::new(), []);
-            let mut applied = BTreeSet::new();
+            let mut ever = BTreeSet::new();
             for input in &before {
-                applied.extend(give(&mut state, input.clone()).applied);
+                ever.extend(give(&mut state, input.clone()).applied);
             }
-            let mut state = FolderState::new(own, applied.clone(), []);
-            for (no, input) in after.iter().enumerate() {
-                give(&mut state, input.clone());
-                let vouch = reference::to_vouch_after(&applied, &after[..=no], own);
-                prop_assert_eq!(state.to_vouch(), vouch, "{}", no);
+            // The caller keeps only the ends of the branches.
+            for applied in [state.applied().clone(), ever] {
+                let mut state = FolderState::new(own, applied.clone(), []);
+                for (no, input) in after.iter().enumerate() {
+                    give(&mut state, input.clone());
+                    let vouch = reference::to_vouch_after(&applied, &after[..=no], own);
+                    prop_assert_eq!(state.to_vouch(), vouch, "{}", no);
+                }
+                let left = state.to_vouch();
+                let new = (own, 9);
+                let named = state.deps_for(new);
+                prop_assert!(left.iter().all(|name| named.contains(name)));
+                prop_assert_eq!(vouch(&mut state, new), u8::from(!left.is_empty()));
             }
-            let left = state.to_vouch();
-            let new = (own, 9);
-            let named = state.deps_for(new);
-            prop_assert!(left.iter().all(|name| named.contains(name)));
-            prop_assert_eq!(vouch(&mut state, new), u8::from(!left.is_empty()));
         }
     }
 }
@@ -4942,25 +4950,38 @@ fn vouching_is_not_repeated() {
 }
 
 /// B has applied X:1 to X:3, X was removed, and some of these entries are lost. B vouches once for the
-/// last ones that are here, whether they wait for a lost one or not.
+/// last ones that are here, whether they wait for a lost one or not. If B has kept only the end, X:3,
+/// it does not know of those before a lost one.
 #[test]
 fn lost_entries_need_one_vouching() {
     let (story, [a1, x1, x2, x3], removal) = removed_in_the_middle();
     let mut story = story.without(removal);
     let complete = story.clone();
     story.cut_device(X.0, &[]);
-    let applied = heads(&story, &[a1, x1, x2, x3]);
-    for (lost, last) in [
-        (&[x1][..], &[x3][..]),
-        (&[x2], &[x1, x3]),
-        (&[x3], &[x2]),
-        (&[x1, x2], &[x3]),
-        (&[x2, x3], &[x1]),
-        (&[x1, x2, x3], &[]),
+    let all = heads(&story, &[a1, x1, x2, x3]);
+    let ends = state_of(&complete).applied().clone();
+    assert_eq!(ends, heads(&story, &[a1, x3]));
+    for (applied, lost, last) in [
+        (&all, &[x1][..], &[x3][..]),
+        (&all, &[x2], &[x1, x3]),
+        (&all, &[x3], &[x2]),
+        (&all, &[x1, x2], &[x3]),
+        (&all, &[x2, x3], &[x1]),
+        (&all, &[x1, x2, x3], &[]),
+        (&ends, &[x1], &[x3]),
+        (&ends, &[x2], &[x3]),
+        (&ends, &[x3], &[]),
+        (&ends, &[x1, x2], &[x3]),
+        (&ends, &[x2, x3], &[]),
+        (&ends, &[x1, x2, x3], &[]),
     ] {
         let mut story = story.clone();
         lost.iter().for_each(|step| story.lose(*step));
-        for order in orders(&story.build()) {
+        for mut order in orders(&story.build()) {
+            if *applied == ends {
+                // The program knows the removal when it starts. Otherwise X:1 could act before it.
+                order.sort_by_key(|input| matches!(input, Input::Entry(_)));
+            }
             let mut state = FolderState::new(B.0, applied.clone(), []);
             for input in order {
                 give(&mut state, input);
@@ -5005,6 +5026,67 @@ fn vouching_covers_the_waiting_entries_before() {
         assert_eq!(state.to_vouch(), applied);
         assert_eq!(vouch(&mut state, B), 1);
         assert_eq!(state.missing(), [head(&story, x1)]);
+    }
+}
+
+/// Y:1 is lost, so Y:2 and Y:3 wait. X:4 names Y:3 as the one before it, but a branch does not leave its
+/// log. So C vouches for X:4 and not for the entries of Y.
+#[test]
+fn vouching_does_not_leave_the_log() {
+    let mut story = Story::default();
+    let y1 = story.write(Y, None, &[], file(F));
+    let y2 = story.write(Y, Some(y1), &[], file(G));
+    let y3 = story.write(Y, Some(y2), &[], vec![]);
+    let x4 = story.write(X, Some(y3), &[], vec![]);
+    let c1 = story.write(C, None, &[x4], vec![]);
+    let [without_x, without_y] = [X, Y].map(|log| story.cut_device(log.0, &[]));
+    for last in [y2, y3] {
+        let applied = heads(&story, &[last]);
+        for order in orders(&[y2, y3, x4, c1, without_x, without_y]) {
+            let mut state = FolderState::new(B.0, applied.clone(), []);
+            for step in order {
+                give(&mut state, input(&story, step));
+            }
+            assert_eq!(state.to_vouch(), applied);
+            give(&mut state, input(&story, y1));
+            assert_eq!(state.to_vouch(), applied);
+            assert_eq!(vouch(&mut state, B), 1);
+            assert!(node(&state, G).shown);
+        }
+    }
+}
+
+/// B has applied X:1 and X:2. After the program was started again, one of them is here but cannot be
+/// read. B still vouches for them, so they act as soon as it can.
+#[test]
+fn unreadable_entries_are_vouched_for() {
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], file(F));
+    let x2 = story.write(X, Some(x1), &[], file(G));
+    let applied = state_of(&story).applied().clone();
+    assert_eq!(applied, heads(&story, &[x2]));
+    let removal = story.cut_device(X.0, &[]);
+    for content in [Content::Locked, Content::Damaged, Content::NewerFormat] {
+        for unreadable in [x1, x2] {
+            for order in orders(&[x1, x2, removal]) {
+                let mut state = FolderState::new(B.0, applied.clone(), []);
+                for step in order {
+                    let mut input = input(&story, step);
+                    if let Input::Entry(entry) = &mut input
+                        && step == unreadable
+                    {
+                        entry.content = content.clone();
+                    }
+                    give(&mut state, input);
+                }
+                assert_eq!(state.to_vouch(), applied);
+                assert_eq!(vouch(&mut state, B), 1);
+                assert_eq!(state.node(G), None);
+                give(&mut state, input(&story, unreadable));
+                assert!(node(&state, G).shown);
+                assert_eq!(state.to_vouch(), BTreeSet::new());
+            }
+        }
     }
 }
 

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use wire::{Hash32, LogHead};
 
+use crate::input::LogId;
 use crate::log::{Arrival, EntryNo, Logs};
 
 /// What the entries of all devices that were not removed say about those of removed ones.
@@ -14,9 +15,9 @@ pub(crate) struct Vouched {
     entries: BTreeSet<EntryNo>,
     /// The names of entries that are not accepted.
     missing: BTreeSet<LogHead>,
-    /// The hashes of the entries before these, as far as they are known. Some of them may be accepted
-    /// now.
-    before_missing: BTreeSet<Hash32>,
+    /// The logs and the hashes of the entries before these, as far as they are known. Some of them may
+    /// be accepted now. An entry in a wrong place can give the hash of another log for one of its own.
+    before_missing: BTreeSet<(LogId, Hash32)>,
 }
 
 impl Vouched {
@@ -54,7 +55,7 @@ impl Vouched {
     fn add_before(&mut self, before: impl Iterator<Item = LogHead>) {
         for name in before {
             // Then the entries before it are here too.
-            if !self.before_missing.insert(name.hash) {
+            if !self.before_missing.insert((name.entry.log(), name.hash)) {
                 break;
             }
         }
@@ -63,7 +64,8 @@ impl Vouched {
     /// Whether somebody vouches for this entry, which is not accepted. One of those after it can still
     /// turn out to be in a wrong place. Then this one may be left when it is accepted.
     pub(crate) fn contains_missing(&self, name: &LogHead) -> bool {
-        self.missing.contains(name) || self.before_missing.contains(&name.hash)
+        let before = (name.entry.log(), name.hash);
+        self.missing.contains(name) || self.before_missing.contains(&before)
     }
 
     /// Whether this name was missing. Has to be called when its entry is accepted.

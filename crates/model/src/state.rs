@@ -328,6 +328,10 @@ impl FolderState {
     /// If this device has to [vouch](Self::to_vouch) for entries, they are here too, before all others.
     /// Once an entry names them, they are not here any more, even if they still do not act. No other
     /// entry is here that does not act, because this device would vouch for it.
+    ///
+    /// It is best to vouch with separate entries that have no operations. As long as an end that a
+    /// removal names has not arrived, an entry that vouches for others of the removed device can have to
+    /// wait for them, and its own operations would wait too.
     pub fn deps_for(&self, log: LogId) -> Vec<LogHead> {
         let vouch = self.logs.to_vouch(self.own, self.applied.ends());
         self.logs.deps_for(log, vouch)
@@ -744,7 +748,7 @@ mod tests {
     use wire::{EntryBody, EpochId, Mtime, decode_body, encode_body};
 
     use super::*;
-    use crate::input::Content;
+    use crate::input::{Content, End};
 
     const FILE: u8 = 1;
 
@@ -996,6 +1000,60 @@ mod tests {
             assert_eq!(tips.into_values().collect::<Vec<_>>(), [u64::from(seq)]);
             // The length of the branch has 11 bits.
             assert!(state.logs.steps.get() <= 3 * 11, "{seq}");
+        }
+    }
+
+    /// The first entry of a branch waits forever. Then thousands of entries count, one after another:
+    /// somebody vouches for them, or a removal names them. The first one is not searched one entry at a
+    /// time for each of them.
+    #[test]
+    fn waiting_branch_is_searched_in_large_steps() {
+        const LEN: usize = 1000;
+        for (is_fork, is_vouched) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut history = History::default();
+            let lost = history.write(0, None, &[], vec![]);
+            let first = history.write(1, None, &[lost], vec![]);
+            let mut named = vec![first];
+            for _ in 1..LEN {
+                named.push(history.write(1, named.last().copied(), &[], vec![]));
+            }
+            if is_fork {
+                // Many branches at the end of the long one.
+                let end = named.last().copied();
+                named = (0..LEN)
+                    .map(|_| history.write(1, end, &[], vec![]))
+                    .collect();
+            }
+            let vouching = history.0.len();
+            let ends = named.iter().map(|no| End {
+                seq: history.0[*no].at.seq,
+                hash: history.0[*no].hash,
+            });
+            let ends = ends.filter(|_| !is_vouched).collect();
+            let removal = Cut::Device {
+                device: history.0[first].at.device,
+                logs: [(1, ends)].into(),
+            };
+            if is_vouched {
+                let mut last = None;
+                for no in named {
+                    last = Some(history.write(2, last, &[no], vec![]));
+                }
+            }
+            let mut state = FolderState::new(DeviceId([1; 32]), BTreeSet::new(), [removal]);
+            state.insert(history.0[1..vouching].iter().cloned());
+            let changed = state.insert(history.0[vouching..].iter().cloned());
+            // Nothing waits for entries of a closed log, so those that vouch act at once.
+            let acting = changed.applied.len();
+            assert_eq!(acting, if is_vouched { LEN } else { 0 });
+            // The length of the branch has 10 bits.
+            let steps = state.logs.steps.get();
+            assert!(
+                steps <= 3 * 10 * LEN,
+                "{is_fork}, {is_vouched}: {steps} steps"
+            );
+            let changed = state.insert([history.0[lost].clone()]);
+            assert_eq!(changed.applied.len(), history.0.len() - acting);
         }
     }
 
