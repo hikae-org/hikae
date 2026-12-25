@@ -749,9 +749,14 @@ fn print_op(op: &Op) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use wire::{DeviceId, NodeId, NodeKind, Op};
+
     use super::{Broken, broken_promises};
     use crate::deliver::everything_received;
-    use crate::generate::{Knobs, Look, generate};
+    use crate::generate::{Event, Knobs, Look, Run, generate};
+    use crate::story::{Story, node_id, settle};
 
     /// A shorter history has to keep the promises of the first one. So these must not be too strict
     /// for what [`generate`] makes.
@@ -781,6 +786,37 @@ mod tests {
                 lost: lost.collect(),
             }
         });
+    }
+
+    /// An author settles its own entries without asking the user, but only those that it remembers. If
+    /// it has lost one, it does not know that one any more, even if others give it back.
+    #[test]
+    fn author_does_not_settle_what_it_has_lost() {
+        let id = DeviceId([1; 32]);
+        let rename = Op::Move {
+            node: node_id(1, NodeKind::File),
+            parent: NodeId::ROOT,
+            name: "a".to_owned(),
+        };
+        let mut story = Story::default();
+        let first = story.write((id, 1), None, &[], vec![]);
+        let second = story.write((id, 1), Some(first), &[], vec![rename.clone()]);
+        let again = story.write((id, 2), None, &[], vec![rename, settle(second, 1)]);
+        let settles_wrongly = |lost: &[Event]| {
+            let mut events = vec![Event::Got(first), Event::Got(second)];
+            events.extend(lost);
+            events.push(Event::Got(again));
+            let run = Run {
+                story: story.clone(),
+                events: events.into_iter().map(|event| (id, event)).collect(),
+                stolen: BTreeSet::new(),
+                wanted: BTreeMap::new(),
+            };
+            broken_promises(&run, &everything_received).contains(&Broken::Settles(again))
+        };
+        let lost = [Event::Lost(first), Event::Lost(second), Event::Got(second)];
+        assert!(!settles_wrongly(&lost[..1]));
+        assert!(settles_wrongly(&lost));
     }
 
     fn keep_promises(count: u64, look: Look<'_>) {
