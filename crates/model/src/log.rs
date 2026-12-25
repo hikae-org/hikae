@@ -1039,16 +1039,21 @@ impl Logs {
         false
     }
 
-    pub(crate) fn can_continue(&self, id: LogId) -> bool {
+    /// `applied` are the ends of the branches that this device has applied.
+    pub(crate) fn can_continue(&self, id: LogId, applied: &BTreeSet<LogHead>) -> bool {
         let is_stopped = |log| !self.stops(id, log).is_empty();
+        let ends = applied.range(first_name(id)..);
+        let mut ends = ends.take_while(|name| name.entry.log() == id);
         self.cuts.end(id) == LogEnd::Open
             && !self.has_fork(id)
             && !self.logs.get(&id).is_some_and(is_stopped)
+            && ends.all(|name| self.named(name).is_some())
     }
 
-    /// Entries that others or cuts name, but that have not arrived. What an entry names that does
-    /// not count is left out: a thief can make up names.
-    pub(crate) fn missing(&self) -> Vec<LogHead> {
+    /// Entries that others or cuts name, or that this device has applied, but that are not here.
+    /// `applied` are the ends of the branches that it has applied. What an entry names that does not
+    /// count is left out: a thief can make up names.
+    pub(crate) fn missing(&self, applied: &BTreeSet<LogHead>) -> Vec<LogHead> {
         let names = self.waiting.iter().filter(|(_, by)| self.counts(*by));
         let mut names: BTreeSet<LogHead> = names.map(|(name, _)| *name).collect();
         for entry in self.early.values() {
@@ -1058,7 +1063,11 @@ impl Logs {
             }
         }
         let mut passed = BTreeSet::new();
-        for name in self.cuts.missing().chain(self.vouched.missing()) {
+        let lost = applied
+            .iter()
+            .filter(|name| !self.numbers.contains_key(&name.hash));
+        let named = self.cuts.missing().chain(self.vouched.missing());
+        for name in named.chain(lost.copied()) {
             names.extend(self.first_missing(name, &mut passed));
         }
         // A hash belongs to one entry. If that one is here, there is no other one to ask for.

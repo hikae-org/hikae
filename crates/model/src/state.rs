@@ -68,6 +68,9 @@ impl FolderState {
     /// [applied](Self::applied) before the program was started again. Neither changes the
     /// [snapshot](Self::snapshot).
     ///
+    /// Pass all entries that this device has kept before looking at [`missing`](Self::missing) and
+    /// [`can_continue`](Self::can_continue). Until then, all of `applied` are missing.
+    ///
     /// `cuts` are all cuts that this device knows, in any order. If one of them came after the
     /// entries, some entries that it had stopped would act until then. The device would take them for
     /// applied and [vouch](Self::to_vouch) for them, also for those of a thief.
@@ -148,7 +151,7 @@ impl FolderState {
     /// Entries for which a device vouches already are left out, this one or another that was not
     /// removed. If they still do not act, they wait for others, and to vouch for them again would
     /// change nothing. If all of these devices are removed, the entries are here again. An entry that
-    /// this device has lost is not here until it arrives again.
+    /// this device has lost is not here until it arrives again. [`missing`](Self::missing) asks for it.
     ///
     /// To vouch for them, the caller writes entries with [`deps_for`](Self::deps_for) until this is
     /// empty. Only then it changes files on the disk. It can wait with this while
@@ -309,14 +312,22 @@ impl FolderState {
     /// The ends of all cuts are here too, and the entries of removed devices that somebody vouches for.
     /// What an entry names that does not count is left out, because a thief can make up names.
     ///
-    /// If such an end or an entry that somebody vouches for is here, but not accepted, the one that is
-    /// missing before it is here instead. A name with the hash of a [rejected](Self::rejected) entry is
-    /// left out: that entry has arrived, and there is no other one with its hash.
+    /// So are the ends of all branches that this device has [applied](Self::applied) and lost since, also
+    /// those of its own logs. Nothing takes them from the list before they arrive: neither the end of a
+    /// closed log nor the removal of the device nor a `Settle`. Such an entry can still act for others,
+    /// or this device has to [vouch](Self::to_vouch) for it once it is here.
+    ///
+    /// An entry that the caller has erased on purpose, for example because a checkpoint covers it, must
+    /// not be in the `applied` of [`new`](Self::new). It would be asked for without an end.
+    ///
+    /// If one of all these entries is here, but not accepted, the one that is missing before it is here
+    /// instead. A name with the hash of a [rejected](Self::rejected) entry is left out: that entry has
+    /// arrived, and there is no other one with its hash.
     ///
     /// Entries that are named only in `base`, `Pin` or `Unpin` are left out. Such a name is only a
     /// hash, so nobody knows the log and the number.
     pub fn missing(&self) -> Vec<LogHead> {
-        self.logs.missing()
+        self.logs.missing(self.applied.ends())
     }
 
     /// The `deps` for the next entry of this log: the end of every branch of other logs that
@@ -340,11 +351,18 @@ impl FolderState {
     /// `false` if the log has a fork or has stopped, and if there is a cut of it, even when its ends
     /// have not arrived. Then its device has to begin a new log.
     ///
-    /// This looks only at entries that are here. After this device was restored from a copy, others
-    /// can have more entries of its log, and the next one would make a fork. So before writing, the
-    /// caller also has to check that [`missing`](Self::missing) names no entry of this log.
+    /// Also `false` as long as an entry of this log is not accepted that this device has
+    /// [applied](Self::applied) before. It was lost, and the next entry would make a fork.
+    /// [`missing`](Self::missing) asks for it, or for one before it. Once all of them are accepted, the
+    /// log can go on, unless something else is in the way. The device does not have to wait for that, it
+    /// can begin a new log.
+    ///
+    /// This cannot know about entries that only others have. After this device was restored from a copy,
+    /// others can have more entries of its log than `applied` names, and the next one would make a fork.
+    /// So before writing, the caller also has to check that [`missing`](Self::missing) names no entry of
+    /// this log.
     pub fn can_continue(&self, log: LogId) -> bool {
-        self.logs.can_continue(log)
+        self.logs.can_continue(log, self.applied.ends())
     }
 
     /// The accepted entries that an entry covers: the entry itself, those before it on its branch,
