@@ -410,11 +410,7 @@ impl History {
         for end in members(ends) {
             let entry = &self.entries[end];
             assert_eq!(entry.at.device, device);
-            let end = End {
-                seq: entry.at.seq,
-                hash: entry.hash,
-            };
-            list.entry(entry.at.log()).or_default().insert(end);
+            list.insert(entry.head());
         }
         let about = (0..self.logs.len()).filter(|log| self.logs[*log].0 == device);
         SmallCut {

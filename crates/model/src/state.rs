@@ -783,7 +783,7 @@ mod tests {
     use wire::{EntryBody, EpochId, Mtime, decode_body, encode_body};
 
     use super::*;
-    use crate::input::{Content, End};
+    use crate::input::Content;
 
     const FILE: u8 = 1;
 
@@ -1059,15 +1059,10 @@ mod tests {
                     .collect();
             }
             let vouching = history.0.len();
-            let ends = named.iter().map(|no| End {
-                seq: history.0[*no].at.seq,
-                hash: history.0[*no].hash,
-            });
-            let ends = ends.filter(|_| !is_vouched).collect();
-            let log = history.0[first].at.log();
+            let ends = named.iter().map(|no| history.0[*no].head());
             let removal = Cut::Device {
-                device: log.0,
-                list: [(log, ends)].into(),
+                device: history.0[first].at.device,
+                list: ends.filter(|_| !is_vouched).collect(),
             };
             if is_vouched {
                 let mut last = None;

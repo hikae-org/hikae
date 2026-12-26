@@ -11,7 +11,7 @@ use hikae_sim::compare::{
 };
 use hikae_sim::generate::{Knobs, Run, generate};
 use hikae_sim::shrink::as_code;
-use model::input::{Content, Cut, End as LastEntry, Entry, Input, LastEntries, LogId};
+use model::input::{Content, Cut, Entry, Input, LastEntries, LogId};
 use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use model::{Changed, FolderState};
 use wire::{DeviceId, Hash32, LogHead, NodeId, Op, VersionId};
@@ -357,28 +357,28 @@ fn let_removed_vouch(inputs: &mut [Input]) {
     let named: Vec<&LogHead> = named.filter(|name| heads.contains(name)).collect();
     for (device, list) in removals(inputs) {
         for name in named.iter().filter(|name| name.entry.device == device) {
-            list.entry(name.entry.log()).or_default().insert(LastEntry {
-                seq: name.entry.seq,
-                hash: name.hash,
-            });
+            list.insert(**name);
         }
     }
 }
 
 fn keep_smallest_removal(inputs: &mut [Input]) {
-    let number = |ends: Option<&BTreeSet<LastEntry>>| {
-        let ends = ends.into_iter().flatten();
-        ends.map(|end| end.seq).max().unwrap_or(0)
+    let of_log = |list: &LastEntries, log: LogId| -> LastEntries {
+        let ends = list.iter().filter(|end| end.entry.log() == log);
+        ends.copied().collect()
     };
+    let number = |ends: &LastEntries| ends.iter().map(|end| end.entry.seq).max().unwrap_or(0);
     let mut smallest: BTreeMap<DeviceId, LastEntries> = BTreeMap::new();
     for (device, list) in removals(inputs) {
         let kept = smallest.entry(device).or_insert_with(|| list.clone());
-        kept.retain(|log, ends| {
-            if number(list.get(log)) < number(Some(ends)) {
-                *ends = list.get(log).cloned().unwrap_or_default();
+        let logs: BTreeSet<LogId> = kept.iter().map(|end| end.entry.log()).collect();
+        for log in logs {
+            let (old, new) = (of_log(kept, log), of_log(list, log));
+            if number(&new) < number(&old) {
+                kept.retain(|end| end.entry.log() != log);
+                kept.extend(new);
             }
-            !ends.is_empty()
-        });
+        }
     }
     for (device, list) in removals(inputs) {
         list.clone_from(&smallest[&device]);
@@ -388,20 +388,17 @@ fn keep_smallest_removal(inputs: &mut [Input]) {
 fn take_ends_by_number(inputs: &mut [Input]) {
     let entries: Vec<Entry> = inputs.iter().filter_map(entry_of).cloned().collect();
     for (device, list) in removals(inputs) {
-        for (log, ends) in list.iter_mut().filter(|(log, _)| log.0 == device) {
-            let of_log = |entry: &&Entry| entry.at.log() == *log;
-            for end in ends.clone() {
-                if entries.iter().any(|entry| entry.hash == end.hash) {
-                    continue;
-                }
-                let before = entries.iter().filter(of_log);
-                let before = before.filter(|entry| entry.at.seq < end.seq);
-                let last = before.max_by_key(|entry| entry.at.seq);
-                ends.extend(last.map(|entry| LastEntry {
-                    seq: entry.at.seq,
-                    hash: entry.hash,
-                }));
+        for end in list.clone() {
+            let is_known = entries.iter().any(|entry| entry.hash == end.hash);
+            if is_known || end.entry.device != device {
+                continue;
             }
+            let of_log = entries
+                .iter()
+                .filter(|entry| entry.at.log() == end.entry.log());
+            let before = of_log.filter(|entry| entry.at.seq < end.entry.seq);
+            let last = before.max_by_key(|entry| entry.at.seq);
+            list.extend(last.map(Entry::head));
         }
     }
 }

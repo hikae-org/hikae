@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use model::FolderState;
-use model::input::{Content, Cut, End, Entry, LastEntries, LogId};
+use model::input::{Content, Cut, Entry, LastEntries, LogId};
 use model::snapshot::Notice;
 use wire::{
     DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, Op, VersionId,
@@ -73,13 +73,9 @@ fn new_file(no: u32) -> [Op; 2] {
 
 /// The removal keeps one log of the thief up to this entry.
 fn removal_at(last: &Entry) -> Cut {
-    let end = End {
-        seq: last.at.seq,
-        hash: last.hash,
-    };
     Cut::Device {
         device: last.at.device,
-        list: LastEntries::from([(last.at.log(), BTreeSet::from([end]))]),
+        list: LastEntries::from([last.head()]),
     }
 }
 

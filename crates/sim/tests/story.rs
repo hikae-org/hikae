@@ -89,14 +89,6 @@ fn body(entry: &Entry) -> &EntryBody {
     }
 }
 
-fn end(story: &Story, step: StepNo) -> End {
-    let entry = entry(story, step);
-    End {
-        seq: entry.at.seq,
-        hash: entry.hash,
-    }
-}
-
 fn other(hash: Hash32, op: u16) -> VersionId {
     VersionId::OtherEntry { hash, op }
 }
@@ -276,10 +268,7 @@ fn removed_step_leaves_no_references() {
         cut(&shorter, removal),
         Cut::Device {
             device: A.0,
-            list: LastEntries::from([
-                (A, BTreeSet::from([end(&shorter, a3)])),
-                (B, BTreeSet::from([end(&shorter, b2)])),
-            ]),
+            list: LastEntries::from([a3, b2].map(|step| entry(&shorter, step).head())),
         }
     );
 
@@ -329,10 +318,7 @@ fn lost_step_keeps_its_references() {
         cut(&story, removal),
         Cut::Device {
             device: A.0,
-            list: LastEntries::from([
-                (A, BTreeSet::from([named])),
-                (B, BTreeSet::from([end(&story, b1)])),
-            ]),
+            list: LastEntries::from([lost.head(), entry(&story, b1).head()]),
         }
     );
 }
@@ -448,13 +434,13 @@ fn removal_names_every_branch() {
     let two = story.write(X, Some(x1), &[], vec![]);
     story.write(X_NEW, None, &[], vec![]);
     let removal = story.cut_device(X.0, &[one, two]);
-    let ends = BTreeSet::from([end(&story, one), end(&story, two)]);
+    let ends = LastEntries::from([one, two].map(|step| entry(&story, step).head()));
     assert_eq!(ends.len(), 2);
     assert_eq!(
         cut(&story, removal),
         Cut::Device {
             device: X.0,
-            list: LastEntries::from([(X, ends)]),
+            list: ends,
         }
     );
     let nothing = story.cut_device(X.0, &[]);
@@ -495,12 +481,11 @@ fn removal_lists_the_logs_of_all_devices() {
     story.write(B, Some(b1), &[], vec![]);
 
     let list = |steps: &[StepNo]| {
-        let mut list = LastEntries::new();
-        for step in steps {
-            let log = entry(&story, *step).at.log();
-            list.entry(log).or_default().insert(end(&story, *step));
+        let list = steps.iter().map(|step| entry(&story, *step).head());
+        Cut::Device {
+            device: X.0,
+            list: list.collect(),
         }
-        Cut::Device { device: X.0, list }
     };
     let everything = list(&[x1, one, two, b1, c1]);
     assert_eq!(cut(&story, removal), everything);
@@ -512,11 +497,13 @@ fn removal_lists_the_logs_of_all_devices() {
     let Cut::Device { list, .. } = cut(&shorter, removal) else {
         unreachable!()
     };
-    assert_eq!(list[&A], BTreeSet::from([end(&shorter, two)]));
+    let of_a = list.iter().filter(|name| name.entry.log() == A);
+    assert_eq!(of_a.collect::<Vec<_>>(), [&entry(&shorter, two).head()]);
     let Cut::Device { list, .. } = cut(&story.without(a1), seen_less) else {
         unreachable!()
     };
-    assert_eq!(list.keys().collect::<Vec<_>>(), [&X]);
+    let logs = list.iter().map(|name| name.entry.log());
+    assert_eq!(logs.collect::<Vec<_>>(), [X]);
 }
 
 /// An entry of another device in `at` is a slip of the pen.
@@ -559,20 +546,19 @@ fn cut_can_name_a_wrong_number() {
     let removal = story.cut_device(X.0, &[x1, x2]);
     story.misnumber(closing, x1, 7);
     story.misnumber(removal, x2, 8);
-    let hash = |step| end(&story, step).hash;
-    let wrong = |seq, step| End {
-        seq,
-        hash: hash(step),
-    };
+    let [first, mut second] = [x1, x2].map(|step| entry(&story, step).head());
     let closed = Cut::Log {
         log: X,
-        end: Some(wrong(7, x1)),
+        end: Some(End {
+            seq: 7,
+            hash: first.hash,
+        }),
     };
     assert_eq!(cut(&story, closing), closed);
-    let ends = BTreeSet::from([end(&story, x1), wrong(8, x2)]);
+    second.entry.seq = 8;
     let removed = Cut::Device {
         device: X.0,
-        list: LastEntries::from([(X, ends)]),
+        list: LastEntries::from([first, second]),
     };
     assert_eq!(cut(&story, removal), removed);
     assert!(catch_unwind(AssertUnwindSafe(|| story.misnumber(closing, x2, 1))).is_err());

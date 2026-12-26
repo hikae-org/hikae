@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Cut, Entry, Input};
+use model::input::{Content, Cut, Entry, Input, LogId};
 use wire::{DeviceId, EntryRef, Hash32, LogHead};
 
 use crate::generate::{Event, Look, Run, Seen, World};
@@ -37,6 +37,20 @@ impl Event {
         };
         Some(Arrival { step, form })
     }
+}
+
+/// The logs that a cut names, each with the entries that end it. None of them: a closed log ends before
+/// its first entry. A removal ends those logs of the device that it does not name in the same way, and
+/// they are not here.
+pub(crate) fn ends_by_log(cut: &Cut) -> BTreeMap<LogId, BTreeSet<LogHead>> {
+    let mut logs: BTreeMap<LogId, BTreeSet<LogHead>> = BTreeMap::new();
+    if let Cut::Log { log, .. } = cut {
+        logs.entry(*log).or_default();
+    }
+    for end in cut.ends() {
+        logs.entry(end.entry.log()).or_default().insert(end);
+    }
+    logs
 }
 
 /// Adds what is new for a device that already has `arrived`, or takes out what it loses. An entry is

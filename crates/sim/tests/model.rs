@@ -4917,7 +4917,7 @@ fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
             }
             Input::Cut(cut @ Cut::Device { device, .. }) => {
                 removed.insert(*device);
-                names.extend(cut.ends().values().flatten().map(|end| end.hash));
+                names.extend(cut.ends().iter().map(|end| end.hash));
             }
             Input::Cut(Cut::Log { end, .. }) => names.extend(end.map(|end| end.hash)),
         }

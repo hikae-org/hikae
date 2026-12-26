@@ -1,6 +1,6 @@
 //! What a device has received: log entries, and records that cut logs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crypto::VerifiedEntry;
 use wire::{DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead};
@@ -65,9 +65,10 @@ pub struct End {
     pub hash: Hash32,
 }
 
-/// Entries in the logs of all devices, one for each branch of a log. A log without any is the same as
-/// one that is not here.
-pub type LastEntries = BTreeMap<LogId, BTreeSet<End>>;
+/// The last entries of the logs of one folder, one for each branch of a log. The logs can belong to
+/// any device. A log without an entry is just not in the set, so two lists that say the same are
+/// equal. Whoever reads a `RemoveMember` leaves out its rows with the number 0.
+pub type LastEntries = BTreeSet<LogHead>;
 
 /// A record that says where logs end. Several of them can be about one log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +80,9 @@ pub enum Cut {
         /// of all devices in this folder. Those of `device` itself are the ends of its logs, and any
         /// other log of it ends before its first entry.
         ///
-        /// Two removals with different lists are two records, even if [`ends`](Cut::ends) are the
-        /// same: each list has to confirm a deletion alone, and they are never put together.
+        /// Two removals of one device with equal lists are one cut for this folder. If the lists
+        /// differ, they are two cuts, even if [`ends`](Cut::ends) are the same: each list has to
+        /// confirm a deletion alone, and they are never put together.
         list: LastEntries,
     },
     /// One log was closed. The device stays in the group, and its other logs go on.
@@ -92,15 +94,27 @@ pub enum Cut {
 }
 
 impl Cut {
-    /// Where this record says that logs end. For a removal, that is the part of its list about the
-    /// removed device. This is not enough to tell two removals apart.
+    /// The entries at which this record ends logs. For a removal, that is the part of its list about
+    /// the removed device. This is not enough to tell two removals apart. A log that ends before its
+    /// first entry is not here.
     pub fn ends(&self) -> LastEntries {
         match self {
             Self::Device { device, list } => {
-                let own = list.iter().filter(|((of, _), _)| of == device);
-                own.map(|(log, ends)| (*log, ends.clone())).collect()
+                let own = list.iter().filter(|head| head.entry.device == *device);
+                own.copied().collect()
             }
-            Self::Log { log, end } => LastEntries::from([(*log, end.iter().copied().collect())]),
+            Self::Log { log, end } => {
+                let (device, incarnation) = *log;
+                let head = |end: &End| LogHead {
+                    entry: EntryRef {
+                        device,
+                        incarnation,
+                        seq: end.seq,
+                    },
+                    hash: end.hash,
+                };
+                end.iter().map(head).collect()
+            }
         }
     }
 }

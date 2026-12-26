@@ -19,7 +19,7 @@ use model::snapshot::{LogEnd, LogView, Misplaced, Notice, OpId, Snapshot, Stop};
 use model::{Changed, FolderState};
 use wire::{DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead, NodeId, Op};
 
-use crate::deliver::{input_of, last_of, received};
+use crate::deliver::{ends_by_log, input_of, last_of, received};
 use crate::generate::{Event, Run, Seen};
 use crate::oracle::{Known, imposed, lost_versions};
 use crate::reference;
@@ -564,7 +564,7 @@ impl Step<'_> {
     fn logs(&self) -> BTreeSet<LogId> {
         let logs = self.received.iter().flat_map(|input| match input {
             Input::Entry(entry) => vec![entry.at.log()],
-            Input::Cut(cut) => cut.ends().into_keys().collect(),
+            Input::Cut(cut) => ends_by_log(cut).into_keys().collect(),
         });
         logs.collect()
     }

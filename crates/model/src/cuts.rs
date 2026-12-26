@@ -50,12 +50,11 @@ impl Cuts {
         match cut {
             Cut::Device { device, list } => {
                 // Nothing looks at the logs of other devices yet.
-                let own = list.into_iter().filter(|((of, _), _)| *of == device);
-                // Without ends, it is the same as a log that is not named.
-                let own = own.filter(|(_, ends)| !ends.is_empty());
-                let logs: BTreeMap<u64, BTreeSet<End>> = own
-                    .map(|((_, incarnation), ends)| (incarnation, ends))
-                    .collect();
+                let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
+                for name in list.iter().filter(|name| name.entry.device == device) {
+                    let ends = logs.entry(name.entry.incarnation).or_default();
+                    ends.insert(end(name));
+                }
                 let known = self.removals.entry(device).or_default();
                 let is_same = |old: &BTreeMap<u64, LogCut>| {
                     let old = old.iter().map(|(log, cut)| (log, &cut.ends));

@@ -226,16 +226,8 @@ impl<'a> Known<'a> {
         let removals = self.removals.iter();
         let of_author = removals.filter(|(device, _)| *device == at.device);
         of_author.map(|(_, logs)| {
-            let ends = logs.get(&at.log()).into_iter().flatten();
-            ends.map(|end| {
-                let entry = EntryRef {
-                    seq: end.seq,
-                    ..*at
-                };
-                let hash = end.hash;
-                (end.seq, self.named(&LogHead { entry, hash }))
-            })
-            .collect()
+            let ends = logs.iter().filter(|end| end.entry.log() == at.log());
+            ends.map(|end| (end.entry.seq, self.named(end))).collect()
         })
     }
 
@@ -358,9 +350,7 @@ impl<'a> Known<'a> {
             },
             hash: end.hash,
         };
-        for (log, ends) in self.removals.iter().flat_map(|(_, logs)| logs) {
-            wanted.extend(ends.iter().map(|end| name(*log, end)));
-        }
+        wanted.extend(self.removals.iter().flat_map(|(_, ends)| ends));
         for (log, end) in &self.closings {
             wanted.extend(end.iter().map(|end| name(*log, end)));
         }

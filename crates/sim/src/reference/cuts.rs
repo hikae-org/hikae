@@ -37,8 +37,8 @@ impl<'a> Cuts<'a> {
     pub(crate) fn removals(&self, log: LogId) -> Vec<Ends> {
         let removals = self.all.iter().filter_map(|cut| match cut {
             Cut::Device { device, list } if *device == log.0 => {
-                let ends = list.get(&log).into_iter().flatten();
-                Some(ends.map(|end| name(log, end)).collect())
+                let ends = list.iter().filter(|end| end.entry.log() == log);
+                Some(ends.copied().collect())
             }
             _ => None,
         });
@@ -80,7 +80,8 @@ impl<'a> Cuts<'a> {
         for cut in &self.all {
             match cut {
                 Cut::Device { device, list } => {
-                    logs.extend(list.keys().filter(|log| log.0 == *device));
+                    let named = list.iter().map(|end| end.entry.log());
+                    logs.extend(named.filter(|log| log.0 == *device));
                 }
                 Cut::Log { log, .. } => {
                     logs.insert(*log);

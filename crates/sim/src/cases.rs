@@ -5,10 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Cut, End, Entry, Input, LogId};
+use model::input::{Content, Cut, Entry, Input, LastEntries, LogId};
 use wire::{DeviceId, Hash32, LogHead, Manifest, NodeId, NodeKind, Op, VersionId};
 
-use crate::deliver::{Arrival, Form, arrive, everything_received, held, input_of, sees, steps};
+use crate::deliver::{
+    Arrival, Form, arrive, ends_by_log, everything_received, held, input_of, sees, steps,
+};
 use crate::generate::{Event, Look, Run};
 use crate::oracle::{Known, is_change};
 use crate::story::StepNo;
@@ -609,7 +611,7 @@ impl<'a> Replay<'a> {
         let by_thief = self.run.stolen.contains(&self.authors[&step]);
         match self.inputs[&step].clone() {
             Input::Cut(cut @ Cut::Device { .. }) => {
-                let logs = cut.ends();
+                let logs = ends_by_log(&cut);
                 self.cases.insert(Case::Removal);
                 self.add_if(
                     Case::RemovalOfTwoBranches,
@@ -627,7 +629,7 @@ impl<'a> Replay<'a> {
                     let mut ends = logs.values().flatten();
                     let has_wrong_number = ends.any(|end| {
                         let named = self.find_entry(end.hash).and_then(|end| self.entry(end));
-                        named.is_some_and(|named| named.at.seq < end.seq)
+                        named.is_some_and(|named| named.at.seq < end.entry.seq)
                     });
                     self.add_if(Case::EndWithWrongNumber, has_wrong_number);
                     self.add_if(Case::RemovalOfEverything, logs.is_empty());
@@ -663,7 +665,7 @@ impl<'a> Replay<'a> {
                     {
                         self.cases.insert(Case::SeveralRemovals);
                     }
-                    for (log, named) in cut.ends() {
+                    for (log, named) in ends_by_log(cut) {
                         ends.entry(log).or_default().insert(named);
                     }
                 }
@@ -1047,7 +1049,7 @@ impl<'a> Replay<'a> {
         removals: &BTreeSet<DeviceId>,
     ) {
         if let Input::Cut(cut @ Cut::Device { .. }) = &self.inputs[&step] {
-            let logs = cut.ends();
+            let logs = ends_by_log(cut);
             let ends = logs.values().flatten();
             let mut ends = ends.filter_map(|end| self.find_entry(end.hash));
             let is_hidden = ends
@@ -1656,13 +1658,13 @@ impl Replay<'_> {
                 if let Input::Cut(Cut::Device { device, list }) = &self.inputs[cut]
                     && *device == at.device
                 {
-                    let ends = list.get(&at.log()).into_iter().flatten();
+                    let ends = list.iter().filter(|end| end.entry.log() == at.log());
                     let ends = ends.map(|end| {
                         let entry = self.find_entry(end.hash);
                         let fits = entry.is_some_and(|step| {
-                            self.entry(step).is_some_and(|e| e.at.seq == end.seq)
+                            self.entry(step).is_some_and(|e| e.at.seq == end.entry.seq)
                         });
-                        (end.seq, fits && !entry.is_some_and(is_missing))
+                        (end.entry.seq, fits && !entry.is_some_and(is_missing))
                     });
                     named.push(ends.collect::<Vec<(u64, bool)>>());
                 }
@@ -1716,10 +1718,10 @@ fn base(op: &Op) -> &[VersionId] {
     }
 }
 
-fn ends(cut: &Input) -> Vec<End> {
+fn ends(cut: &Input) -> LastEntries {
     match cut {
-        Input::Cut(cut) => cut.ends().into_values().flatten().collect(),
-        Input::Entry(_) => vec![],
+        Input::Cut(cut) => cut.ends(),
+        Input::Entry(_) => LastEntries::new(),
     }
 }
 

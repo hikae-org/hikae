@@ -380,8 +380,9 @@ impl Logs {
     pub(crate) fn cut(&mut self, cut: Cut, arrival: &mut Arrival) {
         let (removed, named): (_, Vec<LogId>) = match &cut {
             Cut::Device { device, list } => {
-                let logs = list.keys().filter(|(of, _)| of == device);
-                (Some(*device), logs.copied().collect())
+                let logs = list.iter().map(|name| name.entry.log());
+                let own: BTreeSet<LogId> = logs.filter(|(of, _)| of == device).collect();
+                (Some(*device), own.into_iter().collect())
             }
             Cut::Log { log, .. } => (None, vec![*log]),
         };

@@ -447,7 +447,13 @@ impl Story {
             Action::Write(entry) => Input::Entry(build_entry(step.0, entry, earlier)),
             Action::CutLog { log, at } => Input::Cut(Cut::Log {
                 log: *log,
-                end: at.map(|at| end_at(earlier, at)),
+                end: at.map(|at| {
+                    let name = name_at(earlier, at);
+                    End {
+                        seq: name.entry.seq,
+                        hash: name.hash,
+                    }
+                }),
             }),
             Action::CutDevice {
                 device,
@@ -461,9 +467,7 @@ impl Story {
                 let others = others.into_iter().map(|step| (step, None));
                 let mut list = LastEntries::new();
                 for at in at.iter().copied().chain(others) {
-                    list.entry(self.entry(at.0).log)
-                        .or_default()
-                        .insert(end_at(earlier, at));
+                    list.insert(name_at(earlier, at));
                 }
                 Input::Cut(Cut::Device {
                     device: *device,
@@ -772,12 +776,10 @@ fn built(inputs: &BTreeMap<StepNo, Input>, step: StepNo) -> &Entry {
     }
 }
 
-fn end_at(inputs: &BTreeMap<StepNo, Input>, (step, seq): Named) -> End {
-    let entry = built(inputs, step);
-    End {
-        seq: seq.unwrap_or(entry.at.seq),
-        hash: entry.hash,
-    }
+fn name_at(inputs: &BTreeMap<StepNo, Input>, (step, seq): Named) -> LogHead {
+    let mut name = built(inputs, step).head();
+    name.entry.seq = seq.unwrap_or(name.entry.seq);
+    name
 }
 
 #[cfg(test)]
