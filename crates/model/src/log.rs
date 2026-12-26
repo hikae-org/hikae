@@ -376,52 +376,66 @@ impl Logs {
         }
     }
 
-    /// Takes a cut. Then some entries may not count any more, and others may not have to wait.
-    pub(crate) fn cut(&mut self, cut: Cut, arrival: &mut Arrival) {
-        let (removed, named): (_, Vec<LogId>) = match &cut {
-            Cut::Device { device, list } => {
-                let logs = list.iter().map(|name| name.entry.log());
-                let own: BTreeSet<LogId> = logs.filter(|(of, _)| of == device).collect();
-                (Some(*device), own.into_iter().collect())
-            }
-            Cut::Log { log, .. } => (None, vec![*log]),
-        };
-        // A removal also closes logs that it does not name, even if none of their entries is here.
-        let mut open = match removed {
-            Some(device) => self.logs_waited_for(device),
-            None => named.iter().copied().collect(),
-        };
-        open.retain(|log| !self.is_closed(*log));
-        let is_first = removed.is_some_and(|device| !self.cuts.is_removed(device));
-        if !self.cuts.add(cut) {
-            return;
-        }
-        for log in named {
-            arrival.logs.insert(log);
-            self.log_mut(log);
-            for name in self.cuts.missing_ends(log) {
-                if let Some(no) = self.named(&name) {
-                    self.cover(name, no);
+    /// Takes cuts. Then some entries may not count any more, and others may not have to wait. This is
+    /// found out once all of them are here, so nothing acts only until the next one comes.
+    pub(crate) fn cut(&mut self, cuts: impl IntoIterator<Item = Cut>, arrival: &mut Arrival) {
+        // The logs that they may close.
+        let mut open = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        let mut is_first = false;
+        for cut in cuts {
+            let named: BTreeSet<LogId> = match &cut {
+                Cut::Device { device, list } => {
+                    let logs = list.iter().map(|name| name.entry.log());
+                    logs.filter(|(of, _)| of == device).collect()
                 }
+                Cut::Log { log, .. } => [*log].into(),
+            };
+            // A removal also closes logs that it does not name, even if none of their entries is here.
+            let mut closing = match &cut {
+                Cut::Device { device, .. } => self.logs_waited_for(*device),
+                Cut::Log { .. } => named.clone(),
+            };
+            closing.retain(|log| !self.is_closed(*log));
+            let device = match &cut {
+                Cut::Device { device, .. } => Some(*device),
+                Cut::Log { .. } => None,
+            };
+            is_first |= device.is_some_and(|device| !self.cuts.is_removed(device));
+            if !self.cuts.add(cut) {
+                continue;
             }
-        }
-        if let Some(device) = removed {
-            let logs = self.logs.range((device, 0)..=(device, u64::MAX));
-            arrival.cut.extend(logs.map(|(log, _)| *log));
-            arrival.logs.extend(&arrival.cut);
-            if is_first {
-                // Entries of all removed devices can stop to count, also those that do not act.
-                let logs = self.logs.keys();
-                let removed = logs.filter(|log| self.cuts.is_removed(log.0));
-                arrival.logs.extend(removed);
-                // It settles nothing any more either.
-                for no in self.acting_entries() {
-                    if self.entry(no).at.device == device {
-                        self.add_settled_logs(no, &mut arrival.logs);
+            open.extend(closing);
+            removed.extend(device);
+            for log in named {
+                arrival.logs.insert(log);
+                self.log_mut(log);
+                for name in self.cuts.missing_ends(log) {
+                    if let Some(no) = self.named(&name) {
+                        self.cover(name, no);
                     }
                 }
-                self.vouch_again();
             }
+        }
+        for device in &removed {
+            let logs = self.logs.range((*device, 0)..=(*device, u64::MAX));
+            arrival.cut.extend(logs.map(|(log, _)| *log));
+        }
+        arrival.logs.extend(&arrival.cut);
+        if is_first {
+            // Entries of all removed devices can stop to count, also those that do not act.
+            let logs = self.logs.keys();
+            let of_removed = logs.filter(|log| self.cuts.is_removed(log.0));
+            arrival.logs.extend(of_removed);
+            // They settle nothing any more either.
+            for no in self.acting_entries() {
+                if removed.contains(&self.entry(no).at.device) {
+                    self.add_settled_logs(no, &mut arrival.logs);
+                }
+            }
+            self.vouch_again();
+        }
+        if !removed.is_empty() {
             // If the end of a branch counts, so does all before it.
             let mut tips = self.logs.values().flat_map(|log| &log.tips);
             if tips.any(|tip| !self.counts(*tip)) {

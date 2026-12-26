@@ -204,24 +204,23 @@ impl Taught {
             let applied = self.build_again();
             return self.changed_since(&before, &applied);
         }
-        let mut entries = vec![];
-        let mut changed = Changed::default();
+        let (mut cuts, mut entries) = (vec![], vec![]);
         for input in inputs {
             match input {
                 Input::Entry(entry) => entries.push(entry),
-                Input::Cut(cut) => changed = self.state.cut(cut),
+                Input::Cut(cut) => cuts.push(cut),
             }
         }
+        let mut changed = self.state.cut(cuts);
         if !entries.is_empty() {
             changed = self.state.insert(entries);
         }
         if self.late.is_empty() {
             return changed;
         }
-        for cut in std::mem::take(&mut self.late) {
-            self.state.cut(cut.clone());
-            self.received.push(Input::Cut(cut));
-        }
+        let late = std::mem::take(&mut self.late);
+        self.state.cut(late.iter().cloned());
+        self.received.extend(late.into_iter().map(Input::Cut));
         let applied = self.clone().build_again();
         self.changed_since(&before, &applied)
     }
@@ -306,6 +305,7 @@ impl Taught {
             logs: logs
                 .chain(entries.values().map(|entry| entry.at.log()))
                 .collect(),
+            ..Changed::default()
         }
     }
 }
@@ -433,15 +433,15 @@ impl Rules for Taught {
         changed
     }
 
-    fn cut(&mut self, cut: Cut) -> Changed {
-        let cut = match (self.mistake, cut) {
+    fn cut(&mut self, cuts: Vec<Cut>) -> Changed {
+        let cuts = cuts.into_iter().map(|cut| match (self.mistake, cut) {
             (Mistake::ClosingDropsEntries, Cut::Log { log, .. }) => Cut::Device {
                 device: log.0,
                 list: LastEntries::new(),
             },
             (_, cut) => cut,
-        };
-        let mut changed = self.take(vec![Input::Cut(cut)]);
+        });
+        let mut changed = self.take(cuts.map(Input::Cut).collect());
         if self.mistake == Mistake::LeavesOutDropped {
             changed.dropped.clear();
         }

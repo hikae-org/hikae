@@ -91,7 +91,7 @@ fn restart_does_not_vouch_for_a_thief() {
 
     let mut state = FolderState::new(HONEST, BTreeSet::new(), []);
     state.insert([first.clone()]);
-    state.cut(removal.clone());
+    state.cut([removal.clone()]);
     assert_eq!(state.insert([forged.clone()]).applied, []);
     assert_eq!(state.to_vouch(), BTreeSet::new());
     let applied = state.applied().clone();
@@ -122,10 +122,10 @@ fn applied_entries_come_after_those_that_they_follow() {
         };
         let mut state = FolderState::new(HONEST, BTreeSet::new(), []);
         let later = if is_closed {
-            state.cut(Cut::Log {
+            state.cut([Cut::Log {
                 log: (THIEF, 1),
                 end: None,
-            });
+            }]);
             writer.write((HONEST, 1), None, &[&named], vec![])
         } else {
             writer.write((HONEST, 1), None, &[], vec![settle])
@@ -241,10 +241,10 @@ fn removed_deletion_does_not_hide_a_lost_rename() {
 
     let mut state = FolderState::new(HONEST, BTreeSet::new(), []);
     state.insert([created, rename, by_thief, deleted]);
-    state.cut(Cut::Device {
+    state.cut([Cut::Device {
         device: THIEF,
         list: LastEntries::new(),
-    });
+    }]);
     // Only now the version acts that both have deleted.
     state.insert([missing]);
     let lost = Notice::RenamedAndDeleted(file(1));

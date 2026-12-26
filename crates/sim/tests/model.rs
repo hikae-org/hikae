@@ -154,7 +154,23 @@ fn state_of(story: &Story) -> FolderState {
 fn give(state: &mut FolderState, input: Input) -> Changed {
     match input {
         Input::Entry(entry) => state.insert([entry]),
-        Input::Cut(cut) => state.cut(cut),
+        Input::Cut(cut) => state.cut([cut]),
+    }
+}
+
+/// Everything in one call. There cannot be both entries and cuts.
+fn give_together(state: &mut FolderState, inputs: &[Input]) -> Changed {
+    let (mut cuts, mut entries) = (vec![], vec![]);
+    for input in inputs.iter().cloned() {
+        match input {
+            Input::Cut(cut) => cuts.push(cut),
+            Input::Entry(entry) => entries.push(entry),
+        }
+    }
+    assert!(cuts.is_empty() || entries.is_empty(), "these are two calls");
+    match entries.is_empty() {
+        true => state.cut(cuts),
+        false => state.insert(entries),
     }
 }
 
@@ -4368,6 +4384,54 @@ proptest! {
         }
     }
 
+    /// There is no state between the cuts of one call. So nothing acts only for a moment, and nobody
+    /// has to vouch for it later.
+    #[cfg(feature = "reference")]
+    #[test]
+    fn cuts_of_one_call_are_like_in_the_reference(
+        choices in choices(30),
+        cuts in cut_choices(),
+        place in 0..40usize,
+        seed: u64,
+    ) {
+        use hikae_sim::reference;
+
+        let (story, entries) = story_with_cuts(&choices, &cuts);
+        let inputs = with_unreadable(random_order(&story, seed), seed).into_iter();
+        let (cuts, others): (Vec<Input>, Vec<Input>) =
+            inputs.partition(|input| matches!(input, Input::Cut(_)));
+        let (early, late) = others.split_at(place.min(others.len()));
+        for own in [A.0, B.0, X.0] {
+            let mut state = FolderState::new(own, BTreeSet::new(), []);
+            let mut before = Snapshot::default();
+            let (mut arrived, mut now, mut ever) = (vec![], BTreeSet::new(), BTreeSet::new());
+            for call in [early, &cuts, late] {
+                let changed = give_together(&mut state, call);
+                // The cuts first, because then no entry stops to act when others come.
+                arrived.extend_from_slice(call);
+                arrived.sort_by_key(|input| matches!(input, Input::Entry(_)));
+                for head in &changed.dropped {
+                    prop_assert!(now.remove(head), "dropped, but did not act");
+                }
+                for head in &changed.applied {
+                    prop_assert!(now.insert(*head), "applied twice");
+                }
+                prop_assert_eq!(&acting(&state, &entries), &now);
+                ever.extend(now.iter().copied());
+                check_order(&changed, &state, &entries);
+                let after = reference::run(&arrived);
+                prop_assert_eq!(&state.snapshot(), &after);
+                let (nodes, logs) = different(&before, &after, &entries);
+                prop_assert!(changed.nodes.is_superset(&nodes), "{:?}, {:?}", nodes, changed);
+                prop_assert!(changed.logs.is_superset(&logs), "{:?}, {:?}", logs, changed);
+                let vouch = reference::to_vouch_after(&ever, &arrived, own);
+                prop_assert_eq!(state.to_vouch(), vouch);
+                prop_assert_eq!(give_together(&mut state, call), Changed::default());
+                before = after;
+            }
+        }
+    }
+
     /// After every step. What has to be vouched for also depends on the order. Some entries come first
     /// without the secret, or damaged on the way.
     #[cfg(feature = "reference")]
@@ -5341,6 +5405,38 @@ fn vouching_does_not_go_past_a_misplaced_entry() {
         assert_eq!(state.rejected().len(), 1);
         assert_eq!(state.to_vouch(), heads(&story, &[x1]));
     }
+}
+
+/// X:1 of a thief waits for Y:1, which nobody has. The end of the log of Y and the removal of X arrive
+/// together. If the end counted first, X:1 would act for a moment, and then this device would bring it
+/// back.
+#[test]
+fn entry_does_not_act_between_two_cuts() {
+    let mut story = Story::default();
+    let y1 = story.write(Y, None, &[], vec![]);
+    let x1 = story.write(X, None, &[y1], file(F));
+    let closing = story.cut_log(Y, None);
+    let removal = story.cut_device(X.0, &[]);
+    let waiting = || {
+        let mut state = new_state();
+        give(&mut state, input(&story, x1));
+        state
+    };
+    for order in [[closing, removal], [removal, closing]] {
+        let mut state = waiting();
+        let changed = give_together(&mut state, &order.map(|step| input(&story, step)));
+        assert_eq!((changed.applied, changed.dropped), (vec![], vec![]));
+        assert_eq!(state.applied(), &BTreeSet::new());
+        assert_eq!(state.to_vouch(), BTreeSet::new());
+        assert_eq!(notices(&state), [Notice::Recoverable(head(&story, x1))]);
+    }
+    // One after the other, X:1 has acted.
+    let mut state = waiting();
+    let changed = give(&mut state, input(&story, closing));
+    assert_eq!(changed.applied, [head(&story, x1)]);
+    let changed = give(&mut state, input(&story, removal));
+    assert_eq!(changed.dropped, [head(&story, x1)]);
+    assert_eq!(state.to_vouch(), heads(&story, &[x1]));
 }
 
 /// Whoever has not applied an entry of a removed device before the removal never vouches for it.

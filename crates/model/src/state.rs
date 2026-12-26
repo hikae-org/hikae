@@ -9,6 +9,7 @@ use wire::{
     ChunkRef, DeviceId, EntryRef, Hash32, LogHead, Manifest, NodeId, NodeKind, Op, VersionId,
 };
 
+use crate::duty::{Lifted, Mark};
 use crate::input::{Cut, Entry, LogId};
 use crate::log::{Arrival, EntryNo, Logs, OpNo, deletes};
 use crate::lost;
@@ -35,18 +36,19 @@ pub struct FolderState {
     homeless: BTreeSet<NodeId>,
 }
 
-/// What new entries have changed. If something is named here, the caller has to read it again.
+/// What new entries or cuts have changed. If something is named here, the caller has to read it again.
 /// Some of it can look the same as before.
 ///
 /// This says nothing about [`FolderState::missing`]. The list can be shorter or longer after
 /// every entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changed {
-    /// Entries that act now, in the [order](crate::snapshot::Order) that decides which operation wins:
-    /// if two of them rename a file, the later one gives the name. So every entry comes after those
-    /// that it follows.
+    /// Entries that act now, by themselves or by name, in the [order](crate::snapshot::Order) that
+    /// decides which operation wins: if two of them rename a file, the later one gives the name. So
+    /// every entry comes after those that it follows.
     pub applied: Vec<LogHead>,
-    /// Entries that do not act any more. Only the removal of a device causes this.
+    /// Entries that do not act any more, neither by themselves nor by name. Only the removal of a
+    /// device causes this.
     pub dropped: Vec<LogHead>,
     /// Entries that turned out to be in a wrong place.
     pub rejected: Vec<LogHead>,
@@ -61,6 +63,10 @@ pub struct Changed {
     /// All logs with another [`LogView`], other messages, or other entries in [`Snapshot::declined`].
     /// Such an entry belongs to the log in its name, whether it is here or not.
     pub logs: BTreeSet<LogId>,
+    /// The marks that are new or larger after this call. Always empty so far.
+    pub marks: BTreeMap<LogHead, Mark>,
+    /// What this call has added to [`Lifted`]. Always empty so far.
+    pub lifted: Lifted,
 }
 
 impl FolderState {
@@ -89,9 +95,7 @@ impl FolderState {
             unknown: BTreeSet::new(),
             homeless: BTreeSet::new(),
         };
-        for cut in cuts {
-            state.cut(cut);
-        }
+        state.cut(cuts);
         state
     }
 
@@ -126,16 +130,19 @@ impl FolderState {
         self.update(arrival)
     }
 
-    /// Takes a record that says where logs end. One that is here already changes nothing.
+    /// Takes records that say where logs end. One that is here already changes nothing.
     ///
-    /// What has acted until now was applied, and this device [vouches](Self::to_vouch) for it. So pass a
-    /// cut before the entries that arrive together with it, and pass those that are known when the
+    /// Pass those that arrive together in one call. There is no state between them. If each came in its
+    /// own call, one that closes a log could let an entry act that the next one stops again.
+    ///
+    /// What has acted until now was applied, and this device [vouches](Self::to_vouch) for it. So pass
+    /// cuts before the entries that arrive together with them, and pass those that are known when the
     /// program starts to [`new`](Self::new).
     ///
     /// If entries stop acting, this takes about as long as it took when all entries arrived.
-    pub fn cut(&mut self, cut: Cut) -> Changed {
+    pub fn cut(&mut self, cuts: impl IntoIterator<Item = Cut>) -> Changed {
         let mut arrival = Arrival::default();
-        self.logs.cut(cut, &mut arrival);
+        self.logs.cut(cuts, &mut arrival);
         self.update(arrival)
     }
 
@@ -229,6 +236,8 @@ impl FolderState {
             rejected: arrival.rejected,
             nodes,
             logs: arrival.logs,
+            marks: BTreeMap::new(),
+            lifted: Lifted::new(),
         }
     }
 

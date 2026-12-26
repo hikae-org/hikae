@@ -140,7 +140,7 @@ fn a_folder_without_a_place_can_be_kept() {
     let seen = state.deps_for(C);
     let c1 = entry(C, None, 31, seen, vec![]);
     state.insert([c1.clone()]);
-    state.cut(removal());
+    state.cut([removal()]);
 
     let before = state.snapshot();
     let places = [D, E].map(|node| before.nodes[&node].place.clone());

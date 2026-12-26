@@ -30,7 +30,8 @@ use crate::story::{Action, StepNo, Story};
 /// make a mistake on purpose.
 pub trait Rules: Clone {
     fn insert(&mut self, entries: Vec<Entry>) -> Changed;
-    fn cut(&mut self, cut: Cut) -> Changed;
+    /// Takes all of these at once.
+    fn cut(&mut self, cuts: Vec<Cut>) -> Changed;
     fn snapshot(&self) -> Snapshot;
     fn rejected(&self) -> BTreeMap<LogHead, Misplaced>;
     fn to_vouch(&self) -> BTreeSet<LogHead>;
@@ -46,8 +47,8 @@ impl Rules for FolderState {
         self.insert(entries)
     }
 
-    fn cut(&mut self, cut: Cut) -> Changed {
-        self.cut(cut)
+    fn cut(&mut self, cuts: Vec<Cut>) -> Changed {
+        self.cut(cuts)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -321,7 +322,7 @@ impl Step<'_> {
         let is_removal = matches!(input, Input::Cut(Cut::Device { .. }));
         let changed = match input {
             Input::Entry(entry) => old.state.insert(vec![entry]),
-            Input::Cut(cut) => old.state.cut(cut),
+            Input::Cut(cut) => old.state.cut(vec![cut]),
         };
         let acting = self.acting(&old.state.snapshot());
         let dropped = old.acting.difference(&acting).copied();
