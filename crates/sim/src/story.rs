@@ -785,7 +785,7 @@ mod tests {
     use model::input::{Content, Input, LogId};
     use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
-    use crate::story::{StepNo, Story, built, node_id, restate_against, settle, version};
+    use crate::story::{Action, StepNo, Story, built, node_id, restate_against, settle, version};
 
     const B: LogId = (DeviceId([2; 32]), 1);
     const X: LogId = (DeviceId([3; 32]), 1);
@@ -857,6 +857,23 @@ mod tests {
         let without = story.without_op(b1, 1);
         let others = |_| vec![delete(&[]), delete(&[])];
         assert_eq!(without, settled(vec![delete(&[])], others, names(1)));
+    }
+
+    /// The other entries in a list say nothing about where the logs of the removed device end.
+    #[test]
+    fn own_ends_are_those_of_the_removed_device() {
+        let mut story = Story::default();
+        let b1 = story.write(B, None, &[], vec![]);
+        let x1 = story.write(X, None, &[], vec![]);
+        let new = story.write((X.0, 2), None, &[], vec![]);
+        let removal = story.cut_device_with_list(X.0, &[b1, x1, new]);
+        story.misnumber(removal, x1, 7);
+        let Action::CutDevice { device, at, .. } = &story.step(removal).action else {
+            panic!("this is a removal");
+        };
+        assert_eq!(at.len(), 3);
+        assert_eq!(story.own_ends(*device, at), [(x1, Some(7)), (new, None)]);
+        assert_eq!(story.own_ends(B.0, at), [(b1, None)]);
     }
 
     /// A real hash is not the one of a step.

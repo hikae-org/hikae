@@ -245,6 +245,30 @@ fn answers_are_only_counted_after_a_question() {
     }
 }
 
+/// Each `Settle` names one entry, so several of them alone mean nothing.
+#[test]
+fn settled_in_parts_means_that_something_is_left_out() {
+    let is_found = |settled: &[usize]| {
+        let mut story = Story::default();
+        let mut last = None;
+        let lost = [(); 4].map(|()| {
+            let step = story.write(X, last, &[], vec![rename()]);
+            last = Some(step);
+            step
+        });
+        story.cut_device(X.0, &[]);
+        let ops = settled.iter().map(|no| settle(lost[*no]));
+        story.write((HONEST[0], 1), None, &[], ops.collect());
+        cases(&known_to(HONEST[0], &story)).contains(&Case::SettledInParts)
+    };
+    for together in [&[0][..], &[3], &[3, 2], &[1, 0], &[3, 2, 1, 0]] {
+        assert!(!is_found(together), "{together:?}");
+    }
+    for in_parts in [&[2, 0][..], &[3, 0], &[3, 1, 0], &[3, 2, 0]] {
+        assert!(is_found(in_parts), "{in_parts:?}");
+    }
+}
+
 /// It has to matter that the thief vouches.
 #[test]
 fn vouching_of_a_thief_is_only_counted_if_it_helps() {

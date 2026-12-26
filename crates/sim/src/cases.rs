@@ -76,9 +76,9 @@ cases! {
     NotNeeded,
     /// The `Settle` is in a later entry than the operations that it belongs to.
     SettledLater,
-    /// Something between the settled entries is not settled, so there are several operations.
+    /// Something between the settled entries is not settled.
     SettledInParts,
-    /// The count is too small for all lost entries of the branch.
+    /// An earlier lost entry of the branch is not settled.
     SettledWithoutEarlier,
     /// The user wanted back only what came up to some entry.
     SettledWithoutLater,

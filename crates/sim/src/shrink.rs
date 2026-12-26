@@ -805,7 +805,7 @@ mod tests {
     use super::{Broken, broken_promises};
     use crate::deliver::everything_received;
     use crate::generate::{Event, Knobs, Look, Run, generate};
-    use crate::story::{Story, node_id, settle};
+    use crate::story::{Story, node_id, restate_against, settle};
 
     /// A shorter history has to keep the promises of the first one. So these must not be too strict
     /// for what [`generate`] makes.
@@ -866,6 +866,30 @@ mod tests {
         let lost = [Event::Lost(first), Event::Lost(second), Event::Got(second)];
         assert!(!settles_wrongly(&lost[..1]));
         assert!(settles_wrongly(&lost));
+    }
+
+    /// The entries in `against` are names too, although nobody waits for them.
+    #[test]
+    fn author_knows_everything_that_its_restate_names() {
+        let [a, b, x] = [1, 2, 3].map(|id| DeviceId([id; 32]));
+        let mut story = Story::default();
+        let x1 = story.write((x, 1), None, &[], vec![]);
+        let answer = story.write((a, 1), None, &[], vec![settle(x1)]);
+        let b1 = story.write((b, 1), None, &[], vec![restate_against(x1, 1, &[answer])]);
+        for had in [&[][..], &[x1], &[answer], &[x1, answer]] {
+            let events = had.iter().chain([&b1]).map(|step| (b, Event::Got(*step)));
+            let run = Run {
+                story: story.clone(),
+                events: events.collect(),
+                stolen: BTreeSet::new(),
+                wanted: BTreeMap::new(),
+            };
+            let mut broken = broken_promises(&run, &everything_received);
+            broken.retain(|broken| matches!(broken, Broken::Names(step, _) if *step == b1));
+            let unknown = [x1, answer].into_iter().filter(|name| !had.contains(name));
+            let unknown = unknown.map(|name| Broken::Names(b1, name));
+            assert_eq!(broken, unknown.collect(), "B has {had:?}");
+        }
     }
 
     fn keep_promises(count: u64, look: Look<'_>) {
