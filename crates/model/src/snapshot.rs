@@ -1,5 +1,9 @@
 //! The state of a folder.
 //!
+//! Nothing follows a [`Restate`](wire::Op::Restate) yet. What is still going to change because of it
+//! is marked with **Earlier rule**: the text before the mark is what the state is now, and the mark
+//! says what comes instead.
+//!
 //! Some words have one meaning in all of this module:
 //!
 //! - An entry is *accepted* once the entry before it is accepted and its place in the log is
@@ -7,15 +11,22 @@
 //! - A cut *covers* the entries that it names and those before them, as far as they are accepted.
 //! - An accepted entry *counts* if its device was not removed, if all removals of its device
 //!   cover it, or if an entry of a device that was not removed vouches for it.
+//!   **Earlier rule**: nobody will vouch, and only the removals decide. The `Restate` of others does
+//!   not make an entry count either.
 //! - An entry *acts* if it counts, can be read, does not wait for anything, and the entry
 //!   before it acts. Only then do its operations change the folder.
+//!   **Earlier rule**: this will be called acting *by itself*, and such an entry also waits until
+//!   everything that its own `Restate`s name is here and can be read. An entry that they name acts
+//!   too, *by name*, even if it does not count. [`Snapshot::declined`] tells which operations do not
+//!   run although their entry acts.
 //! - A log *has gone past its cuts* if it has an acting entry that none of them covers.
+//!   **Earlier rule**: only entries that act by themselves will matter for this.
 //! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
 //!   acting entry of a device that was not removed. If the log, the number and the hash do not
 //!   belong together, or the entry is missing, nothing is settled yet, and nothing waits for it.
 //!   This only ends [`Notice::Recoverable`] for the settled entry. It acts, or does not act, as
 //!   before. The `Settle` also counts for [`Order::time`], even if nothing is settled.
-//!   A [`Restate`](wire::Op::Restate) does nothing yet.
+//!   **Earlier rule**: such an entry will be declined, see [`Snapshot::declined`].
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
@@ -56,6 +67,9 @@ pub struct Order {
     /// smaller numbers stand in, except this entry itself and those that follow it by real names.
     /// It makes no difference which entries that do not act are here.
     ///
+    /// **Earlier rule**: an entry will not follow what a `Settle` names, but the last entry that each
+    /// `Restate` in it names, even if the `Restate` itself does nothing.
+    ///
     /// So an acting entry has a larger time than all acting entries that its author had seen. There
     /// is one exception: the entries that stand in for others would make a circle together with real
     /// names. Those are left out, and an older name or place can win. For this, some entries must not
@@ -76,7 +90,8 @@ pub struct Order {
 /// Depends only on the entries and cuts that have arrived, not on their order, nor on the
 /// device that computes it or on what this device has applied before.
 ///
-/// Entries in a wrong place change nothing here, see [`Misplaced`].
+/// Entries in a wrong place change nothing here, see [`Misplaced`]. **Earlier rule**: such an entry
+/// will be able to act by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     /// The logs that have an entry that counts, a stop or a missing end. All lists of a
@@ -115,7 +130,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogView {
     /// The last acting entry of every branch and its logical time. Without a fork, there is at
-    /// most one.
+    /// most one. **Earlier rule**: an entry that acts only by name will not be one.
     pub tips: BTreeMap<LogHead, u64>,
     /// Where a branch does not go on, and why. Later entries of the branch are not listed.
     pub stops: BTreeMap<LogHead, Stop>,
@@ -134,7 +149,9 @@ pub enum LogEnd {
     Open,
     /// There are cuts, but none of them is here.
     Waiting,
-    /// At least one cut is here, so nothing waits for entries of this log any more.
+    /// At least one cut is here, so nothing waits for entries of this log any more. **Earlier rule**:
+    /// this will only be so for names in `deps`. An entry with a `Restate` always waits for what that
+    /// names.
     Closed,
 }
 
@@ -193,6 +210,9 @@ pub enum Unusable {
 /// Why an entry will never be accepted. For all other rules it does not exist, so an entry
 /// after it waits with [`Stop::Previous`]. If there are several reasons, the first one in this
 /// list is given.
+///
+/// **Earlier rule**: if an entry that counts names it in a `Restate`, it will be kept and can act by
+/// name. It is not accepted then either.
 ///
 /// `FirstEntry` is checked at once, the others when the entry before is accepted. Until then,
 /// the entry waits.
