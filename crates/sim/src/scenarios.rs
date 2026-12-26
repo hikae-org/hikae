@@ -26,10 +26,17 @@ pub struct Scenario {
     pub story: Story,
     /// The story, built.
     pub inputs: Vec<Input>,
+    /// How the inputs reach device B, call by call. Those of one call arrive together, and there is no
+    /// state between them. A call has only entries or only cuts, at least one. All of them together are
+    /// the `inputs`.
+    ///
+    /// `None` if the answers are the same for all calls.
+    pub calls: Option<Vec<Vec<Input>>>,
+    /// The state in the end, whatever the calls are.
     pub expected: Snapshot,
-    /// What device B has to vouch for in the end. `None` if this depends on the order in which
-    /// the inputs arrive. Then it can only be readable entries of removed devices that do not act,
-    /// whether the user is told about them or not.
+    /// What device B has to vouch for in the end, if the inputs arrive in these `calls`. `None` if this
+    /// depends on the order in which they arrive. Then it can only be readable entries of removed
+    /// devices that do not act, whether the user is told about them or not.
     pub vouch: Option<BTreeSet<LogHead>>,
     /// The entries that a device has to name in its `Restate`s, if it has applied everything that
     /// has managed to act in the story. This does not say how they are divided into operations.
@@ -232,6 +239,8 @@ pub fn all() -> Vec<Scenario> {
         waiting_pin_does_not_come_back,
         new_log_starts_while_the_old_one_waits,
         new_log_comes_after_an_entry_that_waits,
+        cuts_that_arrive_together,
+        cut_lets_an_entry_act_until_the_next_one,
     ];
     // Those that are switched off cannot even be built.
     let all = all.into_iter();
@@ -241,12 +250,15 @@ pub fn all() -> Vec<Scenario> {
 
 /// Checks the named scenarios with an implementation of the rules.
 ///
-/// `run` gets the entries and cuts in the order in which they reach device B. It returns the
-/// state of the folder and what B has to vouch for. Up to 6 inputs are delivered in every
-/// possible order, more of them in 200 random orders, the same ones each time. Panics if an
-/// answer is wrong, a name is unknown or there are no names. Leaves out the names of scenarios that
-/// are switched off, but not if nothing is left.
-pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHead>)) {
+/// `run` gets the entries and cuts in the calls in which they reach device B. A call has only entries
+/// or only cuts. It returns the state of the folder and what B has to vouch for in the end. Up to 6
+/// inputs are delivered in every possible order, more of them in 200 random orders, the same ones each
+/// time. In each order they arrive one by one, and also several in one call. If the scenario says which
+/// [calls](Scenario::calls) there are, only the order inside each of them changes.
+///
+/// Panics if an answer is wrong, a name is unknown or there are no names. Leaves out the names of
+/// scenarios that are switched off, but not if nothing is left.
+pub fn check(names: &[&str], run: impl Fn(&[Vec<Input>]) -> (Snapshot, BTreeSet<LogHead>)) {
     assert!(!names.is_empty(), "no scenarios to check");
     let all = all();
     let mut are_off = true;
@@ -257,20 +269,21 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
         }
         assert!(!found.is_empty(), "there is no scenario {name}");
         are_off = false;
-        for Scenario {
-            inputs,
-            expected,
-            vouch,
-            ..
-        } in found
-        {
+        for scenario in found {
+            let Scenario {
+                inputs,
+                expected,
+                vouch,
+                ..
+            } = scenario;
             let not_acting = not_acting(inputs, expected);
-            for order in orders(inputs.len()) {
-                let delivered: Vec<Input> = order.iter().map(|i| inputs[*i].clone()).collect();
+            for calls in arrivals(scenario) {
+                let one = |call: &Vec<usize>| call.iter().map(|i| inputs[*i].clone()).collect();
+                let delivered: Vec<Vec<Input>> = calls.iter().map(one).collect();
                 let (state, vouched) = run(&delivered);
                 assert!(
                     state == *expected,
-                    "{name}, inputs delivered in the order {order:?}\n\
+                    "{name}, inputs delivered in the calls {calls:?}\n\
                      expected: {expected:#?}\ngot: {state:#?}\ninputs: {inputs:#?}"
                 );
                 let is_right = match vouch {
@@ -279,7 +292,7 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
                 };
                 assert!(
                     is_right,
-                    "{name}, inputs delivered in the order {order:?}\n\
+                    "{name}, inputs delivered in the calls {calls:?}\n\
                      expected to vouch for: {vouch:?} or a part of {not_acting:?}\n\
                      got: {vouched:?}"
                 );
@@ -287,6 +300,40 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
         }
     }
     assert!(!are_off, "all of {names:?} are switched off");
+}
+
+/// The ways in which [`check`] delivers a scenario: the places of the inputs in each call.
+fn arrivals(scenario: &Scenario) -> Vec<Vec<Vec<usize>>> {
+    let inputs = &scenario.inputs;
+    let orders = orders(inputs.len()).into_iter();
+    if let Some(calls) = &scenario.calls {
+        let call_of = |place: &usize| calls.iter().position(|call| call.contains(&inputs[*place]));
+        let inside = orders.map(|mut order| {
+            order.sort_by_key(call_of);
+            split(&order, |one, next| call_of(one) == call_of(next))
+        });
+        let different: BTreeSet<Vec<Vec<usize>>> = inside.collect();
+        return different.into_iter().collect();
+    }
+    let is_cut = |place: &usize| matches!(inputs[*place], Input::Cut(_));
+    let can_join = |one: &usize, next: &usize| is_cut(one) == is_cut(next);
+    let mut random = Random::new(1);
+    let ways = orders.flat_map(|order| {
+        let one_by_one = split(&order, |_, _| false);
+        let some = split(&order, |one, next| {
+            can_join(one, next) && random.below(2) == 0
+        });
+        let all = split(&order, can_join);
+        let mut ways = vec![one_by_one, some, all];
+        ways.dedup();
+        ways
+    });
+    ways.collect()
+}
+
+/// Splits an order into calls. `join` says whether two neighbors are in one call.
+fn split(order: &[usize], join: impl FnMut(&usize, &usize) -> bool) -> Vec<Vec<usize>> {
+    order.chunk_by(join).map(<[usize]>::to_vec).collect()
 }
 
 /// What one device has to vouch for at some moment, if it had applied entries that are missing now.
@@ -672,6 +719,7 @@ impl Expected {
             name,
             inputs: self.story.build(),
             story: self.story,
+            calls: None,
             expected: self.state,
             vouch: Some(BTreeSet::new()),
             restate: None,
@@ -682,6 +730,16 @@ impl Expected {
     fn done_in_any_order(self, name: &'static str) -> Scenario {
         Scenario {
             vouch: None,
+            ..self.done(name)
+        }
+    }
+
+    /// B gets the inputs in these calls. Then it has to vouch for `vouch`.
+    fn done_in_calls(self, name: &'static str, calls: &[&[StepNo]], vouch: &[StepNo]) -> Scenario {
+        let call = |steps: &&[StepNo]| steps.iter().map(|step| self.inputs[step].clone()).collect();
+        Scenario {
+            calls: Some(calls.iter().map(call).collect()),
+            vouch: Some(vouch.iter().map(|step| self.head(*step)).collect()),
             ..self.done(name)
         }
     }
@@ -4099,6 +4157,41 @@ fn new_log_comes_after_an_entry_that_waits() -> Scenario {
     e.log(X_NEW, &[new1]);
     e.file(F, (a1, 0), "new", &[(x1, 1)]);
     e.done("new_log_comes_after_an_entry_that_waits")
+}
+
+// Several inputs in one call
+
+/// X:1 waits for Y:2, which is lost. Then the log of Y is closed, so X:1 does not have to wait any more.
+/// But X is removed, and nobody vouches for X:1.
+fn closing_and_removal() -> (Expected, [StepNo; 4]) {
+    let mut s = Story::default();
+    let y1 = s.write(Y, None, &[], file(F, "a.txt", "v1"));
+    let y2 = s.write(Y, Some(y1), &[], vec![]);
+    let x1 = s.write(X, None, &[y2], file(G, "g.txt", "w1"));
+    let closing = s.cut_log(Y, Some(y1));
+    let removal = s.cut_device(X.0, &[]);
+    s.lose(y2);
+
+    let mut e = Expected::new(&s, &[(y1, 1)]);
+    e.closed(Y, &[y1]);
+    e.file(F, (y1, 0), "a.txt", &[(y1, 1)]);
+    let offered = e.head(x1);
+    e.notice(Notice::Recoverable(offered));
+    (e, [y1, x1, closing, removal])
+}
+
+/// Both cuts come in one call, so X:1 never acts.
+fn cuts_that_arrive_together() -> Scenario {
+    let (e, [y1, x1, closing, removal]) = closing_and_removal();
+    let calls: [&[StepNo]; 2] = [&[y1, x1], &[closing, removal]];
+    e.done_in_calls("cuts_that_arrive_together", &calls, &[])
+}
+
+/// X:1 acts between the two cuts. So B has applied it, and has to vouch for it.
+fn cut_lets_an_entry_act_until_the_next_one() -> Scenario {
+    let (e, [y1, x1, closing, removal]) = closing_and_removal();
+    let calls: [&[StepNo]; 3] = [&[y1, x1], &[closing], &[removal]];
+    e.done_in_calls("cut_lets_an_entry_act_until_the_next_one", &calls, &[x1])
 }
 
 // Vouching for entries that need a missing one

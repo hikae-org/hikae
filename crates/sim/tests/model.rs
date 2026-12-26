@@ -231,13 +231,14 @@ fn at(parent: NodeId, name: &str) -> Option<(NodeId, String)> {
 
 /// Delivers scenarios that have no cuts.
 fn check_scenarios(names: &[&str]) {
-    scenarios::check(names, |inputs| {
+    scenarios::check(names, |calls| {
         let mut state = new_state();
-        for input in inputs {
-            match input {
-                Input::Entry(entry) => state.insert([entry.clone()]),
+        for call in calls {
+            let entries = call.iter().map(|input| match input {
+                Input::Entry(entry) => entry.clone(),
                 Input::Cut(cut) => panic!("unexpected cut: {cut:?}"),
-            };
+            });
+            state.insert(entries);
         }
         (state.snapshot(), BTreeSet::new())
     });
@@ -3650,11 +3651,26 @@ fn all_scenarios() {
                 give(&mut state, input);
             }
             assert_eq!(state.snapshot(), expected, "{}, {order:#?}", scenario.name);
-            if let Some(vouch) = &scenario.vouch {
+            // With certain calls, this is only the answer for them.
+            if let (Some(vouch), None) = (&scenario.vouch, &scenario.calls) {
                 assert_eq!(state.to_vouch(), *vouch, "{}, {order:#?}", scenario.name);
             }
         }
     }
+}
+
+#[test]
+fn all_scenarios_in_calls() {
+    let all = scenarios::all();
+    let names: BTreeSet<&str> = all.iter().map(|scenario| scenario.name).collect();
+    let names: Vec<&str> = names.into_iter().collect();
+    scenarios::check(&names, |calls| {
+        let mut state = new_state();
+        for call in calls {
+            give_together(&mut state, call);
+        }
+        (state.snapshot(), state.to_vouch())
+    });
 }
 
 /// X:2a and X:2b edit the file that X:1 creates. `removals` says which of X:2a and X:2b each

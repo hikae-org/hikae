@@ -237,9 +237,28 @@ fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
     let off = SCENARIOS.iter().map(|(_, name, _)| *name);
     let off: BTreeSet<&str> = off.filter(|name| !names.contains(name)).collect();
-    assert_eq!(names.len() + off.len(), 128);
+    assert_eq!(names.len() + off.len(), 130);
     let names: Vec<&str> = names.into_iter().collect();
-    scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
+    scenarios::check(&names, |calls| {
+        let inputs = calls.concat();
+        let vouch = to_vouch_in_calls(calls, B.0);
+        if calls.len() == inputs.len() {
+            assert_eq!(vouch, to_vouch(&inputs, B.0));
+        }
+        (run(&inputs), vouch)
+    });
+}
+
+/// The same as [`to_vouch`] if the inputs of each call arrive together, with no state between them.
+fn to_vouch_in_calls(calls: &[Vec<Input>], own: DeviceId) -> BTreeSet<LogHead> {
+    let (mut received, mut applied) = (vec![], BTreeSet::new());
+    for call in calls {
+        received.extend_from_slice(call);
+        applied.extend(tips(&run(&received)));
+    }
+    // The cuts first, because then no entry stops to act when others come.
+    received.sort_by_key(|input| matches!(input, Input::Entry(_)));
+    to_vouch_after(&applied, &received, own)
 }
 
 #[test]

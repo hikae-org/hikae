@@ -693,7 +693,7 @@ fn verified_entry_keeps_its_place_and_hash() {
     assert_eq!(entry.head(), head);
 }
 
-const NAMES: [&str; 128] = [
+const NAMES: [&str; 130] = [
     "seen_version_is_replaced",
     "concurrent_edits_conflict",
     "edit_of_an_old_copy_conflicts",
@@ -822,6 +822,8 @@ const NAMES: [&str; 128] = [
     "later_pin_names_a_settled_version",
     "waiting_pin_moves_too",
     "new_log_comes_after_an_entry_that_waits",
+    "cuts_that_arrive_together",
+    "cut_lets_an_entry_act_until_the_next_one",
 ];
 /// Each of these stands for two histories.
 const TWICE: [&str; 42] = [
@@ -890,7 +892,7 @@ fn scenarios_are_listed() {
     let mut expected = NAMES.to_vec();
     expected.retain(|name| names.contains(name) || off(name) == 0);
     assert_eq!(names, expected);
-    assert_eq!(BTreeSet::from(NAMES).len(), 128);
+    assert_eq!(BTreeSet::from(NAMES).len(), 130);
     for name in NAMES {
         let histories = match name {
             _ if THRICE.contains(&name) => 3,
@@ -909,10 +911,20 @@ fn expected_states_are_well_formed() {
     for Scenario {
         name,
         inputs,
+        calls,
         expected,
         ..
     } in scenarios::all()
     {
+        if let Some(calls) = calls {
+            for call in &calls {
+                assert!(!call.is_empty(), "{name}");
+                assert!(have_one_kind(call), "{name}: {call:?}");
+            }
+            let given = calls.concat();
+            assert_eq!(given.len(), inputs.len(), "{name}");
+            assert!(inputs.iter().all(|input| given.contains(input)), "{name}");
+        }
         let mut heads = BTreeSet::new();
         let mut before = BTreeMap::new();
         for input in &inputs {
@@ -979,22 +991,102 @@ fn scenario(name: &str) -> Scenario {
     found.remove(0)
 }
 
-/// The orders in which `check` delivers a scenario, as places in its list.
-fn checked_orders(scenario: &Scenario) -> Vec<Vec<usize>> {
+/// Only entries or only cuts.
+fn have_one_kind(call: &[Input]) -> bool {
+    let is_cut = |input: &Input| matches!(input, Input::Cut(_));
+    call.iter().all(is_cut) || !call.iter().any(is_cut)
+}
+
+/// The calls in which `check` delivers a scenario, as places in its list.
+fn checked_calls(scenario: &Scenario) -> Vec<Vec<Vec<usize>>> {
     let given = &scenario.inputs;
     let place = |input: &Input| given.iter().position(|other| other == input).unwrap();
-    let orders = RefCell::new(Vec::<Vec<usize>>::new());
-    scenarios::check(&[scenario.name], |inputs| {
-        orders.borrow_mut().push(inputs.iter().map(place).collect());
-        (scenario.expected.clone(), BTreeSet::new())
+    let arrivals = RefCell::new(vec![]);
+    scenarios::check(&[scenario.name], |calls| {
+        assert!(calls.iter().all(|call| have_one_kind(call)), "{calls:?}");
+        let places = |call: &Vec<Input>| call.iter().map(place).collect();
+        arrivals
+            .borrow_mut()
+            .push(calls.iter().map(places).collect());
+        let vouch = scenario.vouch.clone();
+        (scenario.expected.clone(), vouch.unwrap_or_default())
     });
-    let orders = orders.into_inner();
-    for order in &orders {
-        let mut places = order.clone();
+    let arrivals: Vec<Vec<Vec<usize>>> = arrivals.into_inner();
+    for calls in &arrivals {
+        assert!(calls.iter().all(|call| !call.is_empty()), "{calls:?}");
+        let mut places = calls.concat();
         places.sort_unstable();
-        assert!(places.into_iter().eq(0..given.len()), "{order:?}");
+        assert!(places.into_iter().eq(0..given.len()), "{calls:?}");
     }
-    orders
+    arrivals
+}
+
+/// The orders in which `check` delivers a scenario one by one.
+fn checked_orders(scenario: &Scenario) -> Vec<Vec<usize>> {
+    let mut arrivals = checked_calls(scenario);
+    arrivals.retain(|calls| calls.iter().all(|call| call.len() == 1));
+    arrivals.into_iter().map(|calls| calls.concat()).collect()
+}
+
+/// The short scenario has three entries and a cut. So in every order, two entries stand next to each
+/// other.
+#[test]
+fn inputs_also_arrive_together() {
+    let short = scenario("late_entry_of_a_closed_log_counts");
+    let long = scenario("closing_a_broken_log_frees_the_others");
+    for (scenario, orders) in [(&short, 24), (&long, 150)] {
+        let arrivals = checked_calls(scenario);
+        assert_eq!(
+            arrivals,
+            checked_calls(scenario),
+            "a failure can be repeated"
+        );
+        let is_together = |calls: &&Vec<Vec<usize>>| calls.iter().any(|call| call.len() > 1);
+        let together = arrivals.iter().filter(is_together);
+        let found: BTreeSet<Vec<usize>> = together.map(|calls| calls.concat()).collect();
+        assert!(found.len() >= orders, "{}", scenario.name);
+    }
+    // All that can be together, and also only some of it.
+    let arrivals = checked_calls(&short);
+    let sizes = arrivals.iter().map(|calls| {
+        let sizes = calls.iter().map(Vec::len);
+        sizes.collect::<Vec<_>>()
+    });
+    let sizes: BTreeSet<Vec<usize>> = sizes.collect();
+    for some in [
+        vec![1, 3],
+        vec![3, 1],
+        vec![1, 1, 2],
+        vec![2, 1, 1],
+        vec![1, 1, 1, 1],
+    ] {
+        assert!(sizes.contains(&some), "{some:?}");
+    }
+}
+
+/// If a scenario says which calls there are, nothing moves from one to another.
+#[test]
+fn calls_of_a_scenario_are_kept() {
+    for (name, expected) in [
+        ("cuts_that_arrive_together", vec![vec![0, 1], vec![2, 3]]),
+        (
+            "cut_lets_an_entry_act_until_the_next_one",
+            vec![vec![0, 1], vec![2], vec![3]],
+        ),
+    ] {
+        let arrivals = checked_calls(&scenario(name));
+        let found: BTreeSet<_> = arrivals.iter().cloned().collect();
+        assert_eq!(found.len(), arrivals.len(), "{name}: the same calls twice");
+        // Both orders in each call with two inputs.
+        let pairs = expected.iter().filter(|call| call.len() == 2).count();
+        assert_eq!(found.len(), 1 << pairs, "{name}");
+        for mut calls in arrivals {
+            for call in &mut calls {
+                call.sort_unstable();
+            }
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -1169,7 +1261,8 @@ fn both_histories_of_a_scenario_are_checked() {
         .into_iter()
         .filter(|scenario| scenario.name == name)
         .collect();
-    scenarios::check(&[name], |inputs| {
+    scenarios::check(&[name], |calls| {
+        let inputs = calls.concat();
         lengths.borrow_mut().insert(inputs.len());
         let part = parts
             .iter()
