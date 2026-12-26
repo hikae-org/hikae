@@ -59,8 +59,10 @@ pub enum Op {
         /// The [`Pin`](Op::Pin) operations, not the versions they keep.
         pins: Vec<VersionId>,
     },
-    /// The answer that an entry is not needed. The other operations of that entry do not run, and
-    /// there is no message about it. In all other ways it is like an entry without operations.
+    /// The answer that an entry is not needed. Its [`Create`](Op::Create), [`Put`](Op::Put),
+    /// [`Move`](Op::Move), [`Delete`](Op::Delete), [`Pin`](Op::Pin) and [`Unpin`](Op::Unpin)
+    /// operations do not run, and there is no message about it. Its other operations stay as they
+    /// are.
     ///
     /// The entry with the answer does not wait for `entry` and does not come after it. The answer
     /// has no effect once its author is removed, or if a [`Restate`](Op::Restate) lifts it.

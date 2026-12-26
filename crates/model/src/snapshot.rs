@@ -90,14 +90,19 @@ pub struct Snapshot {
     pub notices: BTreeSet<Notice>,
     /// Questions that nobody can ask yet. Each is about a `Delete` or an `Unpin` of a removed device
     /// and one version that it would close, or one pin that it would cancel. The value has the
-    /// entries that it waits for: named by the list of a removal of this device, and missing here or
-    /// unreadable. Until they are here, the files stay as they are, and there is no
+    /// entries that it waits for. They are in the list of a removal of this device, and missing here
+    /// or unreadable. Until they are here, the files stay as they are, and there is no
     /// [`Notice::UnconfirmedDelete`] or [`Notice::UnconfirmedUnpin`] because of this version or pin.
+    ///
+    /// Nothing waits for an entry that the list itself names, or for one before it, once its log is
+    /// closed. For an entry that only a [`Restate`](wire::Op::Restate) of these names, the log of the
+    /// entry with the `Restate` has to be closed.
     ///
     /// Always empty so far.
     pub postponed: BTreeMap<(OpId, OpId), BTreeSet<LogHead>>,
-    /// The entries whose operations do not run because of an answer, a
-    /// [`Settle`](wire::Op::Settle). These are the names of all answers that are in force and that
+    /// The entries whose `Create`, `Put`, `Move`, `Delete`, `Pin` and `Unpin` operations do not run
+    /// because of an answer, a [`Settle`](wire::Op::Settle). Their other operations stay as they are.
+    /// These are the names of all answers that are in force and that
     /// no [`Restate`](wire::Op::Restate) has lifted, exactly as they are written, whether such an
     /// entry is here or not.
     ///

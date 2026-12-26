@@ -320,18 +320,29 @@
 // A Delete of a removed device replaces a version, and an Unpin cancels a Pin, only if the list
 // of at least one RemoveMember record about the device confirms it. This is checked for each
 // version and each Pin. The list has the entries that the record names, those before them, and
-// all that their Restate operations name. It confirms the operation if all of this is true:
+// all that their Restate operations name. Only the entries of this folder count here. The list
+// confirms the operation if all of this is true:
 //
 // - It has both the entry with the operation and the entry of the version or the Pin.
 // - It has no answer about either of them, unless a Restate of an entry in the list that the
-//   record names, or of one before it, lifts the answer.
-// - It has no other entry that has replaced the version or the Pin.
+//   record names, or of one before it, lifts the answer. For this, it does not matter whether the
+//   entry with the Restate acts here. It also does not matter who wrote the answer, or whether it
+//   is in force.
+// - It has no other entry that has replaced the version or the Pin: with a Put that has the
+//   version in its `base`, for a directory with a new Create and a Delete of the earlier one, for
+//   a Pin with an Unpin and a new Pin. Another Delete, or an Unpin alone, is no replacement.
 // - All its entries are here and can be read.
 //
 // The lists of two records are not put together. If no list confirms the operation, the version
-// or the Pin stays. If an entry of a list is not here or cannot be read, and it is still awaited,
-// the user sees which one, and the files stay as they are. Otherwise the user is asked. The
-// answer is written with usual operations, so a later removal does not undo it.
+// or the Pin stays, and the other operations of the entry run. If something else has already
+// closed the version or cancelled the Pin, there is nothing to ask. If an entry of any list is
+// not here or cannot be read, and it is still awaited, the user sees which one, and the files
+// stay as they are. Otherwise the user is asked. The answer is written with usual operations, so
+// a later removal does not undo it.
+//
+// An entry that the record itself names, or one before it, is awaited until its log is closed. An
+// entry that only a Restate names is awaited until the log of the entry with the Restate is
+// closed.
 //
 //
 // LOST ENTRIES
@@ -356,9 +367,13 @@
 //
 // The user answers in one of two ways:
 //
-// - Restore the changes, all of them or those up to an entry. A device names the entries in a
-//   Restate, without those that cannot be read, and writes into `against` the entries with the
-//   answers about them that it knows, except those of removed devices.
+// - Restore the changes, all of them or those up to an entry. A device names the entries in
+//   Restate operations, but not those that cannot be read, because it would wait for them. It
+//   also does not name a declined entry inside the chain that the user has not restored. The
+//   count cannot go past such an entry, so another Restate begins before it. The device writes
+//   into `against` the entries with all answers about the named ones that are here, whether they
+//   are in force or not, except the answers of removed devices. If there are more than 1000, the
+//   others go into the next entries, with the same names.
 // - The changes are not needed. A device writes a Settle for each entry of the chain that there
 //   is a message about.
 //
@@ -558,8 +573,9 @@ message Ack {
 // which versions are kept begins with the Unpin. Only the limit of space for entries of a removed
 // device still applies, see "Ends of logs" above.
 //
-// Until the entry of the version acts, such a Pin is not in force in the state of the folder.
-// But it already holds back cleaning up, and the history has to show the version, marked as lost.
+// Until the entry of the version acts and is not declined, such a Pin is not in force in the state
+// of the folder. But it already holds back cleaning up, and the history has to show the version,
+// marked as lost.
 // This is a draft too: there is no history and no cleaning up yet.
 message Pin {
   bytes node = 1; // 16 bytes, required
