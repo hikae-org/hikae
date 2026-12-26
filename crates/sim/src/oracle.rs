@@ -472,10 +472,10 @@ impl<'a> Known<'a> {
             let Some(named) = self.entries.get(&name.hash).copied() else {
                 return false;
             };
-            if !is_read(named) || acting.contains(&named.hash) {
-                return false;
-            }
-            if !ops(named).any(|(_, op)| is_change(op)) {
+            // An unreadable entry has no changes that anybody could know. In a right state, what is
+            // checked below never fits an acting entry: it is not lost, and nothing acts behind a
+            // damaged or missing one.
+            if !ops(named).any(|(_, op)| is_change(op)) || acting.contains(&named.hash) {
                 return false;
             }
             if chains.iter().any(|chain| chain.contains(&named)) {
