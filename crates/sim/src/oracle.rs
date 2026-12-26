@@ -450,8 +450,8 @@ impl<'a> Known<'a> {
 
     /// Whether a device may write every `Settle` of this entry.
     ///
-    /// All settled entries have to be there, readable and not acting. The user has to be asked about
-    /// all that have changes, in one message. Or else the device remembers them as its own ones,
+    /// All settled entries have to be there, readable and not acting, and have changes. The user has to
+    /// be asked about them in one message. Or else the device remembers them as its own ones,
     /// behind a damaged or missing entry, and has written again what is in them. If the user was
     /// asked, nobody can tell whether something is missing or the user does not need it.
     pub(crate) fn may_settle(
@@ -475,8 +475,10 @@ impl<'a> Known<'a> {
             if !is_read(named) || acting.contains(&named.hash) {
                 return false;
             }
-            let is_changing = ops(named).any(|(_, op)| is_change(op));
-            if !is_changing || chains.iter().any(|chain| chain.contains(&named)) {
+            if !ops(named).any(|(_, op)| is_change(op)) {
+                return false;
+            }
+            if chains.iter().any(|chain| chain.contains(&named)) {
                 continue;
             }
             if !wrote.contains(&named.hash) || !self.is_broken_before(named.hash) {
@@ -920,6 +922,39 @@ mod tests {
         assert!(with(false, all.clone()));
         assert!(!with(true, all));
         assert!(with(true, vec![settle(x3), settle(x1)]));
+    }
+
+    /// The user is only asked about lost entries with changes, and answers nothing else.
+    #[test]
+    fn nobody_settles_what_is_not_lost() {
+        let is_right = |x1: Option<Content>, ops: Vec<Op>, offered: bool| {
+            let mut story = Story::default();
+            let x1 = match x1 {
+                None => story.write(X, None, &[], ops),
+                Some(content) => story.unreadable(X, None, content),
+            };
+            story.cut_device(X.0, &[]);
+            story.write(A, None, &[], vec![settle(x1)]);
+            may_settle(&story, &[x1][..usize::from(offered)], &[])
+        };
+        assert!(is_right(None, vec![rename("b")], true));
+        assert!(!is_right(None, vec![rename("b")], false));
+        assert!(!is_right(None, vec![], false), "there are no changes");
+        for content in [Content::Locked, Content::NewerFormat, Content::Damaged] {
+            assert!(
+                !is_right(Some(content), vec![], false),
+                "nobody can read it"
+            );
+        }
+        // The entry of B acts. Even a wrong message about it changes nothing.
+        for ops in [vec![], vec![rename("b")]] {
+            let mut story = Story::default();
+            let b1 = story.write(B, None, &[], ops);
+            story.write(A, None, &[], vec![settle(b1)]);
+            for messages in [&[][..], &[b1]] {
+                assert!(!may_settle(&story, messages, &[b1]), "{messages:?}");
+            }
+        }
     }
 
     /// An own entry that only waits can still act.
