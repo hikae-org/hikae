@@ -302,29 +302,67 @@ fn only_source_files_of_the_reference_are_read() {
     assert_eq!(found, ["super::super::Entry;"]);
 }
 
-/// The list of what is switched off says everything, and nothing that runs after all.
+/// The tests that are ignored although nothing is switched off: the file, the name, and the reason.
+const NOT_IN_THE_USUAL_RUN: &[(&str, &[&str], &str)] = &[
+    (
+        "crates/sim/tests/cut_rules.rs",
+        &[
+            "large_histories_with_two_cuts",
+            "large_histories_with_one_cut",
+            "large_histories_with_six_entries",
+            "large_losses",
+            "large_forks",
+            "large_circles",
+            "large_settled_names",
+            "large_raids",
+            "large_double_raids",
+            "large_losses_of_vouched_entries",
+            "large_number_of_long_histories",
+        ],
+        "takes minutes",
+    ),
+    (
+        "crates/sim/tests/cut_rules.rs",
+        &["large_deletions_by_number"],
+        "takes long in a debug build",
+    ),
+    (
+        "crates/sim/tests/model.rs",
+        &["time_per_entry_hardly_grows"],
+        "measures time, so it needs a quiet machine",
+    ),
+    (
+        "tests/adversarial/cuts.rs",
+        &["small_entries_do_not_repeat_the_whole_folder"],
+        "open: each small entry takes about as long as the whole folder",
+    ),
+];
+
+/// Every test that is ignored is in one of the two lists, with its reason. So nobody can switch off a
+/// test without a word, and what is switched off cannot run after all.
 #[test]
-fn tests_that_are_switched_off_are_listed() {
+fn every_ignored_test_is_listed() {
     let mut ignored = BTreeSet::new();
-    for dir in [
-        "crates/sim/tests",
-        "crates/sim/src",
-        "crates/model/src",
-        "tests/adversarial",
-    ] {
-        find_switched_off(&workspace_root().join(dir), &mut ignored);
+    for dir in ["crates", "tests", "fuzz"] {
+        find_ignored(&workspace_root().join(dir), &mut ignored);
     }
-    let listed = switched_off::TESTS.iter();
-    let listed = listed.map(|(file, name, why)| [*file, *name, *why].map(str::to_owned));
-    assert_eq!(ignored, listed.collect());
+    let row = |file: &str, name: &str, why: &str| [file, name, why].map(str::to_owned);
+    let off = switched_off::TESTS.iter();
+    let off = off.map(|(file, name, why)| row(file, name, why));
+    let long = NOT_IN_THE_USUAL_RUN.iter();
+    let long = long.flat_map(|(file, names, why)| names.iter().map(|name| row(file, name, why)));
+    assert_eq!(ignored, off.chain(long).collect());
 }
 
-/// The file, the name and the reason of every test that is ignored for one of the reasons in the list.
-fn find_switched_off(dir: &Path, found: &mut BTreeSet<[String; 3]>) {
+/// The file, the name and the reason of every ignored test in this directory.
+fn find_ignored(dir: &Path, found: &mut BTreeSet<[String; 3]>) {
     for entry in fs::read_dir(dir).expect("source directory") {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
-            find_switched_off(&path, found);
+            // Not what a build has put there.
+            if path.file_name().is_some_and(|name| name != "target") {
+                find_ignored(&path, found);
+            }
             continue;
         }
         if path.extension().is_none_or(|ext| ext != "rs") {
@@ -335,19 +373,97 @@ fn find_switched_off(dir: &Path, found: &mut BTreeSet<[String; 3]>) {
             .strip_prefix(workspace_root())
             .expect("in the workspace");
         let file = file.to_str().expect("a plain name").replace('\\', "/");
-        let reasons = [
-            switched_off::COUNT,
-            switched_off::ORDER,
-            switched_off::AGAIN,
-        ];
-        for why in reasons {
-            let attribute = format!("#[ignore = \"{why}\"]");
-            for (at, _) in source.match_indices(&attribute) {
-                let (_, after) = source[at..].split_once("fn ").expect("a test");
-                let name = after.split_once('(').expect("a function").0;
-                found.insert([file.clone(), name.to_owned(), why.to_owned()]);
+        for (name, why) in ignored_in(&source) {
+            found.insert([file.clone(), name, why]);
+        }
+    }
+}
+
+/// The name and the reason of every test in this source that has `ignore` in an attribute. Without a
+/// reason, that is empty. An attribute has to begin its line, as the formatter wants it.
+fn ignored_in(source: &str) -> Vec<(String, String)> {
+    let source = source.replace("\r\n", "\n");
+    let mut found = Vec::new();
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let at = start;
+        start += line.len();
+        // There can be several in one line.
+        let mut rest = source[at..].trim_start_matches(' ');
+        while rest.starts_with("#[") {
+            let (attribute, after) = split_attribute(rest);
+            rest = after.trim_start_matches(' ');
+            if let Some(why) = reason(attribute) {
+                let (_, name) = after.split_once("fn ").expect("a test");
+                let name = name.split_once('(').expect("a function").0;
+                found.push((name.to_owned(), why.to_owned()));
             }
         }
+    }
+    found
+}
+
+/// `None` if the attribute does not have `ignore`.
+fn reason(attribute: &str) -> Option<&str> {
+    // Every other part is in quotes.
+    let mut parts = attribute.split('"');
+    while let Some(code) = parts.next() {
+        let quoted = parts.next().unwrap_or_default();
+        let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '_');
+        if words.any(|word| word == "ignore") {
+            let has_reason = code.trim_end().ends_with('=');
+            return Some(if has_reason { quoted } else { "" });
+        }
+    }
+    None
+}
+
+/// The attribute that this text begins with, and what comes after it.
+fn split_attribute(text: &str) -> (&str, &str) {
+    let mut depth = 0;
+    let mut is_quoted = false;
+    for (at, c) in text.char_indices() {
+        match c {
+            '"' => is_quoted = !is_quoted,
+            '[' if !is_quoted => depth += 1,
+            ']' if !is_quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return text.split_at(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("an attribute does not end: {text}");
+}
+
+#[test]
+fn every_way_to_ignore_a_test_is_noticed() {
+    for (source, why) in [
+        ("#[test]\n#[ignore]\nfn a() {}", Some("")),
+        ("#[ignore]\n#[test]\nfn a() {}", Some("")),
+        ("#[test]\r\n#[ignore]\r\nfn a() {}", Some("")),
+        ("    #[test] #[ignore]\n    fn a() {}", Some("")),
+        (
+            "#[test]\n#[ignore = \"why [so]\"]\nfn a() {}",
+            Some("why [so]"),
+        ),
+        ("#[test]\n#[cfg_attr(windows, ignore)]\nfn a() {}", Some("")),
+        (
+            "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"why\"\n)]\nfn a() {}",
+            Some("why"),
+        ),
+        ("#[test]\nfn a() {}", None),
+        (
+            "#[test]\n#[should_panic(expected = \"ignore\")]\nfn a() {}",
+            None,
+        ),
+        ("// #[ignore]\n#[test]\nfn a() {}", None),
+        ("#[test]\nfn ignore() {}", None),
+    ] {
+        let expected = why.map(|why| ("a".to_owned(), why.to_owned()));
+        assert_eq!(ignored_in(source), Vec::from_iter(expected), "{source}");
     }
 }
 

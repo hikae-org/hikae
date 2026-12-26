@@ -5916,7 +5916,7 @@ fn large_losses() {
 
 /// X writes everything again after a loss, and other devices have received any part of it.
 #[test]
-#[ignore = "an author names lost entries again with Restate and does not write them again"]
+#[ignore = "an author names lost entries again with Restate and does not write them again; also takes minutes"]
 fn large_losses_of_the_author() {
     for (histories, entries) in [(each_change(&in_a_row(3)), 3), (each_tree(&in_a_row(4)), 4)] {
         let count = AtomicU64::new(0);
@@ -5940,7 +5940,7 @@ const THREE_BRANCHES: &Shape = &[None, Some(0), Some(0), Some(0)];
 /// The old log of X has two branches, or three. They start with a common entry or without one, or
 /// with two common ones. Any entry can be broken.
 #[test]
-#[ignore = "an author names lost entries again with Restate and does not write them again"]
+#[ignore = "an author names lost entries again with Restate and does not write them again; also takes minutes"]
 fn large_losses_of_two_branches() {
     let few = |shape: &Shape| each_change_of(shape, |_| CHANGES_OF_BRANCHES.to_vec());
     check_branches("no common entry", &each_change(&[None, None]), 2);
@@ -5952,7 +5952,7 @@ fn large_losses_of_two_branches() {
 
 /// The same for folders that the branches move.
 #[test]
-#[ignore = "an author names lost entries again with Restate and does not write them again"]
+#[ignore = "an author names lost entries again with Restate and does not write them again; also takes minutes"]
 fn large_folders_of_two_branches() {
     check_branches("a common entry", &each_tree(TWO_BRANCHES), 3);
     check_branches("a longer branch", &each_tree(LONGER_BRANCH), 4);

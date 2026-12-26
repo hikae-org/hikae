@@ -10,6 +10,9 @@ pub const COUNT: &str = "a Settle names one entry, so there is nothing to count"
 pub const ORDER: &str = "a Settle for no entry, or for a row of them, only gave the order";
 pub const AGAIN: &str =
     "an author names lost entries again with Restate and does not write them again";
+/// The same for a test that was not a part of the usual run before either. If it comes back, it has to
+/// stay ignored because it takes minutes.
+pub const AGAIN_AND_LONG: &str = "an author names lost entries again with Restate and does not write them again; also takes minutes";
 
 /// The function that builds a scenario, the name of the scenario, and the reason. If another function
 /// builds a scenario with the same name, that one still runs.
@@ -138,12 +141,12 @@ pub const SCENARIOS: &[(&str, &str, &str)] = &[
     (
         "new_log_starts_while_the_old_one_waits",
         "new_log_comes_after_an_entry_that_waits",
-        AGAIN,
+        ORDER,
     ),
     (
         "new_log_comes_after_an_entry_that_waits",
         "new_log_comes_after_an_entry_that_waits",
-        AGAIN,
+        ORDER,
     ),
 ];
 
@@ -166,9 +169,9 @@ pub const TESTS: &[(&str, &str, &str)] = &[
     ),
     (CUT_RULES, "author_moves_folders_again", AGAIN),
     (CUT_RULES, "new_move_that_loses_is_found", AGAIN),
-    (CUT_RULES, "large_losses_of_the_author", AGAIN),
-    (CUT_RULES, "large_losses_of_two_branches", AGAIN),
-    (CUT_RULES, "large_folders_of_two_branches", AGAIN),
+    (CUT_RULES, "large_losses_of_the_author", AGAIN_AND_LONG),
+    (CUT_RULES, "large_losses_of_two_branches", AGAIN_AND_LONG),
+    (CUT_RULES, "large_folders_of_two_branches", AGAIN_AND_LONG),
     (
         CUT_RULES,
         "branch_that_the_author_does_not_know_is_concurrent",

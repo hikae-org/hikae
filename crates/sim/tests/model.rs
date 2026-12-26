@@ -4632,27 +4632,43 @@ fn settle_counts_what_is_here() {
         }
         assert_eq!(lost(&state), heads(&story, &[x2]), "{content:?}");
     }
+}
 
-    // The log, the number and the hash of the name have to belong together.
-    let misplaced = |change: &dyn Fn(&mut LogHead)| {
+/// The log, the number and the hash of a name have to belong together. Otherwise the answer is about
+/// an entry that is not here, and the message stays.
+#[test]
+fn answer_with_a_wrong_name_ends_no_message() {
+    let (mut story, [.., x5, x6]) = lost_chain();
+    let b1 = story.write(B, None, &[], vec![settle(x6)]);
+    let state_after = |inputs: &[Input]| {
+        let mut state = new_state();
+        for input in inputs {
+            give(&mut state, input.clone());
+        }
+        state
+    };
+    let lost_with = |change: &dyn Fn(&mut LogHead)| {
         let mut entry = entry(&story, b1);
         let Content::Opened(body) = &mut entry.content else {
             unreachable!()
         };
-        let Op::Settle { entry: last } = &mut body.ops[0] else {
+        let Op::Settle { entry: name } = &mut body.ops[0] else {
             unreachable!()
         };
-        change(last);
-        let mut state = state_of(&story.without(b1));
-        state.insert([entry]);
-        lost(&state)
+        change(name);
+        let others = story.without(b1).build().into_iter();
+        let mut inputs: Vec<Input> = others.chain([Input::Entry(entry)]).collect();
+        let last = lost(&state_after(&inputs));
+        inputs.rotate_right(1);
+        assert_eq!(lost(&state_after(&inputs)), last, "the answer comes first");
+        last
     };
-    assert_eq!(misplaced(&|_| {}), heads(&story, &[x2]));
-    let whole = heads(&story, &[x6]);
-    assert_eq!(misplaced(&|last| last.entry.seq = 5), whole);
-    assert_eq!(misplaced(&|last| last.entry.incarnation = 2), whole);
-    assert_eq!(misplaced(&|last| last.entry.device = Y.0), whole);
-    assert_eq!(misplaced(&|last| last.hash = Hash32([9; 32])), whole);
+    assert_eq!(lost_with(&|_| {}), heads(&story, &[x5]));
+    let stays = heads(&story, &[x6]);
+    assert_eq!(lost_with(&|name| name.entry.seq = 5), stays);
+    assert_eq!(lost_with(&|name| name.entry.incarnation = 2), stays);
+    assert_eq!(lost_with(&|name| name.entry.device = Y.0), stays);
+    assert_eq!(lost_with(&|name| name.hash = Hash32([9; 32])), stays);
 }
 
 /// The entry before X:2 is missing. When X:2 can be read better than before, the message can begin, end
