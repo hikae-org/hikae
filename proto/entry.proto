@@ -245,13 +245,15 @@
 // - After a fork, at an entry of any branch.
 //
 // In a closed log, the user does not see damaged and missing entries as errors any more, and also
-// not a Restate that waits for one. The user can restore the changes that come after them. This
-// is so while every entry of the log that acts by itself is covered by at least one end. If the
-// log has gone on after that, the errors are shown again. To end this, close the log once more at
-// the last entry of every branch that acts by itself.
+// not a Restate that names one. The user can restore the changes that come after them. This is so
+// while every entry of the log that acts by itself is covered by at least one end. If the log has
+// gone on after that, the errors are shown again. To end this, close the log once more at the
+// last entry of every branch that acts by itself.
 //
 // Closing a log does not hide an entry that counts and waits for its `deps`, for an epoch secret
-// or for an update of the program.
+// or for an update of the program. It also does not hide a Restate that waits only for named
+// entries without a secret or in a newer format. If one of the named entries is damaged or
+// missing, the entry with the Restate is lost in a closed log, and the user sees that instead.
 //
 // What holds back checkpoints and cleaning up:
 //
@@ -270,7 +272,8 @@
 //   Restate of an entry that counts names it. Then the entry itself does not have to be accepted.
 //
 // All this time the user is told which entry it is. If nobody can read an entry, remove its
-// author: the record names only entries that act.
+// author: the record names only entries that act. If a Restate waits for such an entry, remove
+// the author of the entry with the Restate.
 //
 //
 // WHICH ENTRIES ACT
@@ -356,7 +359,8 @@
 //   damaged or missing entry.
 //
 // Until the log is closed, the user sees that the branch has stopped, and which entry it needs.
-// Only that entry or closing the log ends this message.
+// Only that entry ends this message, or closing the log if an entry is damaged or missing. For the
+// third reason, one damaged or missing entry is enough, whatever the other named entries are.
 //
 // To find what to tell the user, first leave out the declined entries, and those without a
 // Create, Put, Move, Delete, Pin or Unpin. The other lost entries of one branch that have no
