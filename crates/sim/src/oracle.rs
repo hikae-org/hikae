@@ -62,14 +62,14 @@ pub fn lost_versions(run: &Run, end: &Snapshot) -> Vec<OpId> {
                     is_there(*node, id)
                 }
                 Op::Delete { .. } if !may_delete => {
-                    let mut waiting = named_by(id, change);
-                    end.notices.contains(&Notice::UnconfirmedDelete(id))
-                        || !waiting.any(|(node, version)| is_open(end, node, version))
+                    let mut left = named_by(id, change)
+                        .filter(|(node, version)| is_open(end, *node, *version));
+                    left.all(|(_, version)| is_asked(end, id, version))
                 }
                 Op::Unpin { .. } if !may_delete => {
-                    let mut waiting = named_by(id, change);
-                    end.notices.contains(&Notice::UnconfirmedUnpin(id))
-                        || !waiting.any(|(node, pin)| is_pinned(end, node, pin))
+                    let mut left =
+                        named_by(id, change).filter(|(node, pin)| is_pinned(end, *node, *pin));
+                    left.all(|(_, pin)| is_asked(end, id, pin))
                 }
                 _ => true,
             };
@@ -109,6 +109,17 @@ fn is_open(end: &Snapshot, node: NodeId, id: OpId) -> bool {
 fn is_pinned(end: &Snapshot, node: NodeId, pin: OpId) -> bool {
     let mut pins = end.pins.get(&node).into_iter().flatten();
     pins.any(|(id, _)| *id == pin)
+}
+
+/// Whether the user is asked if this `Delete` closes the version, or if this `Unpin` cancels the pin.
+fn is_asked(end: &Snapshot, by: OpId, about: OpId) -> bool {
+    end.notices.iter().any(|notice| match notice {
+        Notice::UnconfirmedDelete { delete, versions } => {
+            *delete == by && versions.contains(&about)
+        }
+        Notice::UnconfirmedUnpin { unpin, pins } => *unpin == by && pins.contains(&about),
+        _ => false,
+    })
 }
 
 /// The entries and cuts that somebody has.
@@ -256,11 +267,13 @@ impl<'a> Known<'a> {
         for entry in acting.iter().map(|hash| &self.entries[hash]) {
             let may_delete = self.may_delete(entry);
             for (id, change) in ops(entry) {
-                let is_unconfirmed = matches!(change, Op::Delete { .. })
-                    && (!may_delete || end.notices.contains(&Notice::UnconfirmedDelete(id)));
-                let closes = matches!(change, Op::Put { .. } | Op::Delete { .. });
-                if closes && !is_unconfirmed {
-                    closed.extend(named_by(id, change));
+                match change {
+                    Op::Put { .. } => closed.extend(named_by(id, change)),
+                    Op::Delete { .. } if may_delete => {
+                        let named = named_by(id, change);
+                        closed.extend(named.filter(|(_, version)| !is_asked(end, id, *version)));
+                    }
+                    _ => {}
                 }
             }
         }

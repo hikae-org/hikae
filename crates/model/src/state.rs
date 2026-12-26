@@ -429,11 +429,21 @@ impl FolderState {
     fn unconfirmed(&self) -> impl Iterator<Item = Notice> {
         let ops = self.logs.powerless().flat_map(|no| self.logs.ops(no));
         ops.filter_map(|(no, op)| {
-            self.undecided(no, op).next()?;
+            let asked = self.undecided(no, op).map(|(about, _)| self.logs.id(about));
+            let asked: BTreeSet<OpId> = asked.collect();
+            if asked.is_empty() {
+                return None;
+            }
             let id = self.logs.id(no);
             match op {
-                Op::Delete { .. } => Some(Notice::UnconfirmedDelete(id)),
-                Op::Unpin { .. } => Some(Notice::UnconfirmedUnpin(id)),
+                Op::Delete { .. } => Some(Notice::UnconfirmedDelete {
+                    delete: id,
+                    versions: asked,
+                }),
+                Op::Unpin { .. } => Some(Notice::UnconfirmedUnpin {
+                    unpin: id,
+                    pins: asked,
+                }),
                 _ => None,
             }
         })

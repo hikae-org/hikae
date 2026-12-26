@@ -187,6 +187,22 @@ fn versions(state: &Snapshot, node: NodeId) -> Vec<OpId> {
     versions.iter().map(|version| version.id).collect()
 }
 
+/// The question whether this `Delete` closes one version.
+fn asks_to_delete(delete: OpId, version: OpId) -> Notice {
+    Notice::UnconfirmedDelete {
+        delete,
+        versions: [version].into(),
+    }
+}
+
+/// The question whether this `Unpin` cancels one pin.
+fn asks_to_unpin(unpin: OpId, pin: OpId) -> Notice {
+    Notice::UnconfirmedUnpin {
+        unpin,
+        pins: [pin].into(),
+    }
+}
+
 fn parent(state: &Snapshot, node: NodeId) -> Option<NodeId> {
     let place = state.nodes[&node].place.as_ref();
     place.map(|(parent, _)| *parent)
@@ -845,8 +861,8 @@ mod corners_without_a_scenario {
                 hashes(&s, &[a1, b1])
             );
             let questions = BTreeSet::from([
-                Notice::UnconfirmedDelete(id(&s, x1, 1)),
-                Notice::UnconfirmedUnpin(id(&s, x1, 2)),
+                asks_to_delete(id(&s, x1, 1), id(&s, a1, 1)),
+                asks_to_unpin(id(&s, x1, 2), id(&s, a1, 2)),
             ]);
             (state, questions, Notice::Recoverable(head(&s, x2)))
         };
@@ -872,24 +888,29 @@ mod corners_without_a_scenario {
     struct Question {
         change: fn(StepNo) -> Op,
         keep: fn(StepNo) -> Vec<Op>,
-        notice: fn(OpId) -> Notice,
+        notice: fn(OpId, OpId) -> Notice,
+        /// The operation of A:1 that X would undo.
+        about: u16,
     }
 
     const QUESTIONS: [Question; 3] = [
         Question {
             change: |a1| delete(F, &[version(a1, 1)]),
             keep: |a1| vec![put(F, &[version(a1, 1)], 1)],
-            notice: Notice::UnconfirmedDelete,
+            notice: asks_to_delete,
+            about: 1,
         },
         Question {
             change: |a1| delete(D, &[version(a1, 3)]),
             keep: |a1| vec![create(D, ROOT, "d"), delete(D, &[version(a1, 3)])],
-            notice: Notice::UnconfirmedDelete,
+            notice: asks_to_delete,
+            about: 3,
         },
         Question {
             change: |a1| unpin(F, &[version(a1, 2)]),
             keep: |a1| vec![pin(F, version(a1, 1)), unpin(F, &[version(a1, 2)])],
-            notice: Notice::UnconfirmedUnpin,
+            notice: asks_to_unpin,
+            about: 2,
         },
     ];
 
@@ -904,7 +925,13 @@ mod corners_without_a_scenario {
     /// to be asked. Another `Settle` does not change this.
     #[test]
     fn settle_does_not_hide_a_question() {
-        for Question { change, notice, .. } in QUESTIONS {
+        for Question {
+            change,
+            notice,
+            about,
+            ..
+        } in QUESTIONS
+        {
             let (mut s, a1) = pinned_file_and_folder();
             let x1 = s.write(X, None, &[a1], vec![change(a1)]);
             s.cut_device(X.0, &[]);
@@ -912,7 +939,7 @@ mod corners_without_a_scenario {
             assert_eq!(state_of(&s).notices, BTreeSet::new());
 
             s.write(C, None, &[a1, x1], vec![]);
-            let question = BTreeSet::from([notice(id(&s, x1, 0))]);
+            let question = BTreeSet::from([notice(id(&s, x1, 0), id(&s, a1, about))]);
             assert_eq!(state_of(&s).notices, question);
             s.write(B, Some(b1), &[x1], vec![settle(x1)]);
             let state = state_of(&s);
@@ -973,8 +1000,10 @@ mod corners_without_a_scenario {
             s.cut_device(X.0, &[]);
             s.cut_device(C.0, &[]);
             let lost = Notice::Recoverable(head(&s, c1));
-            let asked = (question.notice)(id(&s, x1, 0));
-            assert_eq!(state_of(&s).notices, BTreeSet::from([asked, lost]));
+            let about = id(&s, a1, question.about);
+            let asked = (question.notice)(id(&s, x1, 0), about);
+            let both = BTreeSet::from([asked.clone(), lost.clone()]);
+            assert_eq!(state_of(&s).notices, both);
 
             // Now the change of X:1 has an effect, but there is still a message.
             let mut covered = s.clone();
@@ -989,7 +1018,7 @@ mod corners_without_a_scenario {
             let questions = if i == 0 {
                 BTreeSet::new()
             } else {
-                BTreeSet::from([asked, (question.notice)(id(&s, c1, 1))])
+                BTreeSet::from([asked, (question.notice)(id(&s, c1, 1), about)])
             };
             assert_eq!(state.notices, questions);
         }
@@ -1815,10 +1844,10 @@ fn confirmed_deletion_is_not_reported() {
     let x1 = s.write(X, None, &[a1], ops());
     let b1 = s.write(B, None, &[a1, x1], vec![]);
     s.cut_device(X.0, &[]);
-    let deletion = Notice::UnconfirmedDelete(id(&s, x1, 0));
-    let unpin = Notice::UnconfirmedUnpin(id(&s, x1, 1));
+    let deletion = asks_to_delete(id(&s, x1, 0), id(&s, a1, 1));
+    let unpin = asks_to_unpin(id(&s, x1, 1), id(&s, a1, 2));
     let state = state_of(&s);
-    assert_eq!(state.notices, BTreeSet::from([deletion, unpin]));
+    assert_eq!(state.notices, BTreeSet::from([deletion, unpin.clone()]));
     assert!(state.nodes[&F].shown && state.pins.contains_key(&F));
 
     let b2 = s.write(B, Some(b1), &[], vec![ops().remove(0)]);
@@ -1844,8 +1873,11 @@ fn number_is_enough_for_a_deletion_while_the_end_is_missing() {
         let state = state_of(&s);
         assert_eq!(state.logs[&X].end, LogEnd::Waiting);
         assert_eq!(state.nodes[&F].shown, !acts, "{named}");
-        let waiting = Notice::UnconfirmedDelete(id(&s, x1, 0));
-        assert_eq!(state.notices.contains(&waiting), !acts, "{named}");
+        let mut questions = state.notices;
+        questions.retain(|notice| matches!(notice, Notice::UnconfirmedDelete { .. }));
+        let question = asks_to_delete(id(&s, x1, 0), id(&s, a1, 1));
+        let expected = if acts { vec![] } else { vec![question] };
+        assert_eq!(questions, BTreeSet::from_iter(expected), "{named}");
 
         // Closing the log is not a removal and changes nothing.
         s.cut_log(X, Some(x1));

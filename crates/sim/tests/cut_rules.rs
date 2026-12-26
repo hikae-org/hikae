@@ -2860,6 +2860,18 @@ fn with_deletions(items: &[Item]) -> History {
     })
 }
 
+/// The versions about which the user has to decide because of this `Delete`.
+fn questions(state: &Snapshot, by: OpId) -> Vec<OpId> {
+    let asked = state.notices.iter().filter_map(|notice| match notice {
+        Notice::UnconfirmedDelete { delete, versions } if *delete == by => {
+            assert!(!versions.is_empty(), "a question about nothing");
+            Some(versions)
+        }
+        _ => None,
+    });
+    asked.flatten().copied().collect()
+}
+
 fn check_deletions(items: &[Item], most: usize) {
     let history = with_deletions(items);
     let of_thief = history.of_log(1);
@@ -2879,17 +2891,19 @@ fn check_deletions(items: &[Item], most: usize) {
                     let what = || history.describe(here, &cuts);
                     for entry in members(state.acting & of_thief) {
                         let is_deleted = state.snapshot.nodes[&own(entry)].versions.is_empty();
-                        let is_reported =
-                            state
-                                .snapshot
-                                .notices
-                                .contains(&Notice::UnconfirmedDelete(OpId {
-                                    entry: history.entries[entry].hash,
-                                    op: 0,
-                                }));
+                        let delete = OpId {
+                            entry: history.entries[entry].hash,
+                            op: 0,
+                        };
+                        let version = OpId {
+                            entry: history.entries[0].hash,
+                            op: entry as u16,
+                        };
+                        let questions = questions(&state.snapshot, delete);
                         let expected = history.may_delete(entry, here, &cuts);
                         assert_eq!(is_deleted, expected, "#{entry} {}", what());
-                        assert_eq!(is_reported, !expected, "#{entry} {}", what());
+                        let asked = if expected { vec![] } else { vec![version] };
+                        assert_eq!(questions, asked, "#{entry} {}", what());
                     }
                 }
             }
@@ -3247,18 +3261,22 @@ fn confirmed_deletion_counts() {
     let b1 = story.write(B, None, &[a1, x2], vec![]);
     story.cut_device(X.0, &[x1]);
     let state = run(&story.build());
-    let waiting = Notice::UnconfirmedDelete(OpId {
+    let deletion = OpId {
         entry: hash(&story, x2),
         op: 0,
-    });
+    };
+    let asked = OpId {
+        entry: hash(&story, a1),
+        op: 3,
+    };
     assert_eq!(versions(&state, G), [hash(&story, a1)]);
-    assert!(state.notices.contains(&waiting));
+    assert_eq!(questions(&state, deletion), [asked]);
 
     story.write(B, Some(b1), &[], vec![delete(G, &[version(a1, 3)])]);
     let state = run(&story.build());
     assert_eq!(versions(&state, G), []);
     assert!(!state.nodes[&G].shown);
-    assert!(!state.notices.contains(&waiting));
+    assert_eq!(questions(&state, deletion), []);
 }
 
 /// The scenario `unnamed_entry_past_a_removal_is_offered`, then the user of B restores what came

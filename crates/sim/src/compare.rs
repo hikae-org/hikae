@@ -658,8 +658,8 @@ fn differences(old: &Snapshot, new: &Snapshot, run: &Run) -> (BTreeSet<NodeId>, 
                 nodes.insert(*id);
             }
             Notice::MoveSkipped(id)
-            | Notice::UnconfirmedDelete(id)
-            | Notice::UnconfirmedUnpin(id) => nodes.extend(node_of(run, *id)),
+            | Notice::UnconfirmedDelete { delete: id, .. }
+            | Notice::UnconfirmedUnpin { unpin: id, .. } => nodes.extend(node_of(run, *id)),
             Notice::Forked(id) => {
                 logs.insert(*id);
             }

@@ -642,6 +642,24 @@ impl Expected {
         self.state.notices.insert(notice);
     }
 
+    /// The user has to decide whether this `Delete` closes these versions.
+    fn unconfirmed_delete(&mut self, (step, op): (StepNo, u16), versions: &[(StepNo, u16)]) {
+        let versions = versions.iter().map(|(step, op)| self.id(*step, *op));
+        self.notice(Notice::UnconfirmedDelete {
+            versions: versions.collect(),
+            delete: self.id(step, op),
+        });
+    }
+
+    /// The user has to decide whether this `Unpin` cancels these pins.
+    fn unconfirmed_unpin(&mut self, (step, op): (StepNo, u16), pins: &[(StepNo, u16)]) {
+        let pins = pins.iter().map(|(step, op)| self.id(*step, *op));
+        self.notice(Notice::UnconfirmedUnpin {
+            pins: pins.collect(),
+            unpin: self.id(step, op),
+        });
+    }
+
     /// B has nothing to vouch for.
     fn done(self, name: &'static str) -> Scenario {
         Scenario {
@@ -1302,13 +1320,12 @@ fn before_two_deletions(s: &Story, [a1, x1, x2, b1]: [StepNo; 4]) -> Expected {
 /// X:2 acts because of B:1, but no removal covers it, so its deletion needs the owner.
 fn deletion_past_a_removal_waits_for_the_owner() -> Scenario {
     let (mut s, steps) = two_deletions();
-    let [_, x1, x2, _] = steps;
+    let [a1, x1, x2, _] = steps;
     s.cut_device(X.0, &[x1]);
 
     let mut e = before_two_deletions(&s, steps);
     e.hidden(F);
-    let waiting = e.id(x2, 0);
-    e.notice(Notice::UnconfirmedDelete(waiting));
+    e.unconfirmed_delete((x2, 0), &[(a1, 3)]);
     e.done("deletion_past_a_removal_waits_for_the_owner")
 }
 
@@ -1489,8 +1506,7 @@ fn unpin_past_a_removal_waits_for_the_owner() -> Scenario {
     e.file(G, (x1, 0), "g.txt", &[(x1, 1)]);
     let pinned = (e.id(a2, 0), e.id(a1, 1));
     e.state.pins.insert(F, BTreeSet::from([pinned]));
-    let waiting = e.id(x2, 0);
-    e.notice(Notice::UnconfirmedUnpin(waiting));
+    e.unconfirmed_unpin((x2, 0), &[(a2, 0)]);
     e.done("unpin_past_a_removal_waits_for_the_owner")
 }
 
@@ -1683,7 +1699,7 @@ fn entry_after_a_refused_one_waits() -> Scenario {
 }
 
 /// X deletes both files. In f, the version v1 is closed already, but X:1 also names vB, although
-/// B:1 is not in its `deps`. So both deletions would have an effect.
+/// B:1 is not in its `deps`. So both deletions would have an effect, the first one only on vB.
 fn every_unconfirmed_deletion_is_reported() -> Scenario {
     let mut s = Story::default();
     let mut two_files = file(F, "a.txt", "v1");
@@ -1705,10 +1721,8 @@ fn every_unconfirmed_deletion_is_reported() -> Scenario {
     e.closed(X, &[x1]);
     e.file(F, (a1, 0), "a.txt", &[(b1, 0)]);
     e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
-    for op in [0, 1] {
-        let waiting = e.id(x1, op);
-        e.notice(Notice::UnconfirmedDelete(waiting));
-    }
+    e.unconfirmed_delete((x1, 0), &[(b1, 0)]);
+    e.unconfirmed_delete((x1, 1), &[(a1, 3)]);
     e.done("every_unconfirmed_deletion_is_reported")
 }
 
@@ -2622,8 +2636,7 @@ fn settle_does_not_stop_an_entry() -> Scenario {
     e.closed(X, &[x2]);
     e.file(F, (a1, 0), "b.txt", &[(a1, 1)]);
     e.file(G, (a1, 2), "g.txt", &[(a1, 3)]);
-    let waiting = e.id(x2, 0);
-    e.notice(Notice::UnconfirmedDelete(waiting));
+    e.unconfirmed_delete((x2, 0), &[(a1, 3)]);
     e.done("settle_does_not_stop_an_entry")
 }
 
@@ -3028,8 +3041,7 @@ fn question_stays_until_every_pin_is_gone() -> Scenario {
     e.file(F, (a1, 0), "a.txt", &[(a1, 1)]);
     let pinned = (e.id(a3, 0), e.id(a1, 1));
     e.state.pins.insert(F, BTreeSet::from([pinned]));
-    let waiting = e.id(x1, 0);
-    e.notice(Notice::UnconfirmedUnpin(waiting));
+    e.unconfirmed_unpin((x1, 0), &[(a3, 0)]);
     e.done("question_stays_until_every_pin_is_gone")
 }
 

@@ -202,14 +202,20 @@ fn notices(
     notices.extend(forked(logs).into_iter().map(Notice::Forked));
     // The user is asked about a deletion as long as there is something left to delete. A `Settle` is
     // not an answer to this.
-    for (id, versions) in &changes.unconfirmed_deletes {
-        if versions.iter().any(|v| !changes.closed.contains_key(v)) {
-            notices.insert(Notice::UnconfirmedDelete(*id));
+    for (delete, versions) in &changes.unconfirmed_deletes {
+        let mut versions = versions.clone();
+        versions.retain(|version| !changes.closed.contains_key(version));
+        if !versions.is_empty() {
+            let delete = *delete;
+            notices.insert(Notice::UnconfirmedDelete { delete, versions });
         }
     }
-    for (id, pins) in &changes.unconfirmed_unpins {
-        if pins.iter().any(|pin| changes.pins.contains_key(pin)) {
-            notices.insert(Notice::UnconfirmedUnpin(*id));
+    for (unpin, pins) in &changes.unconfirmed_unpins {
+        let mut pins = pins.clone();
+        pins.retain(|pin| changes.pins.contains_key(pin));
+        if !pins.is_empty() {
+            let unpin = *unpin;
+            notices.insert(Notice::UnconfirmedUnpin { unpin, pins });
         }
     }
     let chains = lost::recoverable(logs).into_iter();

@@ -149,8 +149,11 @@ impl Story {
     /// The list of the removal also has the logs of all other devices. It is what an administrator
     /// would have that knows everything written before this step: the last entry of every branch, up to
     /// where the branch goes on in the right places and can be read. Of a device that was removed
-    /// before, only what is kept. The list does not look at `deps`. If an entry waits, or the
-    /// administrator has not seen everything, use
+    /// before, only what is kept.
+    ///
+    /// This list is not exact: it does not look at `deps`. An entry that names a missing one is in
+    /// it, although it waits and does not act for the administrator, and so are those after it. If
+    /// this matters, or the administrator has not seen everything, use
     /// [`cut_device_with_list`](Self::cut_device_with_list).
     pub fn cut_device(&mut self, device: DeviceId, at: &[StepNo]) -> StepNo {
         for step in at {

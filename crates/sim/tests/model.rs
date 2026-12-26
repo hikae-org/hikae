@@ -180,6 +180,24 @@ fn notices(state: &FolderState) -> Vec<Notice> {
     state.snapshot().notices.into_iter().collect()
 }
 
+/// The question whether this `Delete` closes these versions.
+fn asks_to_delete(story: &Story, by: (StepNo, u16), versions: &[(StepNo, u16)]) -> Notice {
+    let versions = versions.iter().map(|(step, op)| op_id(story, *step, *op));
+    Notice::UnconfirmedDelete {
+        delete: op_id(story, by.0, by.1),
+        versions: versions.collect(),
+    }
+}
+
+/// The question whether this `Unpin` cancels these pins.
+fn asks_to_unpin(story: &Story, by: (StepNo, u16), pins: &[(StepNo, u16)]) -> Notice {
+    let pins = pins.iter().map(|(step, op)| op_id(story, *step, *op));
+    Notice::UnconfirmedUnpin {
+        unpin: op_id(story, by.0, by.1),
+        pins: pins.collect(),
+    }
+}
+
 /// Where a node lies and what it is called.
 fn place(state: &FolderState, id: NodeId) -> Option<(NodeId, String)> {
     node(state, id).place
@@ -1074,8 +1092,8 @@ fn different(
                 nodes.insert(*id);
             }
             Notice::MoveSkipped(id)
-            | Notice::UnconfirmedDelete(id)
-            | Notice::UnconfirmedUnpin(id) => {
+            | Notice::UnconfirmedDelete { delete: id, .. }
+            | Notice::UnconfirmedUnpin { unpin: id, .. } => {
                 nodes.insert(node_of(entries, *id));
             }
             Notice::Forked(id) => {
@@ -1303,13 +1321,13 @@ fn random_cuts_reach_the_rules() {
                     "a deletion has to be confirmed",
                     notices
                         .iter()
-                        .any(|n| matches!(n, Notice::UnconfirmedDelete(_))),
+                        .any(|n| matches!(n, Notice::UnconfirmedDelete { .. })),
                 ),
                 (
                     "an unpin has to be confirmed",
                     notices
                         .iter()
-                        .any(|n| matches!(n, Notice::UnconfirmedUnpin(_))),
+                        .any(|n| matches!(n, Notice::UnconfirmedUnpin { .. })),
                 ),
             ] {
                 found.entry(what).or_default();
@@ -5400,8 +5418,8 @@ fn deletion_may_stop_acting() {
     assert!(node(&state, F).shown);
     assert_eq!(state.snapshot().pins.len(), 1);
     let unconfirmed = [
-        Notice::UnconfirmedDelete(op_id(&story, x2, 0)),
-        Notice::UnconfirmedUnpin(op_id(&story, x2, 1)),
+        asks_to_delete(&story, (x2, 0), &[(a1, 1)]),
+        asks_to_unpin(&story, (x2, 1), &[(a2, 0)]),
     ];
     assert_eq!(notices(&state), unconfirmed);
 
@@ -5450,9 +5468,11 @@ fn deletion_before_a_missing_end() {
             give(&mut state, input(&story, *step));
         }
         assert_eq!(node(&state, F).shown, !acts, "{cuts:?}");
-        let notice = Notice::UnconfirmedDelete(op_id(&story, x2, 0));
-        let notices = notices(&state);
-        assert_eq!(notices.contains(&notice), !acts, "{cuts:?}");
+        let mut notices = notices(&state);
+        notices.retain(|notice| matches!(notice, Notice::UnconfirmedDelete { .. }));
+        let question = asks_to_delete(&story, (x2, 0), &[(a1, 1)]);
+        let expected = if acts { vec![] } else { vec![question] };
+        assert_eq!(notices, expected, "{cuts:?}");
     }
 }
 
@@ -5474,8 +5494,8 @@ fn unpin_of_a_pin_without_effect_is_not_reported() {
     let b1 = story.write(B, None, &[x1], vec![]);
     story.cut_device(X.0, &[]);
     let mut state = state_of(&story);
-    let unconfirmed = Notice::UnconfirmedUnpin(op_id(&story, x1, 0));
-    assert_eq!(notices(&state), [unconfirmed]);
+    let unconfirmed = asks_to_unpin(&story, (x1, 0), &[(a1, 0)]);
+    assert_eq!(notices(&state), std::slice::from_ref(&unconfirmed));
     let removal = story.cut_device(Y.0, &[]);
     let changed = give(&mut state, input(&story, removal));
     assert_eq!(changed.nodes, [F].into());
@@ -5979,9 +5999,9 @@ fn unconfirmed() -> (Story, FolderState, [StepNo; 2]) {
         give(&mut state, input);
     }
     let asked = [
-        Notice::UnconfirmedDelete(op_id(&story, x1, 0)),
-        Notice::UnconfirmedDelete(op_id(&story, x1, 1)),
-        Notice::UnconfirmedUnpin(op_id(&story, x1, 2)),
+        asks_to_delete(&story, (x1, 0), &[(a1, 2), (a1, 3)]),
+        asks_to_delete(&story, (x1, 1), &[(a1, 4), (a1, 5)]),
+        asks_to_unpin(&story, (x1, 2), &[(a2, 0), (a2, 1), (a2, 2)]),
     ];
     assert_eq!(notices(&state), asked);
     (story, state, [a1, x1])
@@ -6006,6 +6026,12 @@ fn confirm_names_only_active_versions() {
     // Another device has done a part of it.
     let ops = vec![put(F, &[named(a1, 2)], 3), unpin(&[pins[0], pins[1]])];
     publish(&mut state, A, vec![ops]);
+    let asked = [
+        asks_to_delete(&story, (x1, 0), &[(a1, 3)]),
+        asks_to_delete(&story, (x1, 1), &[(a1, 4), (a1, 5)]),
+        asks_to_unpin(&story, (x1, 2), &[(a2, 2)]),
+    ];
+    assert_eq!(notices(&state), asked);
     let expected = delete(F, &[named(a1, 3)]);
     assert_eq!(state.confirm_delete(of_file), Some(expected.clone()));
     assert_eq!(state.confirm_unpin(of_pins), Some(unpin(&pins[2..])));

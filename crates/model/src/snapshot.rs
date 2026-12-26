@@ -133,12 +133,18 @@ pub enum LogEnd {
     Closed,
 }
 
-/// If there are several reasons, the first one that fits is given: `Previous`, then an
-/// unreadable content, then `Dependencies`, then `Restated`.
+/// If there are several reasons, only the first one that fits is given, in this order:
+///
+/// 1. `Previous`;
+/// 2. `Locked`, `Damaged` or `NewerFormat`, whichever the content is;
+/// 3. `Dependencies`, with all names in `deps` that make the entry wait;
+/// 4. `Restated`, with all such entries of every `Restate` in it.
+///
+/// So as long as `deps` make the entry wait, nothing is said about its `Restate`s.
 ///
 /// A closed log does not show `Previous`, `Damaged` and `Restated`: [`Notice::Recoverable`] tells
-/// what is lost after them. But a log that has gone past its cuts shows them again. The others are shown in a
-/// closed log too, because such an entry waits and can still act. But the entry has to count, and
+/// what is lost after them. But a log that has gone past its cuts shows them again. The others are
+/// shown in a closed log too, because such an entry waits and can still act. But the entry has to count, and
 /// the entry before it has to act, unless it is the first entry of its log. They say nothing about
 /// the entries after it: some of these can be lost at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +244,7 @@ pub struct FileVersion {
 }
 
 /// Something that the user has to know. What a branch waits for is in [`LogView::stops`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Notice {
     /// This `Move` would have put a node into itself, so it was skipped. All places count for this,
     /// also those of folders that nothing creates, because their `Create` can arrive later.
@@ -265,21 +271,28 @@ pub enum Notice {
     /// Two different entries of this log that count, readable or not, have the same number. Not
     /// shown once the log is closed.
     Forked(LogId),
-    /// This `Delete` of a removed device has no effect, and the user has to decide about it. Its
-    /// entry acts, and at least one version that it would close is still there. As for any `Delete`,
-    /// that is a version of the same node from an acting entry.
+    /// This `Delete` of a removed device has not closed `versions`, and the user has to decide about
+    /// them. Its entry acts, and nothing else has closed them. As for any `Delete`, these are versions
+    /// of the same node from acting entries.
+    ///
+    /// There is at least one. A version that the `Delete` names and that is not here is closed, does
+    /// not act, or needs no decision. So the `Delete` can have an effect on some versions and
+    /// wait for the user because of others.
     ///
     /// To delete, a device writes its own `Delete` of these versions. To keep them, it writes them
     /// again: a `Put` for each different content of a file, or a `Create` of the same folder and
     /// after it a `Delete` of its earlier versions.
-    UnconfirmedDelete(OpId),
-    /// This `Unpin` of a removed device has no effect, and the user has to decide about it. Its
-    /// entry acts, and at least one pin that it would cancel is still in force. The conditions are
-    /// the same as for a `Delete`.
+    UnconfirmedDelete {
+        delete: OpId,
+        versions: BTreeSet<OpId>,
+    },
+    /// This `Unpin` of a removed device has not cancelled `pins`, and the user has to decide about
+    /// them. These are the operations that pin, not the versions that they keep. They are still in
+    /// force, and there is at least one. The conditions are the same as for a `Delete`.
     ///
     /// To unpin, a device writes its own `Unpin`. To keep the version pinned, it writes a new `Pin`
     /// and after it an `Unpin` of the earlier ones.
-    UnconfirmedUnpin(OpId),
+    UnconfirmedUnpin { unpin: OpId, pins: BTreeSet<OpId> },
     /// Two versions of the node have the same contents, but only one is executable.
     ExecDiffers(NodeId),
     /// Changes are lost. A readable entry that does not act is lost in two cases:

@@ -79,7 +79,8 @@ pub enum Cut {
         /// of all devices in this folder. Those of `device` itself are the ends of its logs, and any
         /// other log of it ends before its first entry.
         ///
-        /// Two removals with different lists are two records, even if the ends are the same.
+        /// Two removals with different lists are two records, even if [`ends`](Cut::ends) are the
+        /// same: each list has to confirm a deletion alone, and they are never put together.
         list: LastEntries,
     },
     /// One log was closed. The device stays in the group, and its other logs go on.
@@ -92,7 +93,7 @@ pub enum Cut {
 
 impl Cut {
     /// Where this record says that logs end. For a removal, that is the part of its list about the
-    /// removed device.
+    /// removed device. This is not enough to tell two removals apart.
     pub fn ends(&self) -> LastEntries {
         match self {
             Self::Device { device, list } => {

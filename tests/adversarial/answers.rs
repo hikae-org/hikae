@@ -135,6 +135,7 @@ fn a_folder_without_a_place_can_be_kept() {
     let ops = [(0, D), (1, E)].map(delete).to_vec();
     let x1 = entry(X, None, 11, vec![a1.head()], ops);
     let mut state = FolderState::new(C.0, BTreeSet::new(), []);
+    let created = a1.hash;
     state.insert([a1, x1.clone()]);
     let seen = state.deps_for(C);
     let c1 = entry(C, None, 31, seen, vec![]);
@@ -150,13 +151,22 @@ fn a_folder_without_a_place_can_be_kept() {
             entry: x1.hash,
             op: no,
         };
-        assert!(before.notices.contains(&Notice::UnconfirmedDelete(delete)));
+        let question = Notice::UnconfirmedDelete {
+            delete,
+            versions: [OpId {
+                entry: created,
+                op: no,
+            }]
+            .into(),
+        };
+        assert!(before.notices.contains(&question));
         let ops = state.keep_deleted(delete);
         assert_eq!(ops.len(), 2);
         last = entry(C, Some(&last), 32 + no as u8, vec![], ops);
         state.insert([last.clone()]);
         let after = state.snapshot();
-        assert!(!after.notices.contains(&Notice::UnconfirmedDelete(delete)));
+        let is_question = |notice: &Notice| matches!(notice, Notice::UnconfirmedDelete { delete: by, .. } if *by == delete);
+        assert!(!after.notices.iter().any(is_question));
         assert!(after.nodes[&node].shown);
         assert_eq!(after.nodes[&node].versions.len(), 1);
     }

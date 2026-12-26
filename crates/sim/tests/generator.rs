@@ -2501,8 +2501,10 @@ fn oracle_knows_that_a_deletion_is_unconfirmed() {
         let last = if missing.contains(&x3.0) { x2 } else { x3 };
         end.logs.insert(X, log(&[head(&story, last.0)]));
         if is_told {
-            end.notices
-                .insert(Notice::UnconfirmedDelete(id(&story, x2.0, 0)));
+            end.notices.insert(Notice::UnconfirmedDelete {
+                delete: id(&story, x2.0, 0),
+                versions: [id(&story, a1.0, 0)].into(),
+            });
         }
         lost_versions(&run, &end) == [id(&story, a1.0, 0)]
     };
@@ -2545,7 +2547,14 @@ fn oracle_wants_a_question_about_another_branch() {
     }
     open(&mut end, v1.entry, v1.op);
     assert_eq!(lost_versions(&run, &end), [deletion]);
-    end.notices.insert(Notice::UnconfirmedDelete(deletion));
+    let question = |versions: &[OpId]| Notice::UnconfirmedDelete {
+        delete: deletion,
+        versions: versions.iter().copied().collect(),
+    };
+    // It has to be about the version that is left.
+    end.notices.insert(question(&[deletion]));
+    assert_eq!(lost_versions(&run, &end), [deletion]);
+    end.notices = [question(&[v1])].into();
     assert_eq!(lost_versions(&run, &end), []);
 }
 
@@ -2562,8 +2571,13 @@ fn oracle_misses_every_question() {
         let run = run_of(&waiting);
         let mut end = waiting.expected.clone();
         let mut asked = std::mem::take(&mut end.notices).into_iter();
-        let (Some(Notice::UnconfirmedDelete(op) | Notice::UnconfirmedUnpin(op)), None) =
-            (asked.next(), asked.next())
+        let (
+            Some(
+                Notice::UnconfirmedDelete { delete: op, .. }
+                | Notice::UnconfirmedUnpin { unpin: op, .. },
+            ),
+            None,
+        ) = (asked.next(), asked.next())
         else {
             panic!("{name} has one question");
         };
