@@ -31,6 +31,12 @@ pub struct Scenario {
     /// the inputs arrive. Then it can only be readable entries of removed devices that do not act,
     /// whether the user is told about them or not.
     pub vouch: Option<BTreeSet<LogHead>>,
+    /// The entries that a device has to name in its `Restate`s, if it has applied everything that
+    /// has managed to act in the story. This does not say how they are divided into operations.
+    ///
+    /// `None` if nobody has worked it out for this scenario. Nothing checks this yet, because no
+    /// implementation gives an answer.
+    pub restate: Option<BTreeSet<LogHead>>,
 }
 
 /// Each function with its name.
@@ -668,6 +674,7 @@ impl Expected {
             story: self.story,
             expected: self.state,
             vouch: Some(BTreeSet::new()),
+            restate: None,
         }
     }
 
