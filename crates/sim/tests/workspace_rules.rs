@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hikae_sim::switched_off;
 use serde_json::Value;
 
 /// Crates that must not reach the disk, the network or the clock.
@@ -124,6 +125,7 @@ fn reference_uses_only_shared_types() {
         not_shared_in(&src.join("reference"), &mut found);
     }
     // The reference may use these, so they must not hand on anything else either.
+    // `switched_off` only has names and reasons.
     for file in ["story.rs", "scenarios.rs", "random.rs"] {
         let source = fs::read_to_string(src.join(file)).expect("source file");
         found.extend(not_shared(&source, false));
@@ -163,11 +165,12 @@ fn not_shared(source: &str, may_use_super: bool) -> Vec<String> {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
         let is_fine = match &code[start..end] {
             "model" | "hikae_model" => {
-                leads_to(after, |name| ["input", "snapshot"].contains(&name))
+                leads_to(after, |name| ["duty", "input", "snapshot"].contains(&name))
             }
             "crate" => {
                 leads_to(after, |name| {
-                    ["reference", "story", "scenarios", "random"].contains(&name)
+                    let shared = ["reference", "story", "scenarios", "switched_off", "random"];
+                    shared.contains(&name)
                 }) || (before.ends_with('(') && after.starts_with(')'))
             }
             "super" => may_use_super && leads_to(after, |name| name != "super"),
@@ -234,6 +237,7 @@ fn use_of_the_first_implementation_is_noticed() {
         "// model::FolderState is what this is compared with.\n",
         "use model::input::Entry;",
         "use model::snapshot::*;",
+        "use model::duty::OnDisk;",
         "use model::{input::{Cut, Entry}, snapshot::{self, Order}};",
         "use model::{\n    input::Entry,\n    snapshot::Order,\n};",
         "fn run(inputs: &[model::input::Input]) -> model::snapshot::Snapshot;",
@@ -296,6 +300,55 @@ fn only_source_files_of_the_reference_are_read() {
     let mut found = Vec::new();
     not_shared_in(&dir, &mut found);
     assert_eq!(found, ["super::super::Entry;"]);
+}
+
+/// The list of what is switched off says everything, and nothing that runs after all.
+#[test]
+fn tests_that_are_switched_off_are_listed() {
+    let mut ignored = BTreeSet::new();
+    for dir in [
+        "crates/sim/tests",
+        "crates/sim/src",
+        "crates/model/src",
+        "tests/adversarial",
+    ] {
+        find_switched_off(&workspace_root().join(dir), &mut ignored);
+    }
+    let listed = switched_off::TESTS.iter();
+    let listed = listed.map(|(file, name, why)| [*file, *name, *why].map(str::to_owned));
+    assert_eq!(ignored, listed.collect());
+}
+
+/// The file, the name and the reason of every test that is ignored for one of the reasons in the list.
+fn find_switched_off(dir: &Path, found: &mut BTreeSet<[String; 3]>) {
+    for entry in fs::read_dir(dir).expect("source directory") {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            find_switched_off(&path, found);
+            continue;
+        }
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("source file");
+        let file = path
+            .strip_prefix(workspace_root())
+            .expect("in the workspace");
+        let file = file.to_str().expect("a plain name").replace('\\', "/");
+        let reasons = [
+            switched_off::COUNT,
+            switched_off::ORDER,
+            switched_off::AGAIN,
+        ];
+        for why in reasons {
+            let attribute = format!("#[ignore = \"{why}\"]");
+            for (at, _) in source.match_indices(&attribute) {
+                let (_, after) = source[at..].split_once("fn ").expect("a test");
+                let name = after.split_once('(').expect("a function").0;
+                found.insert([file.clone(), name.to_owned(), why.to_owned()]);
+            }
+        }
+    }
 }
 
 #[test]

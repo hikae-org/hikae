@@ -1,10 +1,10 @@
 //! Attacks with closed logs and removed devices, on the state of a folder.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use model::FolderState;
-use model::input::{Content, Cut, End, Entry, LogId};
+use model::input::{Content, Cut, End, Entry, LastEntries, LogId};
 use model::snapshot::Notice;
 use wire::{
     DeviceId, EntryBody, EntryRef, EpochId, Hash32, LogHead, Manifest, Mtime, NodeId, Op, VersionId,
@@ -79,7 +79,7 @@ fn removal_at(last: &Entry) -> Cut {
     };
     Cut::Device {
         device: last.at.device,
-        logs: BTreeMap::from([(last.at.incarnation, BTreeSet::from([end]))]),
+        list: LastEntries::from([(last.at.log(), BTreeSet::from([end]))]),
     }
 }
 
@@ -122,8 +122,7 @@ fn applied_entries_come_after_those_that_they_follow() {
         let mut writer = Writer::default();
         let named = writer.write((THIEF, 1), None, &[], vec![]);
         let settle = Op::Settle {
-            last: named.head(),
-            count: 0,
+            entry: named.head(),
         };
         let mut state = FolderState::new(HONEST, BTreeSet::new(), []);
         let later = if is_closed {
@@ -160,10 +159,7 @@ fn small_entries_do_not_repeat_the_whole_folder() {
         },
         hash: Hash32([9; 32]),
     };
-    let ops = vec![Op::Settle {
-        last: made_up,
-        count: 0,
-    }];
+    let ops = vec![Op::Settle { entry: made_up }];
     let name = writer.write((THIEF, 1), None, &[], ops);
     let mut entries = vec![name.clone()];
     for no in 0..50u32 {
@@ -199,7 +195,7 @@ fn new_name_makes_later_entries_change_the_order() {
     const D: LogId = (DeviceId([5; 32]), 1);
     let mut writer = Writer::default();
     let made_up = |seq| Op::Settle {
-        last: LogHead {
+        entry: LogHead {
             entry: EntryRef {
                 device: Y.0,
                 incarnation: Y.1,
@@ -207,7 +203,6 @@ fn new_name_makes_later_entries_change_the_order() {
             },
             hash: Hash32([9; 32]),
         },
-        count: 1,
     };
     let by_c = writer.write(C, None, &[], vec![made_up(9)]);
     let first = writer.write(Y, None, &[&by_c], vec![]);
@@ -252,7 +247,7 @@ fn removed_deletion_does_not_hide_a_lost_rename() {
     state.insert([created, rename, by_thief, deleted]);
     state.cut(Cut::Device {
         device: THIEF,
-        logs: BTreeMap::new(),
+        list: LastEntries::new(),
     });
     // Only now the version acts that both have deleted.
     state.insert([missing]);

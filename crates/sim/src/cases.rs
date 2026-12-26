@@ -82,8 +82,6 @@ cases! {
     SettledWithoutEarlier,
     /// The user wanted back only what came up to some entry.
     SettledWithoutLater,
-    /// The count is larger than the number of entries that are there.
-    SettledTooMany,
     /// The log of the settled entries has a fork.
     SettledOnFork,
     /// The `Settle` comes before the entry that it names.
@@ -573,8 +571,11 @@ impl<'a> Replay<'a> {
                 self.add_if(Case::UnpinSeveral, pins.len() > 1);
             }
             Op::Ack { .. } => self.add_if(Case::Ack, true),
-            Op::Move { .. } | Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Settle { .. } => {
-            }
+            Op::Move { .. }
+            | Op::PackAdded { .. }
+            | Op::PackRetired { .. }
+            | Op::Settle { .. }
+            | Op::Restate { .. } => {}
         }
     }
 
@@ -607,7 +608,8 @@ impl<'a> Replay<'a> {
     fn look_at_cut(&mut self, step: StepNo) {
         let by_thief = self.run.stolen.contains(&self.authors[&step]);
         match self.inputs[&step].clone() {
-            Input::Cut(Cut::Device { logs, .. }) => {
+            Input::Cut(cut @ Cut::Device { .. }) => {
+                let logs = cut.ends();
                 self.cases.insert(Case::Removal);
                 self.add_if(
                     Case::RemovalOfTwoBranches,
@@ -655,20 +657,14 @@ impl<'a> Replay<'a> {
         for step in steps {
             match &self.inputs[step] {
                 Input::Entry(_) => {}
-                Input::Cut(Cut::Log { log, end }) => {
-                    ends.entry(*log)
-                        .or_default()
-                        .insert(end.iter().copied().collect());
-                }
-                Input::Cut(Cut::Device { device, logs }) => {
-                    if !devices.insert(*device) {
+                Input::Cut(cut) => {
+                    if let Cut::Device { device, .. } = cut
+                        && !devices.insert(*device)
+                    {
                         self.cases.insert(Case::SeveralRemovals);
                     }
-                    for (incarnation, named) in logs {
-                        let named: BTreeSet<_> = named.clone();
-                        ends.entry((*device, *incarnation))
-                            .or_default()
-                            .insert(named);
+                    for (log, named) in cut.ends() {
+                        ends.entry(log).or_default().insert(named);
                     }
                 }
             }
@@ -961,7 +957,7 @@ impl<'a> Replay<'a> {
                 found.push((Case::BaseArrivesLater, is_early));
                 let is_early = ops(entry)
                     .iter()
-                    .any(|op| matches!(op, Op::Settle { last, .. } if comes_later(last.hash)));
+                    .any(|op| matches!(op, Op::Settle { entry } if comes_later(entry.hash)));
                 found.push((Case::SettleArrivesFirst, is_early));
                 let next = written.iter().copied().find(|next| {
                     self.entry(*next)
@@ -1050,7 +1046,8 @@ impl<'a> Replay<'a> {
         public: &BTreeSet<StepNo>,
         removals: &BTreeSet<DeviceId>,
     ) {
-        if let Input::Cut(Cut::Device { logs, .. }) = &self.inputs[&step] {
+        if let Input::Cut(cut @ Cut::Device { .. }) = &self.inputs[&step] {
+            let logs = cut.ends();
             let ends = logs.values().flatten();
             let mut ends = ends.filter_map(|end| self.find_entry(end.hash));
             let is_hidden = ends
@@ -1286,41 +1283,36 @@ impl<'a> Replay<'a> {
 
     /// What an author who has `held` settles. A stolen one can settle anything.
     fn look_at_settled(&mut self, step: StepNo, seen: &BTreeSet<StepNo>, held: &[StepNo]) {
-        let mut settled: Vec<(usize, Vec<StepNo>)> = Vec::new();
+        let mut settled: Vec<StepNo> = Vec::new();
         let mut is_wrong = false;
         let mut logs = BTreeSet::new();
         for op in self.ops(step) {
-            if let Op::Settle { last: name, count } = op
-                && let Some(last) = self.find_entry(name.hash)
+            if let Op::Settle { entry: name } = op
+                && let Some(named) = self.find_entry(name.hash)
             {
                 logs.insert(name.entry.log());
-                if self.entry(last).map(Entry::head) != Some(*name) {
+                if self.entry(named).map(Entry::head) != Some(*name) {
                     is_wrong = true;
-                    continue;
+                } else if held.contains(&named) {
+                    settled.push(named);
                 }
-                let named = self.branch(last).take_while(|step| held.contains(step));
-                settled.push((*count as usize, named.take(*count as usize).collect()));
             }
         }
         self.add_if(Case::SettledWrongNumber, is_wrong);
         self.add_if(Case::SettledInTwoLogs, logs.len() > 1);
-        let all: BTreeSet<StepNo> = settled.iter().flat_map(|(_, all)| all).copied().collect();
+        let all: BTreeSet<StepNo> = settled.iter().copied().collect();
         let Some(last) = all.last().copied() else {
             return;
         };
         let author = self.entry(step).expect("an entry").at.device;
         let is_left_out = |step: &StepNo| !all.contains(step) && self.is_dead(*step, seen);
         let mut found = Vec::new();
-        for (count, named) in &settled {
-            found.push((Case::SettledTooMany, *count > named.len()));
-            let Some((last, first)) = named.first().zip(named.last()) else {
-                continue;
-            };
-            let mut before = self.branch(*first).take_while(|step| held.contains(step));
+        for named in &settled {
+            let mut before = self.branch(*named).take_while(|step| held.contains(step));
             found.push((Case::SettledWithoutEarlier, before.any(|s| is_left_out(&s))));
             let mut later = held.iter().filter(|step| self.entry(**step).is_some());
             let has_later = later
-                .any(|step| is_left_out(step) && self.branch(*step).any(|before| before == *last));
+                .any(|step| is_left_out(step) && self.branch(*step).any(|before| before == *named));
             found.push((Case::SettledWithoutLater, has_later));
         }
         let log = self.run.story.entry(last).log;
@@ -1345,10 +1337,11 @@ impl<'a> Replay<'a> {
                 });
                 named.any(|step| all.contains(&step))
             };
-            let lasts = || settled.iter().filter_map(|(_, named)| named.first());
-            let is_divided = lasts().any(|last| {
-                let mut before = self.branch(*last).skip(1);
-                before.any(|step| lasts().any(|other| *other == step))
+            // Something between two of them is left out.
+            let is_divided = settled.iter().any(|last| {
+                let before = self.branch(*last).skip(1);
+                let mut before = before.skip_while(|step| all.contains(step));
+                before.next().is_some() && before.any(|step| all.contains(&step))
             });
             let is_own = log.0 == author;
             let is_open = !held.iter().any(|cut| match &self.inputs[cut] {
@@ -1660,10 +1653,10 @@ impl Replay<'_> {
             let at = self.entry(deletion).expect("an entry").at;
             let mut named = Vec::new();
             for cut in arrived {
-                if let Input::Cut(Cut::Device { device, logs }) = &self.inputs[cut]
+                if let Input::Cut(Cut::Device { device, list }) = &self.inputs[cut]
                     && *device == at.device
                 {
-                    let ends = logs.get(&at.incarnation).into_iter().flatten();
+                    let ends = list.get(&at.log()).into_iter().flatten();
                     let ends = ends.map(|end| {
                         let entry = self.find_entry(end.hash);
                         let fits = entry.is_some_and(|step| {
@@ -1725,8 +1718,7 @@ fn base(op: &Op) -> &[VersionId] {
 
 fn ends(cut: &Input) -> Vec<End> {
     match cut {
-        Input::Cut(Cut::Device { logs, .. }) => logs.values().flatten().copied().collect(),
-        Input::Cut(Cut::Log { end, .. }) => end.iter().copied().collect(),
+        Input::Cut(cut) => cut.ends().into_values().flatten().collect(),
         Input::Entry(_) => vec![],
     }
 }

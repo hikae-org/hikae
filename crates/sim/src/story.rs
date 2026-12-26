@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crypto::{SUITE_V1, entry_hash};
-use model::input::{Content, Cut, End, Entry, Input, LogId};
+use model::input::{Content, Cut, End, Entry, Input, LastEntries, LogId};
 use wire::{
     DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, NodeId,
     NodeKind, Op, RawEntry, VersionId, decode_body, encode_body, encode_header,
@@ -46,12 +46,21 @@ pub(crate) struct Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Write(Write),
-    CutLog { log: LogId, at: Option<Named> },
-    CutDevice { device: DeviceId, at: Vec<Named> },
+    CutLog {
+        log: LogId,
+        at: Option<Named>,
+    },
+    CutDevice {
+        device: DeviceId,
+        at: Vec<Named>,
+        /// Whether `at` is the whole list of the removal. Otherwise it has only entries of `device`,
+        /// and what comes before this step says what the list has of the other devices.
+        is_whole: bool,
+    },
 }
 
 /// An entry, and the number that it is named with if that is not its own.
-type Named = (StepNo, Option<u64>);
+pub(crate) type Named = (StepNo, Option<u64>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Write {
@@ -78,8 +87,8 @@ impl Story {
     /// Adds an entry after `prev`, or the first entry of a log. Two entries with one `prev` are
     /// a fork. If `prev` belongs to another log, the entry is in a wrong place.
     ///
-    /// To name an operation of another entry in `ops`, use [`version`], and [`settle`] to settle
-    /// entries.
+    /// To name an operation of another entry in `ops`, use [`version`]. To name an entry, use
+    /// [`settle`], [`restate`] and [`restate_against`].
     pub fn write(
         &mut self,
         log: LogId,
@@ -136,6 +145,13 @@ impl Story {
 
     /// Removes a device. `at` has the last entry of every branch that is kept. A log of which it
     /// has no entry ends before the first one.
+    ///
+    /// The list of the removal also has the logs of all other devices. It is what an administrator
+    /// would have that knows everything written before this step: the last entry of every branch, up to
+    /// where the branch goes on in the right places and can be read. Of a device that was removed
+    /// before, only what is kept. The list does not look at `deps`. If an entry waits, or the
+    /// administrator has not seen everything, use
+    /// [`cut_device_with_list`](Self::cut_device_with_list).
     pub fn cut_device(&mut self, device: DeviceId, at: &[StepNo]) -> StepNo {
         for step in at {
             assert_eq!(
@@ -144,9 +160,23 @@ impl Story {
                 "the entry is from another device"
             );
         }
+        self.add_removal(device, at, false)
+    }
+
+    /// Removes a device, with exactly this list. It has the last entry of every branch that the
+    /// administrator has, of all devices. Those of `device` say where its logs end.
+    pub fn cut_device_with_list(&mut self, device: DeviceId, list: &[StepNo]) -> StepNo {
+        for step in list {
+            self.entry(*step);
+        }
+        self.add_removal(device, list, true)
+    }
+
+    fn add_removal(&mut self, device: DeviceId, at: &[StepNo], is_whole: bool) -> StepNo {
         self.add(Action::CutDevice {
             device,
             at: at.iter().map(|at| (*at, None)).collect(),
+            is_whole,
         })
     }
 
@@ -178,7 +208,8 @@ impl Story {
     }
 
     /// The entry or cut of `step` names `target` with the right hash, but with this number. If the
-    /// entry has it both in `deps` and in a `Settle`, the name in `deps` changes.
+    /// entry has it more than once, the name in `deps` changes, or else the first one in `ops`: of a
+    /// `Restate`, first the last entry and then the rows of `against`.
     pub fn misnumber(&mut self, step: StepNo, target: StepNo, seq: u64) {
         assert_ne!(seq, RIGHT, "no entry has this number");
         let names = match self.steps[step.0].as_mut().map(|step| &mut step.action) {
@@ -201,11 +232,9 @@ impl Story {
             })) => &mut ops[..],
             _ => &mut [],
         };
-        let last = ops.iter_mut().find_map(|op| match op {
-            Op::Settle { last, .. } if last.hash == hash_of(target) => Some(last),
-            _ => None,
-        });
-        last.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
+        let mut heads = ops.iter_mut().flat_map(heads);
+        let head = heads.find(|head| head.hash == hash_of(target));
+        head.unwrap_or_else(|| panic!("{step:?} does not name {target:?}"))
             .entry
             .seq = seq;
     }
@@ -222,8 +251,8 @@ impl Story {
     /// their own. So their epoch can change. Nothing names it any more: it is gone from
     /// `deps`, `base`, `pins` and cuts. A `Pin` of its version goes too, and so does an `Unpin`
     /// that has nothing left to cancel. A cut that named only this entry of a log now ends the
-    /// log before its first entry. A `Settle` keeps the other entries that it names, and goes if
-    /// there are none.
+    /// log before its first entry. A `Settle` of it goes. A `Restate` keeps the other entries that
+    /// it names, and goes if there are none.
     pub fn without(&self, step: StepNo) -> Self {
         let mut story = self.clone();
         if let Some(removed) = story.steps[step.0].take() {
@@ -237,7 +266,7 @@ impl Story {
     }
 
     /// Takes one operation out of an entry. What names it goes too, as in
-    /// [`without`](Self::without). A `Settle` names entries, so only the removed one changes.
+    /// [`without`](Self::without). `Settle` and `Restate` name entries, so they stay.
     pub(crate) fn without_op(&self, step: StepNo, op: u16) -> Self {
         let mut story = self.clone();
         story.forget(self, step, Some(op), None);
@@ -283,7 +312,7 @@ impl Story {
             for mut op in std::mem::take(ops) {
                 let is_gone = no == step.0 && gone == Some(places[no].len() as u16);
                 let stays = !is_gone
-                    && (gone.is_some() || old.settles_without(&mut op, step))
+                    && (gone.is_some() || old.names_without(&mut op, step))
                     && retain_versions(&mut op, |version| match version {
                         VersionId::SameEntry { op } => {
                             new_place(&places[no], op).map(|op| VersionId::SameEntry { op })
@@ -320,10 +349,10 @@ impl Story {
                     };
                     deps.iter_mut().for_each(|(dep, _)| *dep = new(dep));
                     for op in ops {
-                        if let Op::Settle { last, .. } = op
-                            && let Some(step) = step_of(last.hash)
-                        {
-                            last.hash = hash_of(new(&step));
+                        for head in heads(op) {
+                            if let Some(step) = step_of(head.hash) {
+                                head.hash = hash_of(new(&step));
+                            }
                         }
                         retain_versions(op, |old| match old {
                             VersionId::OtherEntry { hash, op } => {
@@ -358,29 +387,37 @@ impl Story {
             .collect()
     }
 
-    /// Takes `removed` out of the entries that `op` settles. Returns `false` if none is left. If
-    /// the count is 0, the entry before the removed one takes its place.
-    fn settles_without(&self, op: &mut Op, removed: StepNo) -> bool {
-        let Op::Settle { last, count } = op else {
-            return true;
+    /// Takes `removed` out of the entries that `op` names, if it is a `Settle` or a `Restate`. Returns
+    /// `false` if the operation is nothing without it.
+    fn names_without(&self, op: &mut Op, removed: StepNo) -> bool {
+        let (last, count) = match op {
+            Op::Settle { entry } => return step_of(entry.hash) != Some(removed),
+            Op::Restate {
+                last,
+                count,
+                against,
+            } => {
+                against.retain(|row| step_of(row.hash) != Some(removed));
+                (last, count)
+            }
+            _ => return true,
         };
         let Some(end) = step_of(last.hash) else {
             return true;
         };
-        let only_order = *count == 0;
-        let mut named = std::iter::successors(Some(end), |step| self.entry(*step).prev)
-            .take((*count).max(1) as usize);
+        let mut named =
+            std::iter::successors(Some(end), |step| self.entry(*step).prev).take(*count as usize);
         if !named.any(|step| step == removed) {
             return true;
         }
-        *count = count.saturating_sub(1);
+        *count -= 1;
         if end == removed {
             match self.entry(end).prev {
                 Some(before) => last.hash = hash_of(before),
                 None => return false,
             }
         }
-        only_order || *count > 0
+        *count > 0
     }
 
     /// Everything that has arrived, in the order in which it was written.
@@ -409,20 +446,86 @@ impl Story {
                 log: *log,
                 end: at.map(|at| end_at(earlier, at)),
             }),
-            Action::CutDevice { device, at } => {
-                let mut logs: BTreeMap<u64, BTreeSet<End>> = BTreeMap::new();
-                for at in at {
-                    let (_, incarnation) = self.entry(at.0).log;
-                    logs.entry(incarnation)
+            Action::CutDevice {
+                device,
+                at,
+                is_whole,
+            } => {
+                let others = match is_whole {
+                    true => vec![],
+                    false => self.last_of_others(step, *device, earlier),
+                };
+                let others = others.into_iter().map(|step| (step, None));
+                let mut list = LastEntries::new();
+                for at in at.iter().copied().chain(others) {
+                    list.entry(self.entry(at.0).log)
                         .or_default()
-                        .insert(end_at(earlier, *at));
+                        .insert(end_at(earlier, at));
                 }
                 Input::Cut(Cut::Device {
                     device: *device,
-                    logs,
+                    list,
                 })
             }
         }
+    }
+
+    /// What the list of a removal has of the other devices, see [`cut_device`](Self::cut_device).
+    fn last_of_others(
+        &self,
+        removal: StepNo,
+        removed: DeviceId,
+        earlier: &BTreeMap<StepNo, Input>,
+    ) -> Vec<StepNo> {
+        // Of every removal before this one, the device and what it keeps.
+        let mut kept: Vec<(DeviceId, BTreeSet<StepNo>)> = vec![];
+        for step in self.numbers().into_iter().filter(|step| *step < removal) {
+            if let Action::CutDevice { device, at, .. } = &self.step(step).action {
+                let ends = self.own_ends(*device, at).into_iter();
+                let ends = ends.filter(|(_, number)| number.is_none());
+                let branches = ends.flat_map(|(end, _)| {
+                    std::iter::successors(Some(end), |step| self.entry(*step).prev)
+                });
+                kept.push((*device, branches.collect()));
+            }
+        }
+        let mut there: BTreeSet<StepNo> = BTreeSet::new();
+        let mut last: BTreeSet<StepNo> = BTreeSet::new();
+        for step in self.numbers().into_iter().filter(|step| *step < removal) {
+            let Action::Write(write) = &self.step(step).action else {
+                continue;
+            };
+            let entry = built(earlier, step);
+            let is_next = match write.prev {
+                None => entry.at.seq == 1,
+                Some(prev) => {
+                    let before = built(earlier, prev);
+                    there.contains(&prev)
+                        && before.at.log() == entry.at.log()
+                        && before.at.seq + 1 == entry.at.seq
+                        && before.epoch <= entry.epoch
+                }
+            };
+            let mut removals = kept.iter().filter(|(device, _)| *device == write.log.0);
+            if write.log.0 != removed
+                && is_next
+                && matches!(write.body, Body::Readable { .. })
+                && removals.all(|(_, kept)| kept.contains(&step))
+            {
+                there.insert(step);
+                last.insert(step);
+                write.prev.map(|prev| last.remove(&prev));
+            }
+        }
+        last.into_iter().collect()
+    }
+
+    /// The ends that a removal of `device` names of its own logs, without the rest of the list.
+    pub(crate) fn own_ends(&self, device: DeviceId, at: &[Named]) -> Vec<Named> {
+        let own = at
+            .iter()
+            .filter(|(end, _)| self.entry(*end).log.0 == device);
+        own.copied().collect()
     }
 
     pub(crate) fn step(&self, step: StepNo) -> &Step {
@@ -467,11 +570,31 @@ fn hash_of(step: StepNo) -> Hash32 {
     Hash32(hash)
 }
 
-/// Settles the entry of a step and those before it, `count` in total.
-pub fn settle(last: StepNo, count: u32) -> Op {
+/// The answer that the entry of a step is not needed.
+pub fn settle(entry: StepNo) -> Op {
     Op::Settle {
+        entry: head_of(entry),
+    }
+}
+
+/// An earlier `Settle` named a whole row of entries. This stands in the tests that still need it,
+/// which are all [switched off](crate::switched_off). Panics unless the row is a single entry.
+pub fn settle_row(last: StepNo, count: u32) -> Op {
+    assert_eq!(count, 1, "a Settle names one entry, not a row of them");
+    settle(last)
+}
+
+/// Names the entry of a step and those before it, `count` in total.
+pub fn restate(last: StepNo, count: u32) -> Op {
+    restate_against(last, count, &[])
+}
+
+/// The same, and lifts the answers about these entries in the entries `against`.
+pub fn restate_against(last: StepNo, count: u32, against: &[StepNo]) -> Op {
+    Op::Restate {
         last: head_of(last),
         count,
+        against: against.iter().map(|step| head_of(*step)).collect(),
     }
 }
 
@@ -514,6 +637,15 @@ fn new_place(places: &[Option<u16>], op: u16) -> Option<u16> {
     places.get(usize::from(op)).copied().unwrap_or(Some(op))
 }
 
+/// The entries that `op` names as a whole.
+fn heads(op: &mut Op) -> Vec<&mut LogHead> {
+    match op {
+        Op::Settle { entry } => vec![entry],
+        Op::Restate { last, against, .. } => [last].into_iter().chain(against).collect(),
+        _ => vec![],
+    }
+}
+
 /// Replaces the versions and pins that `op` names. `None` takes one away. Returns `false` if
 /// the operation is nothing without it.
 fn retain_versions(op: &mut Op, mut change: impl FnMut(VersionId) -> Option<VersionId>) -> bool {
@@ -539,7 +671,8 @@ fn retain_versions(op: &mut Op, mut change: impl FnMut(VersionId) -> Option<Vers
         | Op::PackAdded { .. }
         | Op::PackRetired { .. }
         | Op::Ack { .. }
-        | Op::Settle { .. } => true,
+        | Op::Settle { .. }
+        | Op::Restate { .. } => true,
     }
 }
 
@@ -566,14 +699,14 @@ fn build_entry(no: usize, entry: &Write, inputs: &BTreeMap<StepNo, Input>) -> En
                 ops: ops.clone(),
             };
             for op in &mut body.ops {
-                if let Op::Settle { last, .. } = op
-                    && let Some(step) = step_of(last.hash)
-                {
-                    let mut head = built(inputs, step).head();
-                    if last.entry.seq != RIGHT {
-                        head.entry.seq = last.entry.seq;
+                for name in heads(op) {
+                    if let Some(step) = step_of(name.hash) {
+                        let mut head = built(inputs, step).head();
+                        if name.entry.seq != RIGHT {
+                            head.entry.seq = name.entry.seq;
+                        }
+                        *name = head;
                     }
-                    *last = head;
                 }
                 retain_versions(op, |version| {
                     let VersionId::OtherEntry { hash, op } = version else {
@@ -649,7 +782,7 @@ mod tests {
     use model::input::{Content, Input, LogId};
     use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
-    use crate::story::{StepNo, Story, built, node_id, settle, version};
+    use crate::story::{StepNo, Story, built, node_id, restate_against, settle, version};
 
     const B: LogId = (DeviceId([2; 32]), 1);
     const X: LogId = (DeviceId([3; 32]), 1);
@@ -686,7 +819,7 @@ mod tests {
                 _ => None,
             });
             let mut lasts = ops.filter_map(|op| match op {
-                Op::Settle { last, .. } => Some(last),
+                Op::Settle { entry } => Some(entry),
                 _ => None,
             });
             lasts.next_back().expect("something is settled")
@@ -694,7 +827,7 @@ mod tests {
         let mut story = Story::default();
         story.write(B, None, &[], vec![]);
         let x1 = story.write(X, None, &[], vec![]);
-        let b1 = story.write(B, None, &[], vec![settle(x1, 1)]);
+        let b1 = story.write(B, None, &[], vec![settle(x1)]);
         let right = last(&story);
         story.misnumber(b1, x1, 7);
         let mut wrong = right;
@@ -707,14 +840,14 @@ mod tests {
     #[test]
     fn settle_stays_without_an_operation() {
         let [last, b1] = [1, 2].map(StepNo);
-        let all = |last| vec![delete(&[]), settle(last, 2), delete(&[])];
+        let all = |last| vec![delete(&[]), settle(last), delete(&[])];
         let names = |op| vec![delete(&[version(b1, op)])];
         let story = settled(vec![delete(&[])], all, names(2));
 
         let without = story.without_op(last, 0);
         assert_eq!(without, settled(vec![], all, names(2)));
 
-        let before = |last| vec![settle(last, 2), delete(&[])];
+        let before = |last| vec![settle(last), delete(&[])];
         let without = story.without_op(b1, 0);
         assert_eq!(without, settled(vec![delete(&[])], before, names(1)));
 
@@ -725,7 +858,7 @@ mod tests {
 
     /// A real hash is not the one of a step.
     #[test]
-    fn settle_follows_the_new_numbers() {
+    fn names_follow_the_new_numbers() {
         let entry = EntryRef {
             device: X.0,
             incarnation: 1,
@@ -745,25 +878,41 @@ mod tests {
             skip(&mut story);
             let x2 = story.write(X, Some(x1), &[], vec![]);
             let ops = vec![
-                settle(x2, 2),
-                settle(x1, 1),
-                Op::Settle {
+                settle(x2),
+                Op::Settle { entry: real },
+                restate_against(x2, 2, &[x1, x2]),
+                Op::Restate {
                     last: real,
-                    count: 1,
+                    count: 3,
+                    against: vec![real],
                 },
             ];
             skip(&mut story);
             let b1 = story.write(B, None, &[], ops);
-            (story, x2, b1)
+            (story, [x1, x2], b1)
         };
-        let (short, x2, b1) = write(false);
+        let (short, named, b1) = write(false);
         assert_eq!(write(true).0.renumbered(), short);
 
         let inputs = short.numbered();
         let Content::Opened(body) = &built(&inputs, b1).content else {
             panic!("B:1 is readable");
         };
-        let last = built(&inputs, x2).head();
-        assert_eq!(body.ops[0], Op::Settle { last, count: 2 });
+        let [x1, x2] = named.map(|step| built(&inputs, step).head());
+        let expected = [
+            Op::Settle { entry: x2 },
+            Op::Settle { entry: real },
+            Op::Restate {
+                last: x2,
+                count: 2,
+                against: vec![x1, x2],
+            },
+            Op::Restate {
+                last: real,
+                count: 3,
+                against: vec![real],
+            },
+        ];
+        assert_eq!(body.ops, expected);
     }
 }

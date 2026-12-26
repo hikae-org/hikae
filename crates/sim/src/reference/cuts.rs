@@ -36,8 +36,8 @@ impl<'a> Cuts<'a> {
     /// name ends before its first entry.
     pub(crate) fn removals(&self, log: LogId) -> Vec<Ends> {
         let removals = self.all.iter().filter_map(|cut| match cut {
-            Cut::Device { device, logs } if *device == log.0 => {
-                let ends = logs.get(&log.1).into_iter().flatten();
+            Cut::Device { device, list } if *device == log.0 => {
+                let ends = list.get(&log).into_iter().flatten();
                 Some(ends.map(|end| name(log, end)).collect())
             }
             _ => None,
@@ -79,8 +79,8 @@ impl<'a> Cuts<'a> {
         let mut logs = BTreeSet::new();
         for cut in &self.all {
             match cut {
-                Cut::Device { device, logs: ends } => {
-                    logs.extend(ends.keys().map(|incarnation| (*device, *incarnation)));
+                Cut::Device { device, list } => {
+                    logs.extend(list.keys().filter(|log| log.0 == *device));
                 }
                 Cut::Log { log, .. } => {
                     logs.insert(*log);

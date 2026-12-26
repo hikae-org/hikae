@@ -48,9 +48,14 @@ impl Cuts {
     /// [`accept`](Self::accept).
     pub(crate) fn add(&mut self, cut: Cut) -> bool {
         match cut {
-            Cut::Device { device, mut logs } => {
-                // The same as a log that is not named.
-                logs.retain(|_, ends| !ends.is_empty());
+            Cut::Device { device, list } => {
+                // Nothing looks at the logs of other devices yet.
+                let own = list.into_iter().filter(|((of, _), _)| *of == device);
+                // Without ends, it is the same as a log that is not named.
+                let own = own.filter(|(_, ends)| !ends.is_empty());
+                let logs: BTreeMap<u64, BTreeSet<End>> = own
+                    .map(|((_, incarnation), ends)| (incarnation, ends))
+                    .collect();
                 let known = self.removals.entry(device).or_default();
                 let is_same = |old: &BTreeMap<u64, LogCut>| {
                     let old = old.iter().map(|(log, cut)| (log, &cut.ends));

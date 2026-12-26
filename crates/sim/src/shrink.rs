@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use model::input::{Input, LogId};
-use wire::{ChunkRef, DeviceId, Hash32, Manifest, Mtime, NodeId, Op, VersionId};
+use wire::{ChunkRef, DeviceId, Hash32, LogHead, Manifest, Mtime, NodeId, Op, VersionId};
 
 use crate::deliver::{held, readable, received, sees, wrote};
 use crate::generate::{Event, Look, Run};
@@ -154,8 +154,13 @@ fn broken_promises(run: &Run, look: Look<'_>) -> BTreeSet<Broken> {
 
 /// The entries that this operation names, or whose operations it names.
 fn named_in(op: &Op) -> Vec<StepNo> {
-    if let Op::Settle { last, .. } = op {
-        return step_of(last.hash).into_iter().collect();
+    match op {
+        Op::Settle { entry } => return step_of(entry.hash).into_iter().collect(),
+        Op::Restate { last, against, .. } => {
+            let names = [last].into_iter().chain(against);
+            return names.filter_map(|name| step_of(name.hash)).collect();
+        }
+        _ => {}
     }
     let versions = match op {
         Op::Put { base, .. } | Op::Delete { base, .. } => &base[..],
@@ -343,20 +348,20 @@ fn shrink_entries(run: &mut Run, fails: &impl Fn(&Run) -> bool) {
     }
 }
 
-/// A `Settle` that names more entries than there are looks as if it needed all of them.
+/// A `Restate` that names more entries than there are looks as if it needed all of them.
 fn shrink_counts(run: &mut Run, fails: &impl Fn(&Run) -> bool, step: StepNo) {
     for op in 0..ops(&run.story, step).len() {
-        while let Op::Settle { count, .. } = ops(&run.story, step)[op] {
+        while let Op::Restate { count, .. } = ops(&run.story, step)[op] {
             for new in [1, count / 2, count.saturating_sub(1)] {
                 if (1..count).contains(&new) {
                     keep_if(run, fails, |run| {
-                        if let Op::Settle { count, .. } = &mut ops_mut(&mut run.story, step)[op] {
+                        if let Op::Restate { count, .. } = &mut ops_mut(&mut run.story, step)[op] {
                             *count = new.min(*count);
                         }
                     });
                 }
             }
-            if matches!(ops(&run.story, step)[op], Op::Settle { count: now, .. } if now == count) {
+            if matches!(ops(&run.story, step)[op], Op::Restate { count: now, .. } if now == count) {
                 break;
             }
         }
@@ -481,7 +486,14 @@ pub fn as_code(run: &Run) -> String {
         ("hikae_sim::generate", &["Run"]),
         (
             "hikae_sim::story",
-            &["Story", "node_id", "settle", "version"],
+            &[
+                "Story",
+                "node_id",
+                "restate",
+                "restate_against",
+                "settle",
+                "version",
+            ],
         ),
         ("model::input", &["Content"]),
         ("std::collections", &["BTreeMap", "BTreeSet"]),
@@ -542,9 +554,17 @@ fn print_step(lines: &mut Vec<String>, no: usize, step: &Step) {
             ));
             print_wrong_numbers(lines, no, at.as_slice());
         }
-        Action::CutDevice { device, at } => {
+        Action::CutDevice {
+            device,
+            at,
+            is_whole,
+        } => {
+            let call = match is_whole {
+                true => "cut_device_with_list",
+                false => "cut_device",
+            };
             lines.push(format!(
-                "let s{no} = story.cut_device({}, &[{}]);",
+                "let s{no} = story.{call}({}, &[{}]);",
                 print_device(*device),
                 join(at.iter().map(|(at, _)| name(at)))
             ));
@@ -570,12 +590,17 @@ fn print_step(lines: &mut Vec<String>, no: usize, step: &Step) {
                         lines.push(format!("story.set_wall_time(s{no}, {wall_time_ms});"));
                     }
                     print_wrong_numbers(lines, no, deps);
-                    let settled = ops.iter().filter_map(|op| match op {
-                        Op::Settle { last, .. } => Some((step_of(last.hash)?, last.entry.seq)),
-                        _ => None,
+                    let names = ops.iter().flat_map(|op| match op {
+                        Op::Settle { entry } => vec![entry],
+                        Op::Restate { last, against, .. } => {
+                            [last].into_iter().chain(against).collect()
+                        }
+                        _ => vec![],
                     });
-                    let wrong = settled.filter(|(_, seq)| *seq != RIGHT);
-                    let wrong: Vec<_> = wrong.map(|(last, seq)| (last, Some(seq))).collect();
+                    let wrong = names.filter(|name| name.entry.seq != RIGHT);
+                    let wrong =
+                        wrong.filter_map(|name| Some((step_of(name.hash)?, Some(name.entry.seq))));
+                    let wrong: Vec<_> = wrong.collect();
                     print_wrong_numbers(lines, no, &wrong);
                 }
             }
@@ -733,18 +758,42 @@ fn print_op(op: &Op) -> String {
             print_node(*node),
             versions(pins)
         ),
-        Op::Settle { last, count } => match step_of(last.hash) {
-            Some(step) => format!("settle(s{}, {count})", step.0),
-            None => format!(
-                "Op::Settle {{ last: LogHead {{ entry: EntryRef {{ device: {}, incarnation: {}, \
-                 seq: {} }}, hash: {} }}, count: {count} }}",
-                print_device(last.entry.device),
-                last.entry.incarnation,
-                last.entry.seq,
-                print_hash(last.hash)
-            ),
+        Op::Settle { entry } => match step_of(entry.hash) {
+            Some(step) => format!("settle(s{})", step.0),
+            None => format!("Op::Settle {{ entry: {} }}", print_head(entry)),
         },
+        Op::Restate {
+            last,
+            count,
+            against,
+        } => {
+            let steps = against.iter().map(|row| step_of(row.hash));
+            let steps: Option<Vec<StepNo>> = steps.collect();
+            match step_of(last.hash).zip(steps) {
+                Some((last, rows)) if rows.is_empty() => format!("restate(s{}, {count})", last.0),
+                Some((last, rows)) => format!(
+                    "restate_against(s{}, {count}, &[{}])",
+                    last.0,
+                    join(rows.iter().map(|row| format!("s{}", row.0)))
+                ),
+                None => format!(
+                    "Op::Restate {{ last: {}, count: {count}, against: vec![{}] }}",
+                    print_head(last),
+                    join(against.iter().map(print_head))
+                ),
+            }
+        }
     }
+}
+
+fn print_head(head: &LogHead) -> String {
+    format!(
+        "LogHead {{ entry: EntryRef {{ device: {}, incarnation: {}, seq: {} }}, hash: {} }}",
+        print_device(head.entry.device),
+        head.entry.incarnation,
+        head.entry.seq,
+        print_hash(head.hash)
+    )
 }
 
 #[cfg(test)]
@@ -801,7 +850,7 @@ mod tests {
         let mut story = Story::default();
         let first = story.write((id, 1), None, &[], vec![]);
         let second = story.write((id, 1), Some(first), &[], vec![rename.clone()]);
-        let again = story.write((id, 2), None, &[], vec![rename, settle(second, 1)]);
+        let again = story.write((id, 2), None, &[], vec![rename, settle(second)]);
         let settles_wrongly = |lost: &[Event]| {
             let mut events = vec![Event::Got(first), Event::Got(second)];
             events.extend(lost);

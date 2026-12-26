@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hikae_sim::scenarios;
-use hikae_sim::story::{StepNo, Story, settle, version};
+use hikae_sim::story::{StepNo, Story, settle, settle_row, version};
 use model::input::{Content, Cut, Entry, Input, LogId};
 use model::snapshot::{LogEnd, LogView, Misplaced, NodeView, Notice, OpId, Order, Snapshot, Stop};
 use model::{Changed, FolderState, NameRules};
@@ -441,7 +441,7 @@ fn random_story(choices: &[Choice]) -> Story {
                 21 | 22 => Op::Unpin { node, pins: base },
                 // Some names are made up, also in the log of the entry itself.
                 _ if number % 3 == 0 => Op::Settle {
-                    last: LogHead {
+                    entry: LogHead {
                         entry: EntryRef {
                             device: [A, B, X, X, log][other % 5].0,
                             incarnation: [1, 1, 1, 2, log.1][other % 5],
@@ -449,10 +449,9 @@ fn random_story(choices: &[Choice]) -> Story {
                         },
                         hash: Hash32([(other % 251) as u8; 32]),
                     },
-                    count: 1,
                 },
                 _ => match pick(&steps, *number) {
-                    Some((last, _)) => settle(last, (number / 7 % 5) as u32),
+                    Some((last, _)) => settle(last),
                     None => continue,
                 },
             };
@@ -871,7 +870,7 @@ fn logical_times(acting: &BTreeSet<LogHead>, entries: &[Entry]) -> BTreeMap<Hash
             panic!("it acts")
         };
         let settled = body.ops.iter().filter_map(|op| match op {
-            Op::Settle { last, .. } => Some(last),
+            Op::Settle { entry } => Some(entry),
             _ => None,
         });
         let names = body.deps.iter().chain(settled).copied();
@@ -1125,6 +1124,7 @@ fn random_histories_reach_the_rules() {
             nodes,
             pins,
             notices,
+            ..
         } = state.snapshot();
         let ops = acting_ops(&state, &entries);
         let written = ops.iter().filter(|(_, op)| matches!(op, Op::Put { .. }));
@@ -3904,7 +3904,7 @@ fn settled_entry_that_arrives_changes_the_order() {
     let x1 = story.write(X, None, &[], ops_before);
     let x2 = story.write(X, Some(x1), &[], vec![]);
     let x3 = story.write(X, Some(x2), &[], vec![]);
-    let own = [ops("b"), file(G), vec![settle(x3, 1)]].concat();
+    let own = [ops("b"), file(G), vec![settle(x3)]].concat();
     let b1 = story.write(B, None, &[], own);
     let c1 = story.write(C, None, &[x1], vec![]);
     let c2 = story.write(C, Some(c1), &[], ops("c"));
@@ -3936,35 +3936,26 @@ fn settled_entry_that_arrives_changes_the_order() {
     assert_eq!(state.snapshot(), state_of(&story).snapshot());
 }
 
-/// How many entries a `Settle` settles does not matter for the order, and neither does it if the count
-/// is zero.
+/// An entry comes after the one that it settles, also in a closed log.
 #[test]
-fn settle_sets_the_order_with_any_count() {
+fn settle_sets_the_order() {
     let mut story = Story::default();
     let a1 = story.write(A, None, &[], file(F));
     let x1 = story.write(X, None, &[a1], vec![]);
     let x2 = story.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
-    let ops = vec![rename(F, ROOT, "c.txt"), settle(x2, 1)];
+    let ops = vec![rename(F, ROOT, "c.txt"), settle(x2)];
     let new = story.write(X_NEW, None, &[a1], ops);
     story.cut_log(X, None);
-    for counted in 0..3 {
-        for (lost, time) in [(None, 4), (Some(x1), 2)] {
-            let mut state = new_state();
-            for (step, mut input) in story.numbered() {
-                if let Input::Entry(entry) = &mut input
-                    && let Content::Opened(body) = &mut entry.content
-                    && let Some(Op::Settle { count, .. }) = body.ops.last_mut()
-                {
-                    *count = counted;
-                }
-                if Some(step) != lost {
-                    give(&mut state, input);
-                }
+    for (lost, time) in [(None, 4), (Some(x1), 2)] {
+        let mut state = new_state();
+        for (step, input) in story.numbered() {
+            if Some(step) != lost {
+                give(&mut state, input);
             }
-            assert_eq!(place(&state, F), at(ROOT, "c.txt"));
-            let tips = log(&state, X_NEW).tips;
-            assert_eq!(tips, [(head(&story, new), time)].into(), "{counted}");
         }
+        assert_eq!(place(&state, F), at(ROOT, "c.txt"));
+        let tips = log(&state, X_NEW).tips;
+        assert_eq!(tips, [(head(&story, new), time)].into());
     }
 }
 
@@ -3983,7 +3974,7 @@ fn many_names_and_many_branches() {
     for log in [B, C] {
         let mut last = None;
         for _ in 0..NAMES {
-            let ops = vec![put(F, &[], 1), settle(lost[names.len() % 7 + 1], 1)];
+            let ops = vec![put(F, &[], 1), settle(lost[names.len() % 7 + 1])];
             last = Some(story.write(log, last, &[], ops));
             names.extend(last);
         }
@@ -4022,13 +4013,13 @@ fn settle_with_a_wrong_number_names_another_entry() {
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![]);
     let x2 = story.write(X, Some(x1), &[], vec![]);
-    let b1 = story.write(B, None, &[], vec![settle(x2, 1)]);
+    let b1 = story.write(B, None, &[], vec![settle(x2)]);
     let time = |seq| {
         let mut entries = entries(&story);
         let Content::Opened(body) = &mut entries[2].content else {
             unreachable!()
         };
-        let Op::Settle { last, .. } = &mut body.ops[0] else {
+        let Op::Settle { entry: last } = &mut body.ops[0] else {
             unreachable!()
         };
         last.entry.seq = seq;
@@ -4534,7 +4525,7 @@ fn lost_chain() -> (Story, [StepNo; 6]) {
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], file(F));
     let x2 = story.write(X, Some(x1), &[], vec![put(F, &[version(x1, 1)], 2)]);
-    let x3 = story.write(X, Some(x2), &[], vec![settle(x1, 1)]);
+    let x3 = story.write(X, Some(x2), &[], vec![settle(x1)]);
     let x4 = story.write(X, Some(x3), &[], vec![create(D, ROOT)]);
     let x5 = story.write(X, Some(x4), &[], vec![rename(F, D, "f")]);
     let x6 = story.write(X, Some(x5), &[], vec![delete(F, &[version(x2, 0)])]);
@@ -4543,6 +4534,7 @@ fn lost_chain() -> (Story, [StepNo; 6]) {
 }
 
 #[test]
+#[ignore = "a Settle names one entry, so there is nothing to count"]
 fn settle_counts_back_on_the_branch() {
     let (story, [.., x2, x3, x4, x5, x6]) = lost_chain();
     // What B settles, and the ends of the chains that are left.
@@ -4566,7 +4558,7 @@ fn settle_counts_back_on_the_branch() {
         let mut story = story.clone();
         let mut last = None;
         for (step, count) in &settled {
-            last = Some(story.write(B, last, &[], vec![settle(*step, *count)]));
+            last = Some(story.write(B, last, &[], vec![settle_row(*step, *count)]));
         }
         for seed in 0..20 {
             let mut state = new_state();
@@ -4576,7 +4568,9 @@ fn settle_counts_back_on_the_branch() {
             assert_eq!(lost(&state), heads(&story, &expected), "{settled:?}");
         }
         // The same names in one entry.
-        let ops = settled.iter().map(|(step, count)| settle(*step, *count));
+        let ops = settled
+            .iter()
+            .map(|(step, count)| settle_row(*step, *count));
         let (mut story, _) = lost_chain();
         story.write(B, None, &[], ops.collect());
         assert_eq!(lost(&state_of(&story)), heads(&story, &expected));
@@ -4585,9 +4579,10 @@ fn settle_counts_back_on_the_branch() {
 
 /// Entries can be read too late, not at all, or only the ones after them are here.
 #[test]
+#[ignore = "a Settle names one entry, so there is nothing to count"]
 fn settle_counts_what_is_here() {
     let (mut story, [x1, x2, _, x4, x5, x6]) = lost_chain();
-    let b1 = story.write(B, None, &[], vec![settle(x6, 3)]);
+    let b1 = story.write(B, None, &[], vec![settle_row(x6, 3)]);
     let mut state = new_state();
     let mut give_and_look = |step: StepNo, expected: &[StepNo]| {
         let before = lost(&state);
@@ -4626,7 +4621,7 @@ fn settle_counts_what_is_here() {
         let Content::Opened(body) = &mut entry.content else {
             unreachable!()
         };
-        let Op::Settle { last, .. } = &mut body.ops[0] else {
+        let Op::Settle { entry: last } = &mut body.ops[0] else {
             unreachable!()
         };
         change(last);
@@ -4682,9 +4677,10 @@ fn better_contents_of_a_waiting_entry_change_the_message() {
 /// A `Settle` ends the message only as long as its entry acts and its device is not removed.
 #[test]
 fn settle_of_a_removed_device_ends_nothing() {
-    let (mut story, [.., x6]) = lost_chain();
+    let (mut story, [_, x2, _, x4, x5, x6]) = lost_chain();
     let y1 = story.write(Y, None, &[], vec![]);
-    let b1 = story.write(B, None, &[y1], vec![settle(x6, 9)]);
+    let ops = [x6, x5, x4, x2].map(settle).to_vec();
+    let b1 = story.write(B, None, &[y1], ops);
     let removal = story.cut_device(B.0, &[b1]);
     let mut state = new_state();
     let not_yet = [y1, b1, removal];
@@ -4715,7 +4711,7 @@ fn message_comes_back_in_a_closed_log() {
     let x1 = story.write(X, None, &[], vec![]);
     let x2 = story.write(X, Some(x1), &[], file(F));
     let closing = story.cut_log(X, None);
-    let b1 = story.write(B, None, &[], vec![settle(x2, 1)]);
+    let b1 = story.write(B, None, &[], vec![settle(x2)]);
     let removals = [&[][..], &[b1]].map(|ends| story.cut_device(B.0, ends));
     for removal in removals {
         let mut state = new_state();
@@ -4742,7 +4738,7 @@ fn message_comes_back_if_the_answer_waits_again() {
     let y2 = story.write(Y, Some(y1), &[], vec![]);
     let c1 = story.write(C, None, &[y1], vec![]);
     let c2 = story.write(C, Some(c1), &[], vec![]);
-    let b1 = story.write(B, None, &[c1], vec![settle(x2, 1)]);
+    let b1 = story.write(B, None, &[c1], vec![settle(x2)]);
     let removals = [story.cut_device(C.0, &[c2]), story.cut_device(Y.0, &[y2])];
     let mut state = new_state();
     for step in [x2, closing, y1, c1, b1, removals[0]] {
@@ -4885,9 +4881,9 @@ fn uncounted(inputs: &[Input]) -> BTreeSet<Hash32> {
                     names.extend(body.deps.iter().map(|name| name.hash));
                 }
             }
-            Input::Cut(Cut::Device { device, logs }) => {
+            Input::Cut(cut @ Cut::Device { device, .. }) => {
                 removed.insert(*device);
-                names.extend(logs.values().flatten().map(|end| end.hash));
+                names.extend(cut.ends().values().flatten().map(|end| end.hash));
             }
             Input::Cut(Cut::Log { end, .. }) => names.extend(end.map(|end| end.hash)),
         }
@@ -5756,7 +5752,7 @@ fn settled_entry_that_is_lost_is_asked_for() {
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], file(F));
     let x2 = story.write(X, Some(x1), &[], file(G));
-    let c1 = story.write(C, None, &[], vec![settle(x2, 1)]);
+    let c1 = story.write(C, None, &[], vec![settle(x2)]);
     let applied = heads(&story, &[x2]);
     for is_removed in [true, false] {
         let mut story = story.clone();
@@ -6230,7 +6226,7 @@ fn answer_names_only_what_was_asked() {
     let x4 = story.write(X, Some(x3), &[], vec![]);
     let x5 = story.write(X, Some(x4), &[], vec![rename(F, ROOT, "y")]);
     let x6 = story.write(X, Some(x5), &[], vec![]);
-    let b1 = story.write(B, None, &[a1], vec![settle(x2, 1)]);
+    let b1 = story.write(B, None, &[a1], vec![settle(x2)]);
     let removal = story.cut_device(X.0, &[]);
     let removal_of_b = story.cut_device(B.0, &[b1]);
 
@@ -6238,18 +6234,14 @@ fn answer_names_only_what_was_asked() {
     for step in [removal, a1, x1, x2, x3, x4, x5, x6, b1] {
         give(&mut state, input(&story, step));
     }
-    let settle = |step, count| Op::Settle {
-        last: head(&story, step),
-        count,
+    let settle = |step| Op::Settle {
+        entry: head(&story, step),
     };
     assert_eq!(lost(&state), heads(&story, &[x5]));
     let all = state.dismiss(head(&story, x5));
-    assert_eq!(all, [settle(x5, 3), settle(x1, 1)]);
-    assert_eq!(
-        state.dismiss(head(&story, x3)),
-        [settle(x3, 1), settle(x1, 1)]
-    );
-    assert_eq!(state.dismiss(head(&story, x1)), [settle(x1, 1)]);
+    assert_eq!(all, [x5, x3, x1].map(settle));
+    assert_eq!(state.dismiss(head(&story, x3)), [settle(x3), settle(x1)]);
+    assert_eq!(state.dismiss(head(&story, x1)), [settle(x1)]);
     for step in [a1, x2, x4, x6, b1] {
         assert_eq!(state.dismiss(head(&story, step)), []);
     }
@@ -6258,10 +6250,10 @@ fn answer_names_only_what_was_asked() {
     assert_eq!(notices(&state), []);
     give(&mut state, input(&story, removal_of_b));
     assert_eq!(lost(&state), heads(&story, &[x2]));
-    assert_eq!(state.dismiss(head(&story, x2)), [settle(x2, 1)]);
+    assert_eq!(state.dismiss(head(&story, x2)), [settle(x2)]);
 }
 
-/// B has settled X:3, which is empty, and X:5. So the answer does not count them.
+/// B has settled X:3, which is empty, and X:5. So the answer does not name them.
 #[test]
 fn answer_leaves_out_what_is_settled() {
     let mut story = Story::default();
@@ -6272,15 +6264,14 @@ fn answer_leaves_out_what_is_settled() {
     let x4 = story.write(X, Some(x3), &[], vec![put(F, &[version(x2, 0)], 3)]);
     let x5 = story.write(X, Some(x4), &[], vec![rename(G, ROOT, "g")]);
     let x6 = story.write(X, Some(x5), &[], vec![rename(F, ROOT, "f")]);
-    let b1 = story.write(B, None, &[a1], vec![settle(x3, 1), settle(x5, 1)]);
+    let b1 = story.write(B, None, &[a1], vec![settle(x3), settle(x5)]);
     let closing = story.cut_log(X, None);
     let mut state = new_state();
     for step in [a1, x2, x3, x4, x5, x6, b1, closing] {
         give(&mut state, input(&story, step));
     }
     let settles = [x6, x4, x2].map(|step| Op::Settle {
-        last: head(&story, step),
-        count: 1,
+        entry: head(&story, step),
     });
     assert_eq!(state.dismiss(head(&story, x6)), settles);
 }
@@ -6297,8 +6288,7 @@ fn chain_with_an_unreadable_entry_can_be_dismissed() {
         let mut state = state_of(&story);
         assert_eq!(lost(&state), heads(&story, &[x3]));
         let settles = [x3, x1].map(|step| Op::Settle {
-            last: head(&story, step),
-            count: 1,
+            entry: head(&story, step),
         });
         assert_eq!(state.dismiss(head(&story, x3)), settles);
         publish(&mut state, B, vec![settles.to_vec()]);

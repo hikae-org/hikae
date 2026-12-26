@@ -379,9 +379,9 @@ impl Logs {
     /// Takes a cut. Then some entries may not count any more, and others may not have to wait.
     pub(crate) fn cut(&mut self, cut: Cut, arrival: &mut Arrival) {
         let (removed, named): (_, Vec<LogId>) = match &cut {
-            Cut::Device { device, logs } => {
-                let logs = logs.keys().map(|incarnation| (*device, *incarnation));
-                (Some(*device), logs.collect())
+            Cut::Device { device, list } => {
+                let logs = list.keys().filter(|(of, _)| of == device);
+                (Some(*device), logs.copied().collect())
             }
             Cut::Log { log, .. } => (None, vec![*log]),
         };
@@ -862,7 +862,7 @@ impl Logs {
 
     /// If a `Settle` begins or stops to act, there can be other messages about the logs that it names.
     fn add_settled_logs(&self, no: EntryNo, logs: &mut BTreeSet<LogId>) {
-        let named = settled_by(self.entry(no)).map(|(last, _)| last.entry.log());
+        let named = settled_by(self.entry(no)).map(|name| name.entry.log());
         logs.extend(named.filter(|log| self.logs.contains_key(log)));
     }
 
@@ -1379,7 +1379,7 @@ fn deps(entry: &Entry) -> &[LogHead] {
 
 /// All names in an entry that its logical time depends on.
 fn followed(entry: &Entry) -> impl Iterator<Item = &LogHead> {
-    let settled = settled_by(entry).map(|(last, _)| last);
+    let settled = settled_by(entry);
     deps(entry).iter().chain(settled)
 }
 

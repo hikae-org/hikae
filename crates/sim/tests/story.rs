@@ -11,8 +11,9 @@ use crypto::{
     verify_entry,
 };
 use hikae_sim::scenarios::{self, Scenario};
-use hikae_sim::story::{StepNo, Story, settle, version};
-use model::input::{Content, Cut, End, Entry, Input, LogId};
+use hikae_sim::story::{StepNo, Story, restate, restate_against, settle, version};
+use hikae_sim::switched_off::SCENARIOS;
+use model::input::{Content, Cut, End, Entry, Input, LastEntries, LogId};
 use model::snapshot::{LogEnd, OpId, Order, Snapshot};
 use wire::{
     ChunkRef, DeviceId, EntryBody, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead,
@@ -275,7 +276,10 @@ fn removed_step_leaves_no_references() {
         cut(&shorter, removal),
         Cut::Device {
             device: A.0,
-            logs: BTreeMap::from([(A.1, BTreeSet::from([end(&shorter, a3)]))]),
+            list: LastEntries::from([
+                (A, BTreeSet::from([end(&shorter, a3)])),
+                (B, BTreeSet::from([end(&shorter, b2)])),
+            ]),
         }
     );
 
@@ -325,7 +329,10 @@ fn lost_step_keeps_its_references() {
         cut(&story, removal),
         Cut::Device {
             device: A.0,
-            logs: BTreeMap::from([(A.1, BTreeSet::from([named]))]),
+            list: LastEntries::from([
+                (A, BTreeSet::from([named])),
+                (B, BTreeSet::from([end(&story, b1)])),
+            ]),
         }
     );
 }
@@ -335,44 +342,41 @@ fn settle_names_the_entry_of_a_step() {
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![create("a")]);
     let x2 = story.write(X, Some(x1), &[], vec![put(&[], 1)]);
-    let own = story.write(X, Some(x2), &[], vec![settle(x2, 2)]);
+    let own = story.write(X, Some(x2), &[], vec![restate(x2, 2)]);
     let real = entry(&story, x1).head();
-    let ops = vec![
-        settle(x2, 1),
-        Op::Settle {
-            last: real,
-            count: 7,
-        },
-    ];
+    let ops = vec![settle(x2), Op::Settle { entry: real }];
     let b1 = story.write(B, None, &[], ops);
     story.lose(x2);
     let last = |story: &Story| entry(story, x2).head();
     let settled = |story: &Story, step| body(&entry(story, step)).ops.clone();
 
-    let named = |last, count| Op::Settle { last, count };
-    assert_eq!(settled(&story, own), [named(last(&story), 2)]);
-    let both = [named(last(&story), 1), named(real, 7)];
-    assert_eq!(settled(&story, b1), both);
+    let again = |last| Op::Restate {
+        last,
+        count: 2,
+        against: vec![],
+    };
+    assert_eq!(settled(&story, own), [again(last(&story))]);
+    let both = |last| [last, real].map(|entry| Op::Settle { entry });
+    assert_eq!(settled(&story, b1), both(last(&story)));
 
     // The name follows the entry of the step. A real hash stays.
     let before = last(&story);
     story.set_number(x2, 5);
     assert_eq!((last(&story).entry.seq, before.entry.seq), (5, 2));
-    assert_eq!(settled(&story, own), [named(last(&story), 2)]);
-    let both = [named(last(&story), 1), named(real, 7)];
-    assert_eq!(settled(&story, b1), both);
+    assert_eq!(settled(&story, own), [again(last(&story))]);
+    assert_eq!(settled(&story, b1), both(last(&story)));
 }
 
-/// The other entries stay settled, and no more than those.
+/// The other entries stay named, and no more than those.
 #[test]
-fn settle_does_without_a_removed_step() {
+fn names_do_without_a_removed_step() {
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![]);
     let x2 = story.write(X, Some(x1), &[], vec![]);
     let x3 = story.write(X, Some(x2), &[], vec![]);
     let x4 = story.write(X, Some(x3), &[], vec![]);
     let branch = story.write(X, Some(x3), &[], vec![]);
-    let ops = vec![settle(x4, 3), put(&[], 1), settle(x1, 1), settle(x2, 9)];
+    let ops = vec![restate(x4, 3), put(&[], 1), restate(x1, 1), restate(x2, 9)];
     let b1 = story.write(B, None, &[], ops);
 
     // The number of the last entry, then the count.
@@ -380,7 +384,7 @@ fn settle_does_without_a_removed_step() {
         let entry = entry(story, b1);
         let ops = body(&entry).ops.iter();
         ops.filter_map(|op| match op {
-            Op::Settle { last, count } => Some((last.entry.seq, *count)),
+            Op::Restate { last, count, .. } => Some((last.entry.seq, *count)),
             _ => None,
         })
         .collect()
@@ -395,26 +399,27 @@ fn settle_does_without_a_removed_step() {
     assert_eq!(settled(&shorter), [(3, 3), (1, 8)]);
     assert_eq!(settled(&shorter.without(x2)), [(2, 2)]);
 
-    // With a count of 0, only the order matters. It stays as long as there is an entry to name.
+    // The rows of `against` go one by one.
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![]);
-    let x2 = story.write(X, Some(x1), &[], vec![]);
-    let b1 = story.write(B, None, &[], vec![settle(x2, 0)]);
-    let before = entry(&story, x1).head();
-    let without = |story: &Story, step| body(&entry(&story.without(step), b1)).ops.clone();
-    assert_eq!(without(&story, x1).len(), 1);
-    let moved = [Op::Settle {
-        last: before,
-        count: 0,
-    }];
-    assert_eq!(without(&story, x2), moved);
-    assert_eq!(without(&story.without(x2), x1), []);
+    let a1 = story.write(A, None, &[], vec![]);
+    let a2 = story.write(A, Some(a1), &[], vec![]);
+    let ops = vec![restate_against(x1, 1, &[a1, a2])];
+    let b1 = story.write(B, None, &[], ops);
+    let shorter = story.without(a1);
+    let expected = Op::Restate {
+        last: entry(&shorter, x1).head(),
+        count: 1,
+        against: vec![entry(&shorter, a2).head()],
+    };
+    assert_eq!(body(&entry(&shorter, b1)).ops, [expected]);
+    assert_eq!(body(&entry(&story.without(x1), b1)).ops, []);
 
     // A Settle of nothing is gone, and the operations after it are named by their new places.
     let mut story = Story::default();
     let x1 = story.write(X, None, &[], vec![]);
     let x2 = story.write(X, Some(x1), &[], vec![]);
-    let b1 = story.write(B, None, &[], vec![settle(x2, 1), put(&[], 1)]);
+    let b1 = story.write(B, None, &[], vec![settle(x2), put(&[], 1)]);
     let b2 = story.write(B, Some(b1), &[], vec![put(&[version(b1, 1)], 2)]);
     let shorter = story.without(x2);
     let first = entry(&shorter, b1);
@@ -449,7 +454,7 @@ fn removal_names_every_branch() {
         cut(&story, removal),
         Cut::Device {
             device: X.0,
-            logs: BTreeMap::from([(X.1, ends)]),
+            list: LastEntries::from([(X, ends)]),
         }
     );
     let nothing = story.cut_device(X.0, &[]);
@@ -457,9 +462,70 @@ fn removal_names_every_branch() {
         cut(&story, nothing),
         Cut::Device {
             device: X.0,
-            logs: BTreeMap::new(),
+            list: LastEntries::new(),
         }
     );
+}
+
+/// The administrator knows everything that was written before the removal. That is not everything
+/// that acts.
+#[test]
+fn removal_lists_the_logs_of_all_devices() {
+    let c = (DeviceId([0x0c; 32]), 1);
+    let mut story = Story::default();
+    let x1 = story.write(X, None, &[], vec![]);
+    let x2 = story.write(X, Some(x1), &[], vec![]);
+    let a1 = story.write(A, None, &[], vec![]);
+    let one = story.write(A, Some(a1), &[], vec![]);
+    let two = story.write(A, Some(a1), &[], vec![]);
+    // Nothing goes on after these two.
+    let unreadable = story.unreadable(A, Some(two), Content::Locked);
+    story.write(A, Some(unreadable), &[], vec![]);
+    let b1 = story.write(B, None, &[], vec![]);
+    let misplaced = story.write(B, Some(b1), &[], vec![]);
+    story.set_number(misplaced, 5);
+    // C was removed before, and its second log has nothing left.
+    let c1 = story.write(c, None, &[], vec![]);
+    story.write(c, Some(c1), &[], vec![]);
+    story.write((c.0, 2), None, &[], vec![]);
+    story.cut_device(c.0, &[c1]);
+    let removal = story.cut_device(X.0, &[x1]);
+    let same_by_hand = story.cut_device_with_list(X.0, &[c1, x1, one, two, b1]);
+    let seen_less = story.cut_device_with_list(X.0, &[x2, a1]);
+    story.write(B, Some(b1), &[], vec![]);
+
+    let list = |steps: &[StepNo]| {
+        let mut list = LastEntries::new();
+        for step in steps {
+            let log = entry(&story, *step).at.log();
+            list.entry(log).or_default().insert(end(&story, *step));
+        }
+        Cut::Device { device: X.0, list }
+    };
+    let everything = list(&[x1, one, two, b1, c1]);
+    assert_eq!(cut(&story, removal), everything);
+    assert_eq!(cut(&story, same_by_hand), everything);
+    assert_eq!(cut(&story, seen_less), list(&[x2, a1]));
+
+    // Only the list by itself follows the history.
+    let shorter = story.without(one);
+    let Cut::Device { list, .. } = cut(&shorter, removal) else {
+        unreachable!()
+    };
+    assert_eq!(list[&A], BTreeSet::from([end(&shorter, two)]));
+    let Cut::Device { list, .. } = cut(&story.without(a1), seen_less) else {
+        unreachable!()
+    };
+    assert_eq!(list.keys().collect::<Vec<_>>(), [&X]);
+}
+
+/// An entry of another device in `at` is a slip of the pen.
+#[test]
+#[should_panic(expected = "another device")]
+fn removal_keeps_only_entries_of_the_removed_device() {
+    let mut story = Story::default();
+    let a1 = story.write(A, None, &[], vec![]);
+    story.cut_device(X.0, &[a1]);
 }
 
 #[test]
@@ -506,7 +572,7 @@ fn cut_can_name_a_wrong_number() {
     let ends = BTreeSet::from([end(&story, x1), wrong(8, x2)]);
     let removed = Cut::Device {
         device: X.0,
-        logs: BTreeMap::from([(X.1, ends)]),
+        list: LastEntries::from([(X, ends)]),
     };
     assert_eq!(cut(&story, removal), removed);
     assert!(catch_unwind(AssertUnwindSafe(|| story.misnumber(closing, x2, 1))).is_err());
@@ -831,7 +897,13 @@ fn scenarios_are_listed() {
     let all = scenarios::all();
     let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
     names.dedup();
-    assert_eq!(names, NAMES);
+    let off = |name: &str| {
+        let off = SCENARIOS.iter().filter(|(_, off, _)| *off == name);
+        off.count()
+    };
+    let mut expected = NAMES.to_vec();
+    expected.retain(|name| names.contains(name) || off(name) == 0);
+    assert_eq!(names, expected);
     assert_eq!(BTreeSet::from(NAMES).len(), 128);
     for name in NAMES {
         let histories = match name {
@@ -840,7 +912,7 @@ fn scenarios_are_listed() {
             _ => 1,
         };
         let found = all.iter().filter(|scenario| scenario.name == name).count();
-        assert_eq!(found, histories, "{name}");
+        assert_eq!(found + off(name), histories, "{name}");
     }
 }
 

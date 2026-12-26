@@ -17,7 +17,8 @@ use wire::{
 };
 
 use crate::random::Random;
-use crate::story::{StepNo, Story, node_id, settle, version};
+use crate::story::{StepNo, Story, node_id, settle, settle_row, version};
+use crate::switched_off;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scenario {
@@ -32,193 +33,204 @@ pub struct Scenario {
     pub vouch: Option<BTreeSet<LogHead>>,
 }
 
-/// All scenarios. If several of them stand next to each other with the same name, they show
-/// different sides of one rule.
+/// Each function with its name.
+macro_rules! every_scenario {
+    ($($function:ident,)*) => {
+        [$((stringify!($function), $function as fn() -> Scenario)),*]
+    };
+}
+
+/// All scenarios except those that are [switched off](switched_off). If several of them stand next to
+/// each other with the same name, they show different sides of one rule.
 pub fn all() -> Vec<Scenario> {
-    vec![
-        seen_version_is_replaced(),
-        concurrent_edits_conflict(),
-        edit_of_an_old_copy_conflicts(),
-        equal_contents_do_not_conflict(),
-        edit_survives_concurrent_delete(),
-        folder_with_a_live_file_stays(),
-        later_move_wins(),
-        cycle_is_skipped(),
-        earlier_move_makes_room(),
-        rename_and_edit_both_apply(),
-        rename_of_a_deleted_file_is_reported(),
-        named_version_is_closed_without_deps(),
-        smallest_create_counts(),
-        unknown_parent_is_reported(),
-        put_into_a_folder_is_damaged(),
-        missing_dependency_waits(),
-        broken_entry_stops_only_its_log(),
-        broken_branch_does_not_stop_the_other(),
-        closing_a_broken_log_frees_the_others(),
-        both_branches_of_a_fork_act(),
-        fork_does_not_make_two_devices_wait(),
-        author_names_both_branches(),
-        closed_fork_keeps_both_branches(),
-        named_entry_past_a_cut_counts(),
-        missing_entry_past_a_cut_is_replaced(),
-        unnamed_entry_past_a_removal_is_offered(),
-        base_on_a_missing_version_closes_nothing(),
-        replaced_entries_keep_the_order(),
-        replacement_cannot_make_a_circle(),
-        one_present_cut_ends_the_waiting(),
-        late_entry_of_a_closed_log_counts(),
-        republished_content_ends_the_message(),
-        later_rename_survives_a_removal(),
-        two_vouches_make_no_conflict(),
-        deletion_past_a_removal_waits_for_the_owner(),
-        deletion_inside_another_removal_counts(),
-        deletion_in_a_closed_log_counts(),
-        different_exec_is_reported(),
-        removed_device_cannot_vouch_for_itself(),
-        two_removed_devices_cannot_help_each_other(),
-        forged_entry_cannot_use_a_missing_end(),
-        unreadable_end_ends_the_waiting(),
-        removals_of_two_branches_keep_the_common_part(),
-        one_removal_names_both_branches(),
-        right_hash_with_a_wrong_number_is_another_entry(),
-        unpin_past_a_removal_waits_for_the_owner(),
-        new_folder_keeps_the_deleted_one(),
-        new_folder_keeps_the_deleted_one_until_it_is_deleted(),
-        pinned_version_stays_after_an_edit(),
-        own_rename_before_a_deletion_is_not_reported(),
-        circle_of_replacements_is_left_out(),
-        damaged_entry_does_not_split_a_chain(),
-        missing_entry_splits_a_chain(),
-        one_republished_version_is_not_enough(),
-        entry_after_a_refused_one_waits(),
-        every_unconfirmed_deletion_is_reported(),
-        node_without_create_is_reported(),
-        foreign_create_changes_only_the_place(),
-        log_that_goes_past_its_end_stops_visibly(),
-        log_that_is_closed_again_shows_no_stop(),
-        lost_entry_has_to_be_settled(),
-        settled_entry_is_not_reported(),
-        node_without_a_create_keeps_its_folder(),
-        folder_without_a_create_is_not_a_parent(),
-        branch_stays_in_its_log(),
-        deletion_before_an_unaccepted_end_counts(),
-        every_create_of_a_folder_is_a_version(),
-        smallest_create_in_a_circle_gives_no_place(),
-        closed_log_shows_a_later_unknown_operation(),
-        closed_log_shows_a_later_gap(),
-        circle_through_a_folder_without_create_is_skipped(),
-        chain_of_folders_keeps_its_message(),
-        deletion_at_the_end_cannot_end_the_message(),
-        edit_at_the_end_cannot_end_the_message(),
-        name_in_another_log_does_not_end_the_message(),
-        lost_folder_is_reported(),
-        settled_folder_is_not_reported(),
-        temporary_file_does_not_hide_a_lost_rename(),
-        settled_entry_ends_the_message(),
-        new_entry_after_a_settled_one_is_reported(),
-        count_limits_what_is_settled(),
-        removed_device_settles_nothing(),
-        empty_chain_is_not_reported(),
-        entry_in_a_newer_format_is_shown_in_a_closed_log(),
-        entry_in_a_newer_format_is_not_shown_after_a_removal(),
-        settled_entry_waits_for_the_one_before_it(),
-        settled_entry_may_act_later(),
-        damaged_entry_before_a_newer_format(),
-        newer_format_before_a_damaged_entry(),
-        reader_counts_through_unreadable_entries(),
-        entry_before_the_settled_one_is_reported(),
-        settled_branch_is_crossed_out_first(),
-        common_part_of_settled_branches_is_reported(),
-        count_goes_back_to_the_first_entry(),
-        count_goes_past_the_first_entry(),
-        waiting_entry_settles_nothing(),
-        entry_settles_once_it_acts(),
-        settle_needs_the_right_number(),
-        lost_deletion_is_reported(),
-        lost_pin_is_reported(),
-        lost_unpin_is_reported(),
-        message_names_the_last_change(),
-        settled_change_before_an_empty_entry_is_not_reported(),
-        kept_deletion_is_not_asked_again(),
-        kept_file_of_two_is_not_asked_again(),
-        kept_pin_is_not_asked_again(),
-        kept_pin_outlives_the_removal_of_c(),
-        settle_does_not_stop_an_entry(),
-        count_ends_before_a_missing_entry(),
-        settle_needs_the_right_log(),
-        settle_leaves_the_stop(),
-        settled_entry_acts_in_an_open_log(),
-        answer_outlives_a_second_removal(),
-        kept_pin_outlives_a_second_removal(),
-        kept_folder_stays(),
-        kept_folder_stays_after_a_second_removal(),
-        unread_entry_of_a_removed_device_stops_nothing(),
-        locked_entry_of_a_removed_device_stops_nothing(),
-        vouched_entry_in_a_newer_format_is_shown(),
-        circle_can_hide_who_was_later(),
-        later_rename_wins_without_a_circle(),
-        vouched_edit_counts(),
-        removed_voucher_does_not_count(),
-        removed_voucher_is_replaced_by_another(),
-        count_includes_entries_without_operations(),
-        one_change_of_a_file_is_enough(),
-        removal_closes_the_log_too(),
-        everything_after_a_missing_entry_is_lost(),
-        last_settled_entry_may_be_locked(),
-        entry_without_operations_does_not_split_a_chain(),
-        waiting_entry_is_not_lost(),
-        question_stays_until_every_pin_is_gone(),
-        renamed_folder_disappears_when_empty(),
-        renamed_folder_lives_again(),
-        rename_before_a_confirmed_deletion_is_reported(),
-        settled_rename_waits_for_the_entry_before_it(),
-        settled_rename_does_not_come_back(),
-        settled_folder_and_pin_wait_for_the_entry_before_them(),
-        settled_folder_and_pin_do_not_come_back(),
-        settle_orders_after_what_acts(),
-        settle_of_a_removed_device_orders_too(),
-        settle_orders_without_its_last_entry(),
-        settle_orders_after_its_last_entry(),
-        made_up_name_does_not_undo_later_order(),
-        made_up_name_does_nothing_without_the_last_entry(),
-        made_up_name_undoes_the_order_of_an_unseen_entry(),
-        moves_are_written_again_from_the_top(),
-        moves_are_settled_in_parts(),
-        moves_from_the_bottom_are_skipped(),
-        pin_of_a_replaced_version_is_written_again(),
-        pin_of_a_replaced_version_does_not_come_back(),
-        made_up_name_wins_until_a_real_one_acts(),
-        real_name_ends_what_a_made_up_one_does(),
-        name_written_again_may_win(),
-        new_rename_wins_over_a_name_written_again(),
-        move_after_a_declined_one(),
-        declined_move_may_block_a_later_one(),
-        order_is_lost_without_the_settling_entry(),
-        order_passes_through_the_settling_entry(),
-        rename_written_again_and_deleted(),
-        settling_is_not_seeing_a_rename(),
-        order_after_a_missing_end(),
-        order_after_a_damaged_end(),
-        count_zero_settles_nothing(),
-        count_zero_still_orders(),
-        places_continue_in_the_next_entry(),
-        places_continue_after_the_whole_log(),
-        answer_is_written_again(),
-        answer_written_again_keeps_the_order(),
-        restoring_does_not_answer_for_others(),
-        restoring_keeps_the_order(),
-        pin_of_others_moves_to_the_new_version(),
-        moved_pin_outlives_the_old_log(),
-        moved_pin_stays_after_a_late_unpin(),
-        replaced_version_with_a_pin_of_others(),
-        replaced_version_with_a_pin_of_others_does_not_come_back(),
-        later_pin_names_a_missing_version(),
-        later_pin_names_a_settled_version(),
-        waiting_pin_moves_too(),
-        waiting_pin_does_not_come_back(),
-        new_log_starts_while_the_old_one_waits(),
-        new_log_comes_after_an_entry_that_waits(),
-    ]
+    let all = every_scenario![
+        seen_version_is_replaced,
+        concurrent_edits_conflict,
+        edit_of_an_old_copy_conflicts,
+        equal_contents_do_not_conflict,
+        edit_survives_concurrent_delete,
+        folder_with_a_live_file_stays,
+        later_move_wins,
+        cycle_is_skipped,
+        earlier_move_makes_room,
+        rename_and_edit_both_apply,
+        rename_of_a_deleted_file_is_reported,
+        named_version_is_closed_without_deps,
+        smallest_create_counts,
+        unknown_parent_is_reported,
+        put_into_a_folder_is_damaged,
+        missing_dependency_waits,
+        broken_entry_stops_only_its_log,
+        broken_branch_does_not_stop_the_other,
+        closing_a_broken_log_frees_the_others,
+        both_branches_of_a_fork_act,
+        fork_does_not_make_two_devices_wait,
+        author_names_both_branches,
+        closed_fork_keeps_both_branches,
+        named_entry_past_a_cut_counts,
+        missing_entry_past_a_cut_is_replaced,
+        unnamed_entry_past_a_removal_is_offered,
+        base_on_a_missing_version_closes_nothing,
+        replaced_entries_keep_the_order,
+        replacement_cannot_make_a_circle,
+        one_present_cut_ends_the_waiting,
+        late_entry_of_a_closed_log_counts,
+        republished_content_ends_the_message,
+        later_rename_survives_a_removal,
+        two_vouches_make_no_conflict,
+        deletion_past_a_removal_waits_for_the_owner,
+        deletion_inside_another_removal_counts,
+        deletion_in_a_closed_log_counts,
+        different_exec_is_reported,
+        removed_device_cannot_vouch_for_itself,
+        two_removed_devices_cannot_help_each_other,
+        forged_entry_cannot_use_a_missing_end,
+        unreadable_end_ends_the_waiting,
+        removals_of_two_branches_keep_the_common_part,
+        one_removal_names_both_branches,
+        right_hash_with_a_wrong_number_is_another_entry,
+        unpin_past_a_removal_waits_for_the_owner,
+        new_folder_keeps_the_deleted_one,
+        new_folder_keeps_the_deleted_one_until_it_is_deleted,
+        pinned_version_stays_after_an_edit,
+        own_rename_before_a_deletion_is_not_reported,
+        circle_of_replacements_is_left_out,
+        damaged_entry_does_not_split_a_chain,
+        missing_entry_splits_a_chain,
+        one_republished_version_is_not_enough,
+        entry_after_a_refused_one_waits,
+        every_unconfirmed_deletion_is_reported,
+        node_without_create_is_reported,
+        foreign_create_changes_only_the_place,
+        log_that_goes_past_its_end_stops_visibly,
+        log_that_is_closed_again_shows_no_stop,
+        lost_entry_has_to_be_settled,
+        settled_entry_is_not_reported,
+        node_without_a_create_keeps_its_folder,
+        folder_without_a_create_is_not_a_parent,
+        branch_stays_in_its_log,
+        deletion_before_an_unaccepted_end_counts,
+        every_create_of_a_folder_is_a_version,
+        smallest_create_in_a_circle_gives_no_place,
+        closed_log_shows_a_later_unknown_operation,
+        closed_log_shows_a_later_gap,
+        circle_through_a_folder_without_create_is_skipped,
+        chain_of_folders_keeps_its_message,
+        deletion_at_the_end_cannot_end_the_message,
+        edit_at_the_end_cannot_end_the_message,
+        name_in_another_log_does_not_end_the_message,
+        lost_folder_is_reported,
+        settled_folder_is_not_reported,
+        temporary_file_does_not_hide_a_lost_rename,
+        settled_entry_ends_the_message,
+        new_entry_after_a_settled_one_is_reported,
+        count_limits_what_is_settled,
+        removed_device_settles_nothing,
+        empty_chain_is_not_reported,
+        entry_in_a_newer_format_is_shown_in_a_closed_log,
+        entry_in_a_newer_format_is_not_shown_after_a_removal,
+        settled_entry_waits_for_the_one_before_it,
+        settled_entry_may_act_later,
+        damaged_entry_before_a_newer_format,
+        newer_format_before_a_damaged_entry,
+        reader_counts_through_unreadable_entries,
+        entry_before_the_settled_one_is_reported,
+        settled_branch_is_crossed_out_first,
+        common_part_of_settled_branches_is_reported,
+        count_goes_back_to_the_first_entry,
+        count_goes_past_the_first_entry,
+        waiting_entry_settles_nothing,
+        entry_settles_once_it_acts,
+        settle_needs_the_right_number,
+        lost_deletion_is_reported,
+        lost_pin_is_reported,
+        lost_unpin_is_reported,
+        message_names_the_last_change,
+        settled_change_before_an_empty_entry_is_not_reported,
+        kept_deletion_is_not_asked_again,
+        kept_file_of_two_is_not_asked_again,
+        kept_pin_is_not_asked_again,
+        kept_pin_outlives_the_removal_of_c,
+        settle_does_not_stop_an_entry,
+        count_ends_before_a_missing_entry,
+        settle_needs_the_right_log,
+        settle_leaves_the_stop,
+        settled_entry_acts_in_an_open_log,
+        answer_outlives_a_second_removal,
+        kept_pin_outlives_a_second_removal,
+        kept_folder_stays,
+        kept_folder_stays_after_a_second_removal,
+        unread_entry_of_a_removed_device_stops_nothing,
+        locked_entry_of_a_removed_device_stops_nothing,
+        vouched_entry_in_a_newer_format_is_shown,
+        circle_can_hide_who_was_later,
+        later_rename_wins_without_a_circle,
+        vouched_edit_counts,
+        removed_voucher_does_not_count,
+        removed_voucher_is_replaced_by_another,
+        count_includes_entries_without_operations,
+        one_change_of_a_file_is_enough,
+        removal_closes_the_log_too,
+        everything_after_a_missing_entry_is_lost,
+        last_settled_entry_may_be_locked,
+        entry_without_operations_does_not_split_a_chain,
+        waiting_entry_is_not_lost,
+        question_stays_until_every_pin_is_gone,
+        renamed_folder_disappears_when_empty,
+        renamed_folder_lives_again,
+        rename_before_a_confirmed_deletion_is_reported,
+        settled_rename_waits_for_the_entry_before_it,
+        settled_rename_does_not_come_back,
+        settled_folder_and_pin_wait_for_the_entry_before_them,
+        settled_folder_and_pin_do_not_come_back,
+        settle_orders_after_what_acts,
+        settle_of_a_removed_device_orders_too,
+        settle_orders_without_its_last_entry,
+        settle_orders_after_its_last_entry,
+        made_up_name_does_not_undo_later_order,
+        made_up_name_does_nothing_without_the_last_entry,
+        made_up_name_undoes_the_order_of_an_unseen_entry,
+        moves_are_written_again_from_the_top,
+        moves_are_settled_in_parts,
+        moves_from_the_bottom_are_skipped,
+        pin_of_a_replaced_version_is_written_again,
+        pin_of_a_replaced_version_does_not_come_back,
+        made_up_name_wins_until_a_real_one_acts,
+        real_name_ends_what_a_made_up_one_does,
+        name_written_again_may_win,
+        new_rename_wins_over_a_name_written_again,
+        move_after_a_declined_one,
+        declined_move_may_block_a_later_one,
+        order_is_lost_without_the_settling_entry,
+        order_passes_through_the_settling_entry,
+        rename_written_again_and_deleted,
+        settling_is_not_seeing_a_rename,
+        order_after_a_missing_end,
+        order_after_a_damaged_end,
+        count_zero_settles_nothing,
+        count_zero_still_orders,
+        places_continue_in_the_next_entry,
+        places_continue_after_the_whole_log,
+        answer_is_written_again,
+        answer_written_again_keeps_the_order,
+        restoring_does_not_answer_for_others,
+        restoring_keeps_the_order,
+        pin_of_others_moves_to_the_new_version,
+        moved_pin_outlives_the_old_log,
+        moved_pin_stays_after_a_late_unpin,
+        replaced_version_with_a_pin_of_others,
+        replaced_version_with_a_pin_of_others_does_not_come_back,
+        later_pin_names_a_missing_version,
+        later_pin_names_a_settled_version,
+        waiting_pin_moves_too,
+        waiting_pin_does_not_come_back,
+        new_log_starts_while_the_old_one_waits,
+        new_log_comes_after_an_entry_that_waits,
+    ];
+    // Those that are switched off cannot even be built.
+    let all = all.into_iter();
+    let all = all.filter(|(function, _)| !switched_off::has_function(function));
+    all.map(|(_, scenario)| scenario()).collect()
 }
 
 /// Checks the named scenarios with an implementation of the rules.
@@ -226,13 +238,19 @@ pub fn all() -> Vec<Scenario> {
 /// `run` gets the entries and cuts in the order in which they reach device B. It returns the
 /// state of the folder and what B has to vouch for. Up to 6 inputs are delivered in every
 /// possible order, more of them in 200 random orders, the same ones each time. Panics if an
-/// answer is wrong, a name is unknown or there are no names.
+/// answer is wrong, a name is unknown or there are no names. Leaves out the names of scenarios that
+/// are switched off, but not if nothing is left.
 pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHead>)) {
     assert!(!names.is_empty(), "no scenarios to check");
     let all = all();
+    let mut are_off = true;
     for name in names {
         let found: Vec<&Scenario> = all.iter().filter(|s| s.name == *name).collect();
+        if found.is_empty() && switched_off::has_scenario(name) {
+            continue;
+        }
         assert!(!found.is_empty(), "there is no scenario {name}");
+        are_off = false;
         for Scenario {
             inputs,
             expected,
@@ -262,6 +280,7 @@ pub fn check(names: &[&str], run: impl Fn(&[Input]) -> (Snapshot, BTreeSet<LogHe
             }
         }
     }
+    assert!(!are_off, "all of {names:?} are switched off");
 }
 
 /// What one device has to vouch for at some moment, if it had applied entries that are missing now.
@@ -1212,10 +1231,7 @@ fn republished_content_ends_the_message() -> Scenario {
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let x2 = s.unreadable(X, Some(x1), Content::Damaged);
     let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(x1, 0)], "v3")]);
-    let again = vec![
-        put(F, &[version(x1, 0), version(x3, 0)], "v3"),
-        settle(x3, 1),
-    ];
+    let again = vec![put(F, &[version(x1, 0), version(x3, 0)], "v3"), settle(x3)];
     let new1 = s.write(X_NEW, None, &[a1, x1], again);
     s.cut_log(X, Some(x1));
 
@@ -1809,12 +1825,7 @@ fn lost_entry_has_to_be_settled() -> Scenario {
 fn settled_entry_is_not_reported() -> Scenario {
     let (mut s, [a1, b1, c1, x3]) = lost_edit();
     let base = [version(c1, 0), version(x3, 0)];
-    let b2 = s.write(
-        B,
-        Some(b1),
-        &[c1],
-        vec![put(F, &base, "v10"), settle(x3, 1)],
-    );
+    let b2 = s.write(B, Some(b1), &[c1], vec![put(F, &base, "v10"), settle(x3)]);
 
     let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (c1, 3), (b2, 4)]);
     e.log(A, &[a1]);
@@ -2098,7 +2109,7 @@ fn lost_folder_is_reported() -> Scenario {
 
 fn settled_folder_is_not_reported() -> Scenario {
     let (mut s, [a1, x1, b1]) = file_without_its_folder();
-    let ops = vec![create(D, ROOT, "d"), settle(x1, 1)];
+    let ops = vec![create(D, ROOT, "d"), settle(x1)];
     let b2 = s.write(B, Some(b1), &[], ops);
 
     let mut e = Expected::new(&s, &[(a1, 1), (b1, 2), (b2, 3)]);
@@ -2129,7 +2140,7 @@ fn temporary_file_does_not_hide_a_lost_rename() -> Scenario {
 fn unneeded_edit() -> (Story, [StepNo; 3]) {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x1)]);
     s.cut_device(X.0, &[]);
     (s, [a1, x1, b1])
 }
@@ -2164,7 +2175,7 @@ fn count_limits_what_is_settled() -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![create(D, ROOT, "d")]);
     let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x2, 1)]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2)]);
     s.cut_device(X.0, &[]);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
@@ -2177,7 +2188,7 @@ fn count_limits_what_is_settled() -> Scenario {
 fn removed_device_settles_nothing() -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
-    let c1 = s.write(C, None, &[a1], vec![settle(x1, 1)]);
+    let c1 = s.write(C, None, &[a1], vec![settle(x1)]);
     s.cut_device(X.0, &[]);
     s.cut_device(C.0, &[c1]);
 
@@ -2244,10 +2255,7 @@ fn entry_in_a_newer_format_is_not_shown_after_a_removal() -> Scenario {
 fn edit_after_a_missing_one() -> (Story, [StepNo; 4]) {
     let (mut s, [a1, x1, x2]) = two_edits();
     s.cut_log(X, None);
-    let again = vec![
-        put(F, &[version(a1, 1), version(x2, 0)], "v4"),
-        settle(x2, 1),
-    ];
+    let again = vec![put(F, &[version(a1, 1), version(x2, 0)], "v4"), settle(x2)];
     let b1 = s.write(B, None, &[a1], again);
     (s, [a1, x1, x2, b1])
 }
@@ -2315,7 +2323,7 @@ fn settle_across_a_locked_entry(count: u32) -> (Story, [StepNo; 3]) {
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let x2 = s.unreadable(X, Some(x1), Content::Locked);
     let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x3, count)]);
+    let b1 = s.write(B, None, &[a1], vec![settle_row(x3, count)]);
     s.cut_device(X.0, &[]);
     (s, [a1, x1, b1])
 }
@@ -2349,7 +2357,7 @@ fn lost_fork(settled: impl Fn(StepNo, StepNo) -> Vec<Op>) -> (Story, [StepNo; 4]
 /// What is left of the branch of X:2a is X:1, and the other branch has it too. So there is one
 /// message.
 fn settled_branch_is_crossed_out_first() -> Scenario {
-    let (s, [a1, _, x2b, b1]) = lost_fork(|x2a, _| vec![settle(x2a, 1)]);
+    let (s, [a1, _, x2b, b1]) = lost_fork(|x2a, _| vec![settle(x2a)]);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
     let offered = e.head(x2b);
@@ -2358,7 +2366,7 @@ fn settled_branch_is_crossed_out_first() -> Scenario {
 }
 
 fn common_part_of_settled_branches_is_reported() -> Scenario {
-    let (s, [a1, x1, _, b1]) = lost_fork(|x2a, x2b| vec![settle(x2a, 1), settle(x2b, 1)]);
+    let (s, [a1, x1, _, b1]) = lost_fork(|x2a, x2b| vec![settle(x2a), settle(x2b)]);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
     let offered = e.head(x1);
@@ -2371,7 +2379,7 @@ fn settled_branch(count: u32) -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x2, count)]);
+    let b1 = s.write(B, None, &[a1], vec![settle_row(x2, count)]);
     s.cut_device(X.0, &[]);
 
     let e = only_the_start_and_b1(&s, a1, b1);
@@ -2392,7 +2400,7 @@ fn settled_after_c1() -> (Story, [StepNo; 4]) {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let c1 = s.write(C, None, &[a1], vec![]);
-    let b1 = s.write(B, None, &[a1, c1], vec![settle(x1, 1)]);
+    let b1 = s.write(B, None, &[a1, c1], vec![settle(x1)]);
     s.cut_device(X.0, &[]);
     (s, [a1, x1, c1, b1])
 }
@@ -2427,7 +2435,7 @@ fn settle_needs_the_right_number() -> Scenario {
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let mut last = Expected::new(&s, &[]).head(x1);
     last.entry.seq = 2;
-    let b1 = s.write(B, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+    let b1 = s.write(B, None, &[a1], vec![Op::Settle { entry: last }]);
     s.cut_device(X.0, &[]);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
@@ -2486,7 +2494,7 @@ fn message_names_the_last_change() -> Scenario {
 
 fn settled_change_before_an_empty_entry_is_not_reported() -> Scenario {
     let (mut s, [a1, x1]) = change_before_an_empty_entry();
-    let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x1)]);
 
     let e = only_the_start_and_b1(&s, a1, b1);
     e.done_in_any_order("message_names_the_last_change")
@@ -2604,7 +2612,7 @@ fn kept_pin_outlives_the_removal_of_c() -> Scenario {
 fn settle_does_not_stop_an_entry() -> Scenario {
     let (mut s, [a1, x1, x2]) =
         two_files_and_x2(|a1| vec![delete(G, &[version(a1, 3)]), rename(F, ROOT, "b.txt")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x2, 1)]);
+    let b1 = s.write(B, None, &[a1], vec![settle(x2)]);
     let c1 = s.write(C, None, &[a1, x2], vec![]);
 
     let mut e = Expected::new(&s, &[(a1, 1), (x1, 2), (x2, 3), (b1, 4), (c1, 4)]);
@@ -2625,7 +2633,7 @@ fn count_ends_before_a_missing_entry() -> Scenario {
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let x2 = s.write(X, Some(x1), &[], vec![]);
     let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "b.txt")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x3, 3)]);
+    let b1 = s.write(B, None, &[a1], vec![settle_row(x3, 3)]);
     s.lose(x2);
     s.cut_device(X.0, &[]);
 
@@ -2641,7 +2649,7 @@ fn settle_needs_the_right_log() -> Scenario {
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let mut last = Expected::new(&s, &[]).head(x1);
     (last.entry.device, last.entry.incarnation) = C;
-    let b1 = s.write(B, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+    let b1 = s.write(B, None, &[a1], vec![Op::Settle { entry: last }]);
     s.cut_device(X.0, &[]);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
@@ -2657,10 +2665,7 @@ fn settled_in_an_open_log(second: impl Fn(&mut Story, StepNo) -> StepNo) -> (Sto
     let x1 = s.write(X, None, &[a1], vec![put(F, &[version(a1, 1)], "v2")]);
     let x2 = second(&mut s, x1);
     let x3 = s.write(X, Some(x2), &[], vec![put(F, &[version(x1, 0)], "v3")]);
-    let again = vec![
-        put(F, &[version(x1, 0), version(x3, 0)], "v3"),
-        settle(x3, 1),
-    ];
+    let again = vec![put(F, &[version(x1, 0), version(x3, 0)], "v3"), settle(x3)];
     let new1 = s.write(X_NEW, None, &[a1, x1], again);
     (s, [a1, x1, x2, x3, new1])
 }
@@ -2908,7 +2913,7 @@ fn count_includes_entries_without_operations() -> Scenario {
     let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
     let x2 = s.write(X, Some(x1), &[], vec![]);
     let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "c.txt")]);
-    let b1 = s.write(B, None, &[a1], vec![settle(x3, 2)]);
+    let b1 = s.write(B, None, &[a1], vec![settle_row(x3, 2)]);
     s.cut_device(X.0, &[]);
 
     let mut e = only_the_start_and_b1(&s, a1, b1);
@@ -2967,7 +2972,7 @@ fn last_settled_entry_may_be_locked() -> Scenario {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![rename(F, ROOT, "b.txt")]);
     let x2 = s.unreadable(X, Some(x1), Content::Locked);
-    let b1 = s.write(B, None, &[a1], vec![settle(x2, 2)]);
+    let b1 = s.write(B, None, &[a1], vec![settle_row(x2, 2)]);
     s.cut_device(X.0, &[]);
 
     let e = only_the_start_and_b1(&s, a1, b1);
@@ -3108,7 +3113,7 @@ fn written_again(
     let x2 = s.write(X, Some(x1), &[], ops(a1));
     s.cut_log(X, None);
     let mut again = again(a1, x2);
-    again.push(settle(x2, 1));
+    again.push(settle(x2));
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, new1])
 }
@@ -3197,7 +3202,7 @@ fn rename_past_a_damaged_entry() -> (Story, [StepNo; 4]) {
     let x2 = s.unreadable(X, Some(x1), Content::Damaged);
     let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "y.txt")]);
     s.cut_log(X, Some(x1));
-    let again = vec![rename(F, ROOT, "c.txt"), settle(x3, 1)];
+    let again = vec![rename(F, ROOT, "c.txt"), settle(x3)];
     let c1 = s.write(C, None, &[a1], again);
     (s, [a1, x1, x3, c1])
 }
@@ -3242,7 +3247,7 @@ fn two_renames_written_again() -> (Story, [StepNo; 5]) {
     let again = vec![
         rename(F, ROOT, "c.txt"),
         rename(G, ROOT, "h.txt"),
-        settle(x3, 2),
+        settle_row(x3, 2),
     ];
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, x3, new1])
@@ -3289,7 +3294,7 @@ fn settle_nothing((device, incarnation): LogId) -> Op {
         },
         hash: Hash32([1; 32]),
     };
-    Op::Settle { last, count: 1 }
+    Op::Settle { entry: last }
 }
 
 /// Y:1 settles an entry of C that does not exist. X has seen Y:1. Its X:3 never acts, and C:1
@@ -3301,7 +3306,7 @@ fn made_up_name(seen: impl Fn(StepNo, StepNo) -> Vec<StepNo>) -> (Story, [StepNo
     let x2 = s.unreadable(X, Some(x1), Content::Damaged);
     let x3 = s.write(X, Some(x2), &[], vec![rename(F, ROOT, "y.txt")]);
     s.cut_log(X, Some(x1));
-    let again = vec![rename(F, ROOT, "c.txt"), settle(x3, 1)];
+    let again = vec![rename(F, ROOT, "c.txt"), settle(x3)];
     let c1 = s.write(C, None, &seen(a1, y1), again);
     (s, [a1, y1, x1, x3, c1])
 }
@@ -3396,7 +3401,7 @@ fn after_folders_moved_again(
 /// At the time of X:1, d is in e. So d has to go first.
 fn moves_are_written_again_from_the_top() -> Scenario {
     let (s, steps) =
-        folders_moved_again(|x4| vec![rename(D, ROOT, "d"), rename(E, D, "e"), settle(x4, 2)]);
+        folders_moved_again(|x4| vec![rename(D, ROOT, "d"), rename(E, D, "e"), settle_row(x4, 2)]);
     let [a1, .., new1] = steps;
     let mut e = after_folders_moved_again(&s, steps, new1);
     two_folders(&mut e, a1, ROOT, D);
@@ -3406,9 +3411,9 @@ fn moves_are_written_again_from_the_top() -> Scenario {
 /// The first part is about X:4, which moves only e. But d is above e, so its move is there too.
 fn moves_are_settled_in_parts() -> Scenario {
     let (mut s, steps) =
-        folders_moved_again(|x4| vec![rename(D, ROOT, "d"), rename(E, D, "e"), settle(x4, 1)]);
+        folders_moved_again(|x4| vec![rename(D, ROOT, "d"), rename(E, D, "e"), settle(x4)]);
     let [a1, _, _, x3, _, new1] = steps;
-    let new2 = s.write(X_NEW, Some(new1), &[], vec![settle(x3, 1)]);
+    let new2 = s.write(X_NEW, Some(new1), &[], vec![settle(x3)]);
     let mut e = after_folders_moved_again(&s, steps, new2);
     two_folders(&mut e, a1, ROOT, D);
     e.done("moves_are_written_again_from_the_top")
@@ -3417,7 +3422,7 @@ fn moves_are_settled_in_parts() -> Scenario {
 /// A device must not write the moves in this order: d is still in e when e is moved into d.
 fn moves_from_the_bottom_are_skipped() -> Scenario {
     let (s, steps) =
-        folders_moved_again(|x4| vec![rename(E, D, "e"), rename(D, ROOT, "d"), settle(x4, 2)]);
+        folders_moved_again(|x4| vec![rename(E, D, "e"), rename(D, ROOT, "d"), settle_row(x4, 2)]);
     let [a1, .., new1] = steps;
     let mut e = after_folders_moved_again(&s, steps, new1);
     two_folders(&mut e, a1, ROOT, ROOT);
@@ -3441,7 +3446,7 @@ fn replaced_version_pinned_again() -> (Story, [StepNo; 5]) {
         pin(F, v2),
         unpin(F, version(x2, 1)),
         put(F, &[v2, version(x3, 0)], "v3"),
-        settle(x3, 2),
+        settle_row(x3, 2),
     ];
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, x3, new1])
@@ -3524,7 +3529,7 @@ fn old_name_written_again() -> (Story, [StepNo; 5]) {
     let x1 = s.write(X, None, &[a1], vec![]);
     let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
     let b1 = s.write(B, None, &[a1, x2], vec![rename(F, ROOT, "d.txt")]);
-    let again = vec![rename(F, ROOT, "b.txt"), settle(x2, 1)];
+    let again = vec![rename(F, ROOT, "b.txt"), settle(x2)];
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, b1, new1])
 }
@@ -3563,7 +3568,7 @@ fn declined_move() -> (Story, [StepNo; 5]) {
     let x1 = s.write(X, None, &[a1], vec![]);
     let x2 = s.write(X, Some(x1), &[], vec![rename(D, E, "d")]);
     s.cut_log(X, None);
-    let c1 = s.write(C, None, &[a1], vec![settle(x2, 1)]);
+    let c1 = s.write(C, None, &[a1], vec![settle(x2)]);
     let b1 = s.write(B, None, &[a1, c1], vec![rename(E, D, "e")]);
     (s, [a1, x1, x2, c1, b1])
 }
@@ -3601,7 +3606,7 @@ fn rename_after_a_settling_entry() -> (Story, [StepNo; 5]) {
     let (mut s, a1) = start();
     let x1 = s.write(X, None, &[a1], vec![]);
     let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "x.txt")]);
-    let c1 = s.write(C, None, &[a1], vec![settle(x2, 1)]);
+    let c1 = s.write(C, None, &[a1], vec![settle(x2)]);
     let b1 = s.write(B, None, &[a1, c1], vec![rename(F, ROOT, "b.txt")]);
     s.cut_log(C, None);
     (s, [a1, x1, x2, c1, b1])
@@ -3686,7 +3691,7 @@ fn end_named_for_the_order() -> (Story, [StepNo; 5]) {
         create(F, ROOT, "old"),
         put(F, &[version(x1, 1)], "v1"),
         rename(F, ROOT, "old"),
-        settle(x3, 0),
+        settle_row(x3, 0),
     ];
     let new1 = s.write(X_NEW, None, &[], again);
     let new2 = s.write(X_NEW, Some(new1), &[], vec![rename(F, ROOT, "new")]);
@@ -3723,7 +3728,7 @@ fn rename_after_an_unsettled_one() -> (Story, [StepNo; 4]) {
     let x1 = s.write(X, None, &[a1], vec![]);
     let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "b.txt")]);
     s.cut_log(X, None);
-    let ops = vec![rename(F, ROOT, "c.txt"), settle(x2, 0)];
+    let ops = vec![rename(F, ROOT, "c.txt"), settle_row(x2, 0)];
     let new1 = s.write(X_NEW, None, &[a1], ops);
     (s, [a1, x1, x2, new1])
 }
@@ -3762,9 +3767,9 @@ fn moves_in_two_entries() -> (Story, [StepNo; 6]) {
     let x2 = s.write(X, Some(x1), &[], vec![]);
     let moves = vec![rename(D, ROOT, "d"), rename(E, D, "e")];
     let x3 = s.write(X, Some(x2), &[], moves);
-    let first = vec![rename(D, ROOT, "d"), settle(x3, 0)];
+    let first = vec![rename(D, ROOT, "d"), settle_row(x3, 0)];
     let new1 = s.write(X_NEW, None, &[a1, x1], first);
-    let second = vec![rename(E, D, "e"), settle(x3, 1)];
+    let second = vec![rename(E, D, "e"), settle(x3)];
     let new2 = s.write(X_NEW, Some(new1), &[], second);
     (s, [a1, x1, x2, x3, new1, new2])
 }
@@ -3809,10 +3814,10 @@ fn answer_in_a_lost_entry(log: LogId, count: u32) -> (Story, [StepNo; 5]) {
     s.cut_device(Y.0, &[]);
     let x1 = s.write(X, None, &[a1], vec![]);
     s.lose(x1);
-    let answer = vec![rename(F, ROOT, "x"), settle(y2, 2)];
+    let answer = vec![rename(F, ROOT, "x"), settle_row(y2, 2)];
     let x2 = s.write(X, Some(x1), &[], answer);
     s.cut_log(X, None);
-    let again = vec![rename(F, ROOT, "x"), settle(y2, count), settle(x2, 1)];
+    let again = vec![rename(F, ROOT, "x"), settle_row(y2, count), settle(x2)];
     let last = s.write(log, None, &[a1], again);
     (s, [a1, y1, y2, x2, last])
 }
@@ -3897,7 +3902,7 @@ fn pin_moved() -> (Story, [StepNo; 5]) {
     let (mut s, steps) = version_pinned_by_b();
     let [a1, x1, x2, b1] = steps;
     let mut again = pinned_again(steps);
-    again.push(settle(x2, 1));
+    again.push(settle(x2));
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, b1, new1])
 }
@@ -3948,7 +3953,7 @@ fn replaced_version_pinned_by_b() -> (Story, [StepNo; 6]) {
     s.cut_log(X, None);
     let mut again = pinned_again(steps);
     let old = [VersionId::SameEntry { op: 0 }, version(x3, 0)];
-    again.extend([put(F, &old, "v3"), settle(x3, 2)]);
+    again.extend([put(F, &old, "v3"), settle_row(x3, 2)]);
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, x3, b1, new1])
 }
@@ -3978,10 +3983,7 @@ fn replaced_version_with_a_pin_of_others_does_not_come_back() -> Scenario {
 fn pin_that_x_does_not_know() -> (Story, [StepNo; 5]) {
     let (mut s, [a1, x1, x2, b1]) = version_pinned_by_b();
     s.cut_log(X, None);
-    let again = vec![
-        put(F, &[version(a1, 1), version(x2, 0)], "v2"),
-        settle(x2, 1),
-    ];
+    let again = vec![put(F, &[version(a1, 1), version(x2, 0)], "v2"), settle(x2)];
     let new1 = s.write(X_NEW, None, &[a1], again);
     (s, [a1, x1, x2, b1, new1])
 }
@@ -4049,7 +4051,7 @@ fn new_log_after_one_that_waits() -> (Story, [StepNo; 4]) {
     let a2 = s.write(A, Some(a1), &[], vec![]);
     let edit = vec![rename(F, ROOT, "old"), put(F, &[version(a1, 1)], "v2")];
     let x1 = s.write(X, None, &[a2], edit);
-    let ops = vec![rename(F, ROOT, "new"), settle(x1, 0)];
+    let ops = vec![rename(F, ROOT, "new"), settle_row(x1, 0)];
     let new1 = s.write(X_NEW, None, &[a1], ops);
     (s, [a1, a2, x1, new1])
 }

@@ -866,7 +866,7 @@ mod tests {
                 hash: hash(u64::MAX - no),
             });
             let settled = settled.iter().map(head).chain(made_up);
-            let ops = settled.map(|last| Op::Settle { last, count: 1 });
+            let ops = settled.map(|entry| Op::Settle { entry });
             self.entries.push(Entry {
                 at: before.map_or(at(device, 1), |before| EntryRef {
                     seq: before.entry.seq + 1,

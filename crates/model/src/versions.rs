@@ -109,7 +109,11 @@ pub(crate) fn node_of(op: &Op) -> Option<NodeId> {
         | Op::Delete { node, .. }
         | Op::Pin { node, .. }
         | Op::Unpin { node, .. } => Some(*node),
-        Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => None,
+        Op::PackAdded { .. }
+        | Op::PackRetired { .. }
+        | Op::Ack { .. }
+        | Op::Settle { .. }
+        | Op::Restate { .. } => None,
     }
 }
 

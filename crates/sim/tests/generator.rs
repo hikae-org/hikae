@@ -15,7 +15,7 @@ use hikae_sim::oracle::{imposed, lost_versions};
 use hikae_sim::random::Random;
 use hikae_sim::scenarios::{self, Scenario};
 use hikae_sim::shrink::{as_code, shrink};
-use hikae_sim::story::{StepNo, Story, node_id, settle, version};
+use hikae_sim::story::{StepNo, Story, node_id, restate, restate_against, settle, version};
 use model::input::{Content, Cut, Entry, Input, LogId};
 use model::snapshot::{
     LogEnd, LogView, NodeView, Notice, OpId, Order, Snapshot, Stop, VersionView,
@@ -143,7 +143,7 @@ fn random_numbers_match_the_reference() {
 
 /// Changes whenever anything about the first histories does. Then a seed from an old failure
 /// stands for another history, so this must not happen by accident.
-const FIRST_100_HISTORIES: u64 = 0x54f8_87b3_fc47_a48b;
+const FIRST_100_HISTORIES: u64 = 0x52a5_d8cb_5c93_5b2e;
 
 #[test]
 fn one_seed_gives_one_history() {
@@ -665,7 +665,11 @@ fn with_earlier(known: &BTreeMap<Hash32, &Entry>, ends: &BTreeSet<LogHead>) -> B
 fn is_change(op: &Op) -> bool {
     !matches!(
         op,
-        Op::Ack { .. } | Op::Settle { .. } | Op::PackAdded { .. } | Op::PackRetired { .. }
+        Op::Ack { .. }
+            | Op::Settle { .. }
+            | Op::Restate { .. }
+            | Op::PackAdded { .. }
+            | Op::PackRetired { .. }
     )
 }
 
@@ -685,8 +689,8 @@ fn is_in_place(known: &BTreeMap<Hash32, &Entry>, entry: &Entry) -> Option<bool> 
 /// How often honest devices settle own and other entries, after they have checked that they may.
 ///
 /// - `Settle` comes after everything else in its entry.
-/// - It names only entries that are there, can be read and do not act.
-/// - Those with changes are own ones that the device remembers, behind a damaged or missing entry.
+/// - It names only entries with changes that are there, can be read and do not act.
+/// - They are own ones that the device remembers, behind a damaged or missing entry.
 ///   Or they belong to one message for the user, and no member has settled them already.
 /// - Either all contents are written again, before the `Settle` on the same branch, or the user
 ///   needs nothing.
@@ -728,18 +732,11 @@ fn check_settled(run: &Run, look: Look<'_>, name: &str) -> (u32, u32) {
         let mut settled: BTreeSet<Hash32> = BTreeSet::new();
         for old in acting.iter().map(|hash| known[hash]) {
             for op in ops_of(old).iter().filter(|_| is_member(old.at.device)) {
-                let Op::Settle { last, count } = op else {
+                let Op::Settle { entry: name } = op else {
                     continue;
                 };
-                let mut next = known.get(&last.hash).filter(|entry| entry.head() == *last);
-                for _ in 0..*count {
-                    let Some(entry) = next.filter(|entry| !is_refused(entry)) else {
-                        break;
-                    };
-                    settled.insert(entry.hash);
-                    let prev = known.get(&entry.prev_hash);
-                    next = prev.filter(|prev| prev.at.log() == entry.at.log());
-                }
+                let named = known.get(&name.hash).filter(|entry| entry.head() == *name);
+                settled.extend(named.filter(|entry| !is_refused(entry)).map(|e| e.hash));
             }
         }
         let has_loss_before = |entry: &Entry| {
@@ -772,40 +769,29 @@ fn check_settled(run: &Run, look: Look<'_>, name: &str) -> (u32, u32) {
             next = known.get(&old.prev_hash).copied();
         }
         for op in &ops_of(entry)[first..] {
-            let Op::Settle { last, count } = op else {
+            let Op::Settle { entry: name } = op else {
                 unreachable!("checked before")
             };
-            let mut changed = Vec::new();
-            let mut hash = last.hash;
-            for _ in 0..*count {
-                let old = known
-                    .get(&hash)
-                    .unwrap_or_else(|| panic!("{place}: too many"));
-                assert!(matches!(old.content, Content::Opened(_)), "{place}");
-                assert!(!acting.contains(&hash), "{place}: {:?} acts", old.at);
-                assert!(!is_refused(old), "{place}: {:?} is refused", old.at);
-                if ops_of(old).iter().any(is_change) {
-                    changed.push(*old);
-                }
-                hash = old.prev_hash;
-            }
-            let is_own = |old: &&Entry| wrote.contains(&old.hash) && has_loss_before(old);
-            let is_own = changed.iter().all(is_own);
+            let old = known
+                .get(&name.hash)
+                .unwrap_or_else(|| panic!("{place}: not there"));
+            assert!(matches!(old.content, Content::Opened(_)), "{place}");
+            assert!(!acting.contains(&old.hash), "{place}: {:?} acts", old.at);
+            assert!(!is_refused(old), "{place}: {:?} is refused", old.at);
+            assert!(ops_of(old).iter().any(is_change), "{place}: no change");
+            let is_own = wrote.contains(&old.hash) && has_loss_before(old);
             let is_asked = seen.lost.iter().any(|message| {
                 let chain = with_earlier(&known, &BTreeSet::from([*message]));
-                let mut changed = changed.iter();
-                changed.all(|old| chain.contains(&old.hash) && !settled.contains(&old.hash))
+                chain.contains(&old.hash) && !settled.contains(&old.hash)
             });
             assert!(is_own || is_asked, "{place}: nobody has asked");
             own += u32::from(is_own);
             others += u32::from(!is_own);
             let mut versions = Vec::new();
-            for old in &changed {
-                for (op, i) in ops_of(old).iter().zip(0..) {
-                    if let Op::Put { node, .. } = op {
-                        let hash = old.hash;
-                        versions.push((*node, VersionId::OtherEntry { hash, op: i }));
-                    }
+            for (op, i) in ops_of(old).iter().zip(0..) {
+                if let Op::Put { node, .. } = op {
+                    let hash = old.hash;
+                    versions.push((*node, VersionId::OtherEntry { hash, op: i }));
                 }
             }
             let is_done = versions.iter().all(|version| replaced.contains(version));
@@ -1407,7 +1393,7 @@ fn shrinking_keeps_what_an_author_knew() {
     // B settles an entry of A. It has to know that entry too.
     let mut story = Story::default();
     let a1 = story.write((a, 1), None, &[], vec![]);
-    let b1 = story.write((b, 1), None, &[], vec![settle(a1, 1)]);
+    let b1 = story.write((b, 1), None, &[], vec![settle(a1)]);
     let events = [(a, a1), (b, a1), (b, b1), (a, b1)];
     let run = Run {
         story,
@@ -1442,7 +1428,7 @@ fn shrinking_keeps_what_an_author_knew() {
     assert_eq!(short.events_of(b), run.events_of(b), "{}", as_code(&short));
 }
 
-/// The entries that all `Settle` operations name as the last ones, if they are in the history.
+/// The entries that a `Settle` names, or a `Restate` as the last one, if they are in the history.
 fn settled(run: &Run) -> Vec<LogHead> {
     let inputs = run.story.numbered();
     let heads: BTreeSet<LogHead> = inputs
@@ -1452,15 +1438,15 @@ fn settled(run: &Run) -> Vec<LogHead> {
         .collect();
     let ops = all_ops(run);
     let last = ops.iter().filter_map(|op| match op {
-        Op::Settle { last, .. } => Some(*last),
+        Op::Settle { entry: last } | Op::Restate { last, .. } => Some(*last),
         _ => None,
     });
     last.filter(|last| heads.contains(last)).collect()
 }
 
-/// Entries before and between the settled ones go, and also operations next to the `Settle`.
+/// Entries before and between the named ones go, and also operations next to the `Restate`.
 #[test]
-fn shrinking_keeps_what_is_settled() {
+fn shrinking_keeps_what_is_named_again() {
     let [a, b] = HONEST;
     let history = |spare: usize| {
         let mut story = Story::default();
@@ -1472,7 +1458,7 @@ fn shrinking_keeps_what_is_settled() {
             last = story.write((a, 1), Some(last), &[], vec![]);
         }
         let mut ops = vec![put(1, &[]); spare];
-        ops.push(settle(last, 2 + spare as u32));
+        ops.push(restate(last, 2 + spare as u32));
         story.write((b, 1), None, &[], ops);
         story
     };
@@ -1488,7 +1474,7 @@ fn shrinking_keeps_what_is_settled() {
         wanted: BTreeMap::new(),
     };
     let short = shorten(run, |run| {
-        let names_two = |op: &Op| matches!(op, Op::Settle { count: 2.., .. });
+        let names_two = |op: &Op| matches!(op, Op::Restate { count: 2.., .. });
         all_ops(run).iter().any(names_two) && settled(run).iter().any(|last| last.entry.seq > 1)
     });
     assert_eq!(short.story, history(0), "{}", as_code(&short));
@@ -1501,7 +1487,7 @@ fn shrinking_keeps_what_is_written_again() {
     let mut story = Story::default();
     let a1 = story.unreadable((a, 1), None, Content::Damaged);
     let a2 = story.write((a, 1), Some(a1), &[], vec![rename()]);
-    let ops = vec![create_folder(), rename(), settle(a2, 1)];
+    let ops = vec![create_folder(), rename(), settle(a2)];
     story.write((a, 2), None, &[], ops);
     let short = shorten(known_to(a, &story), |run| {
         let steps = run.story.numbers();
@@ -1520,17 +1506,17 @@ fn shrinking_keeps_what_is_written_again() {
 #[test]
 fn shrinking_makes_counts_small() {
     let [a, b] = HONEST;
-    for (count, least) in [(u32::MAX, 1), (9, 2), (3, 3)] {
+    for (count, least) in [(10_000, 1), (9, 2), (3, 3)] {
         let mut story = Story::default();
         let mut last = story.write((a, 1), None, &[], vec![]);
         for _ in 0..3 {
             last = story.write((a, 1), Some(last), &[], vec![]);
         }
-        story.write((b, 1), None, &[], vec![settle(last, count)]);
+        story.write((b, 1), None, &[], vec![restate(last, count)]);
         let named = move |run: &Run| {
             let ops = all_ops(run);
             let counts = ops.iter().filter_map(|op| match op {
-                Op::Settle { count, .. } => Some(*count),
+                Op::Restate { count, .. } => Some(*count),
                 _ => None,
             });
             counts.max()
@@ -1605,6 +1591,15 @@ fn everything() -> Run {
     );
     story.set_wall_time(a1, -9);
     let gone = story.write((a, 1), Some(a1), &[], vec![]);
+    // Not made by `Story`.
+    let real = LogHead {
+        entry: EntryRef {
+            device: b,
+            incarnation: 24,
+            seq: 25,
+        },
+        hash: hash(26),
+    };
     let b1 = story.write(
         (b, 10),
         None,
@@ -1649,17 +1644,13 @@ fn everything() -> Run {
                 storage_node: a,
                 pack_id: hash(16),
             },
-            settle(a1, 23),
-            Op::Settle {
-                last: LogHead {
-                    entry: EntryRef {
-                        device: b,
-                        incarnation: 24,
-                        seq: 25,
-                    },
-                    hash: hash(26),
-                },
+            settle(a1),
+            Op::Settle { entry: real },
+            restate(a1, 23),
+            Op::Restate {
+                last: real,
                 count: 27,
+                against: vec![real],
             },
         ],
     );
@@ -1677,8 +1668,14 @@ fn everything() -> Run {
     let removal = story.cut_device(b, &[b1, b2]);
     story.misnumber(closing, a1, 21);
     story.misnumber(removal, b1, 22);
-    let settled = story.write((a, 3), None, &[], vec![settle(b1, 29)]);
+    let settled = story.write((a, 3), None, &[], vec![settle(b1)]);
     story.misnumber(settled, b1, 28);
+    let ops = vec![restate_against(a1, 29, &[b1, settled])];
+    let again = story.write((a, 4), None, &[], ops);
+    story.misnumber(again, a1, 30);
+    story.misnumber(again, settled, 31);
+    let removal_with_list = story.cut_device_with_list(a, &[a1, b1]);
+    story.misnumber(removal_with_list, b1, 32);
     Run {
         story: story.without(gone),
         events: vec![
@@ -2022,7 +2019,7 @@ fn oracle_looks_at_every_branch_to_its_end() {
     assert_eq!(lost_of_removed(&story, &[x2a]), []);
     assert_eq!(lost_of_removed(&story, &[x2b]), [v2]);
     // The number of X:2a is the same as the one of X:2b.
-    story.write((HONEST[0], 1), None, &[], vec![settle(x2b, 2)]);
+    story.write((HONEST[0], 1), None, &[], vec![settle(x2b), settle(x1)]);
     assert_eq!(lost_of_removed(&story, &[]), [v2]);
 }
 
@@ -2069,7 +2066,7 @@ fn oracle_misses_every_kind_of_change() {
     }));
     assert!(!lost(|v1| match v1 {
         VersionId::OtherEntry { hash, .. } => Op::Settle {
-            last: LogHead {
+            entry: LogHead {
                 entry: EntryRef {
                     device: X.0,
                     incarnation: 1,
@@ -2077,14 +2074,13 @@ fn oracle_misses_every_kind_of_change() {
                 },
                 hash,
             },
-            count: 1,
         },
         VersionId::SameEntry { .. } => unreachable!("named by its step"),
     }));
 }
 
-/// An entry behind a missing one begins another chain. It cannot speak for the first one, and what
-/// it settles does not go past the gap.
+/// An entry behind a missing one begins another chain. It cannot speak for the first one, neither
+/// as a message nor in a `Settle`.
 #[test]
 fn oracle_knows_that_a_missing_entry_splits_a_branch() {
     let mut story = Story::default();
@@ -2093,10 +2089,10 @@ fn oracle_knows_that_a_missing_entry_splits_a_branch() {
     let x3 = story.write(X, Some(x2), &[], vec![put(3, &[version(x1, 0)])]);
     let [v1, v3] = [x1, x3].map(|step| id(&story, step.0, 0));
     let mut settled = story.clone();
-    settled.write((HONEST[0], 1), None, &[], vec![settle(x3, 3)]);
+    settled.write((HONEST[0], 1), None, &[], vec![settle(x3)]);
     assert_eq!(lost_of_removed(&story, &[]), sorted(vec![v1, v3]));
     assert_eq!(lost_of_removed(&story, &[x3]), []);
-    assert_eq!(lost_of_removed(&settled, &[]), []);
+    assert_eq!(lost_of_removed(&settled, &[]), [v1]);
     for story in [&mut story, &mut settled] {
         story.lose(x2);
     }
@@ -2132,29 +2128,25 @@ fn oracle_knows_what_is_settled() {
         .collect::<BTreeSet<_>>()
     };
     let all = BTreeSet::from([1, 2, 3]);
-    let settled =
-        |last: usize, count| move |steps: [StepNo; 3], _: &Story| settle(steps[last - 1], count);
-    assert_eq!(lost(None, &settled(3, 1)), BTreeSet::from([1, 2]));
-    assert_eq!(lost(None, &settled(3, 2)), BTreeSet::from([1]));
-    assert_eq!(lost(None, &settled(2, 2)), BTreeSet::from([3]));
-    assert_eq!(lost(None, &settled(3, 9)), BTreeSet::new());
-    // An unreadable entry counts like any other.
+    let settled = |number: usize| move |steps: [StepNo; 3], _: &Story| settle(steps[number - 1]);
+    assert_eq!(lost(None, &settled(3)), BTreeSet::from([1, 2]));
+    assert_eq!(lost(None, &settled(2)), BTreeSet::from([1, 3]));
+    assert_eq!(lost(None, &settled(1)), BTreeSet::from([2, 3]));
+    // An unreadable entry can be settled like any other.
     for content in [Content::Damaged, Content::Locked, Content::NewerFormat] {
-        assert_eq!(
-            lost(Some(content.clone()), &settled(3, 2)),
-            BTreeSet::from([1])
-        );
-        assert_eq!(lost(Some(content), &settled(3, 3)), BTreeSet::new());
+        let content = Some(content);
+        assert_eq!(lost(content.clone(), &settled(3)), BTreeSet::from([1]));
+        assert_eq!(lost(content, &settled(2)), BTreeSet::from([1, 3]));
     }
     // All parts of the name have to fit.
     let named = |change: fn(&mut EntryRef)| {
         move |[_, _, x3]: [StepNo; 3], story: &Story| {
             let mut last = head(story, x3.0);
             change(&mut last.entry);
-            Op::Settle { last, count: 3 }
+            Op::Settle { entry: last }
         }
     };
-    assert_eq!(lost(None, &named(|_| {})), BTreeSet::new());
+    assert_eq!(lost(None, &named(|_| {})), BTreeSet::from([1, 2]));
     assert_eq!(lost(None, &named(|at| at.seq = 2)), all);
     assert_eq!(lost(None, &named(|at| at.device = Y.0)), all);
     assert_eq!(lost(None, &named(|at| at.incarnation = 2)), all);
@@ -2168,7 +2160,7 @@ fn oracle_knows_who_can_settle() {
         let mut story = Story::default();
         let x1 = story.write(X, None, &[], vec![put(1, &[])]);
         story.cut_device(X.0, &[]);
-        let own = story.write(settler, None, &[], vec![settle(x1, 1)]);
+        let own = story.write(settler, None, &[], vec![settle(x1)]);
         if is_removed {
             story.cut_device(settler.0, &[own]);
         }
@@ -2192,7 +2184,7 @@ fn oracle_wants_the_versions_of_a_settled_entry_that_acts() {
     let a = (HONEST[0], 1);
     let mut story = Story::default();
     let y1 = story.write(Y, None, &[], vec![put(1, &[])]);
-    let a1 = story.write(a, None, &[], vec![settle(y1, 1)]);
+    let a1 = story.write(a, None, &[], vec![settle(y1)]);
     let run = known_to(a.0, &story);
     let mut end = Snapshot::default();
     end.logs.insert(a, log(&[head(&story, a1.0)]));
@@ -2253,8 +2245,8 @@ fn oracle_does_not_miss_a_refused_entry() {
     assert_eq!(lost(Some(5), true), BTreeSet::new());
 }
 
-/// For the rules, an entry in a wrong place does not exist. So it settles nothing, and no branch goes
-/// through it.
+/// For the rules, an entry in a wrong place does not exist. So a `Settle` of it means nothing, and no
+/// branch goes through it.
 #[test]
 fn oracle_does_not_go_through_a_refused_entry() {
     let mut story = Story::default();
@@ -2266,7 +2258,7 @@ fn oracle_does_not_go_through_a_refused_entry() {
     assert_eq!(lost_of_removed(&story, &[x3]), [v1]);
     assert_eq!(lost_of_removed(&story, &[x1, x3]), []);
 
-    story.write((HONEST[0], 1), None, &[], vec![settle(x2, 2)]);
+    story.write((HONEST[0], 1), None, &[], vec![settle(x2)]);
     assert_eq!(lost_of_removed(&story, &[]), sorted(vec![v1, v3]));
 }
 

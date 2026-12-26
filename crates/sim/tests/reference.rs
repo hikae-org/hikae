@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hikae_sim::reference::{covered, rejected, run, to_vouch, to_vouch_after};
 use hikae_sim::scenarios;
-use hikae_sim::story::{StepNo, Story, settle, version};
+use hikae_sim::story::{StepNo, Story, settle, settle_row, version};
+use hikae_sim::switched_off::SCENARIOS;
 use model::input::{Content, Entry, Input, LogId};
 use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use wire::{
@@ -218,7 +219,9 @@ fn recoverable(state: &Snapshot) -> BTreeSet<LogHead> {
 #[test]
 fn scenarios() {
     let names: BTreeSet<&str> = scenarios::all().iter().map(|s| s.name).collect();
-    assert_eq!(names.len(), 128);
+    let off = SCENARIOS.iter().map(|(_, name, _)| *name);
+    let off: BTreeSet<&str> = off.filter(|name| !names.contains(name)).collect();
+    assert_eq!(names.len() + off.len(), 128);
     let names: Vec<&str> = names.into_iter().collect();
     scenarios::check(&names, |inputs| (run(inputs), to_vouch(inputs, B.0)));
 }
@@ -444,15 +447,16 @@ mod corners_without_a_scenario {
             b = Some(s.write(B, b, &[], vec![op]));
             assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x3]));
         }
-        b = Some(s.write(B, b, &[], vec![settle(x3, 1)]));
+        b = Some(s.write(B, b, &[], vec![settle(x3)]));
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2]));
-        s.write(B, b, &[], vec![settle(x2, 1)]);
+        s.write(B, b, &[], vec![settle(x2)]);
         assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
     }
 
     /// X:3 is missing, so there are two chains. The count does not get over the gap, but once X:3
     /// is here, it does.
     #[test]
+    #[ignore = "a Settle names one entry, so there is nothing to count"]
     fn missing_entry_ends_the_count() {
         let (mut s, _, x) = lost_renames(5);
         let b1 = s.write(B, None, &[], vec![]);
@@ -465,12 +469,12 @@ mod corners_without_a_scenario {
             (u32::MAX, vec![x[1]]),
         ] {
             let mut s = s.clone();
-            s.write(B, Some(b1), &[], vec![settle(x[4], count)]);
+            s.write(B, Some(b1), &[], vec![settle_row(x[4], count)]);
             assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{count}");
         }
 
         let (mut s, _, x) = lost_renames(5);
-        s.write(B, None, &[], vec![settle(x[4], u32::MAX)]);
+        s.write(B, None, &[], vec![settle_row(x[4], u32::MAX)]);
         assert_eq!(recoverable(&state_of(&s)), BTreeSet::new());
         s.lose(x[2]);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[1]]));
@@ -478,6 +482,7 @@ mod corners_without_a_scenario {
 
     /// Nobody can read the two entries in the middle, but they are counted.
     #[test]
+    #[ignore = "a Settle names one entry, so there is nothing to count"]
     fn count_includes_unreadable_entries() {
         for content in [Content::Damaged, Content::Locked, Content::NewerFormat] {
             let (mut s, _) = start();
@@ -488,7 +493,7 @@ mod corners_without_a_scenario {
             s.cut_device(X.0, &[]);
             for (count, left) in [(1, vec![x1]), (3, vec![x1]), (4, vec![])] {
                 let mut s = s.clone();
-                s.write(B, None, &[], vec![settle(x4, count)]);
+                s.write(B, None, &[], vec![settle_row(x4, count)]);
                 assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{count}");
             }
         }
@@ -496,11 +501,12 @@ mod corners_without_a_scenario {
 
     /// X:2a and X:2b come after X:1. Counting back from X:2a never gets to X:2b.
     #[test]
+    #[ignore = "a Settle names one entry, so there is nothing to count"]
     fn count_follows_one_branch() {
         let (mut s, _, x) = lost_renames(2);
         let x2b = s.write(X, Some(x[0]), &[], vec![rename(F, ROOT, "x")]);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[1], x2b]));
-        s.write(B, None, &[], vec![settle(x[1], 9)]);
+        s.write(B, None, &[], vec![settle_row(x[1], 9)]);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x2b]));
     }
 
@@ -509,10 +515,10 @@ mod corners_without_a_scenario {
     #[test]
     fn settled_parts_may_overlap() {
         let (mut s, _, x) = lost_renames(5);
-        let b1 = s.write(B, None, &[], vec![settle(x[2], 2)]);
-        let c1 = s.write(C, None, &[], vec![settle(x[3], 2)]);
+        let b1 = s.write(B, None, &[], vec![settle(x[2]), settle(x[1])]);
+        let c1 = s.write(C, None, &[], vec![settle(x[3]), settle(x[2])]);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[4]]));
-        s.write(B, Some(b1), &[], vec![settle(x[4], 1)]);
+        s.write(B, Some(b1), &[], vec![settle(x[4])]);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
         // Without C, nobody settles X:4 any more, but X:3 still is.
         s.cut_device(C.0, &[c1]);
@@ -570,7 +576,7 @@ mod corners_without_a_scenario {
             let x1 = s.unreadable(X, None, Content::Damaged);
             let x2 = s.write(X, Some(x1), &[], vec![rename(F, ROOT, "x")]);
             s.cut_log(X, None);
-            write(&mut s, missing, settle(x2, 1));
+            write(&mut s, missing, settle(x2));
             let left = if settles { vec![] } else { vec![x2] };
             assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{name}");
         }
@@ -580,7 +586,7 @@ mod corners_without_a_scenario {
     #[test]
     fn settle_works_in_any_order() {
         let (mut s, a1, x) = lost_renames(2);
-        let b1 = s.write(B, None, &[a1], vec![settle(x[1], 1)]);
+        let b1 = s.write(B, None, &[a1], vec![settle(x[1])]);
         let arrived = s.build();
         let mut locked = entry(&s, b1);
         locked.content = Content::Locked;
@@ -601,7 +607,7 @@ mod corners_without_a_scenario {
     fn nothing_waits_for_a_settled_entry() {
         let (mut s, a1) = start();
         let x1 = s.write(X, None, &[], vec![rename(F, ROOT, "x")]);
-        let b1 = s.write(B, None, &[], vec![settle(x1, 1)]);
+        let b1 = s.write(B, None, &[], vec![settle(x1)]);
         s.lose(x1);
         let state = state_of(&s);
         assert_eq!(tips(&state), heads(&s, &[a1, b1]));
@@ -621,16 +627,17 @@ mod corners_without_a_scenario {
             let (mut s, _, x) = lost_renames(2);
             let mut last = head(&s, x[1]);
             change(&mut last);
-            s.write(B, None, &[], vec![Op::Settle { last, count: 2 }]);
+            let ops = vec![Op::Settle { entry: last }, settle(x[0])];
+            s.write(B, None, &[], ops);
             let left = if i == 0 { vec![] } else { vec![x[1]] };
             assert_eq!(recoverable(&state_of(&s)), heads(&s, &left), "{i}");
         }
 
-        // An entry in a wrong place does not exist, so nothing is counted back from it.
+        // An entry in a wrong place does not exist, so it settles nothing.
         let (mut s, _, x) = lost_renames(1);
         let misplaced = s.write(X, Some(x[0]), &[], vec![]);
         s.set_number(misplaced, 3);
-        s.write(B, None, &[], vec![settle(misplaced, 2)]);
+        s.write(B, None, &[], vec![settle(misplaced)]);
         assert_eq!(rejected(&s.build()).len(), 1);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
     }
@@ -664,7 +671,7 @@ mod corners_without_a_scenario {
                 }
                 let mut last = head(&s, x3);
                 change(&mut last, head(&s, x1).hash);
-                let c1 = s.write(C, None, &[a1], vec![Op::Settle { last, count: 1 }]);
+                let c1 = s.write(C, None, &[a1], vec![Op::Settle { entry: last }]);
                 assert_eq!(times(&state_of(&s))[&head(&s, c1)], time, "{i}");
             }
         }
@@ -673,7 +680,7 @@ mod corners_without_a_scenario {
         let (mut s, [a1, _, x2]) = two_edits();
         let misplaced = s.write(X, Some(x2), &[], vec![]);
         s.set_number(misplaced, 4);
-        let c1 = s.write(C, None, &[a1], vec![settle(misplaced, 1)]);
+        let c1 = s.write(C, None, &[a1], vec![settle(misplaced)]);
         assert_eq!(rejected(&s.build()).len(), 1);
         assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
     }
@@ -686,7 +693,7 @@ mod corners_without_a_scenario {
             let mut s = Story::default();
             let b1 = s.write(B, None, &[], vec![]);
             let settles = [B, C].map(|(device, incarnation)| Op::Settle {
-                last: LogHead {
+                entry: LogHead {
                     entry: EntryRef {
                         device,
                         incarnation,
@@ -694,7 +701,6 @@ mod corners_without_a_scenario {
                     },
                     hash: Hash32([7; 32]),
                 },
-                count: 9,
             });
             let ops = if made_up { settles.to_vec() } else { vec![] };
             let b2 = s.write(B, Some(b1), &[], ops);
@@ -711,7 +717,7 @@ mod corners_without_a_scenario {
     #[test]
     fn settle_of_a_removed_device_is_later_too() {
         let (mut s, [a1, _, x2]) = two_edits();
-        let c1 = s.write(C, None, &[a1], vec![settle(x2, 1)]);
+        let c1 = s.write(C, None, &[a1], vec![settle(x2)]);
         s.cut_device(C.0, &[c1]);
         assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
     }
@@ -721,7 +727,7 @@ mod corners_without_a_scenario {
         let (s, [a1, x1, x2]) = two_edits();
         for both in [[x1, x2], [x2, x1]] {
             let mut s = s.clone();
-            let c1 = s.write(C, None, &[a1], both.map(|last| settle(last, 1)).to_vec());
+            let c1 = s.write(C, None, &[a1], both.map(settle).to_vec());
             assert_eq!(times(&state_of(&s))[&head(&s, c1)], 4);
         }
     }
@@ -729,8 +735,8 @@ mod corners_without_a_scenario {
     /// An `Ack` in C:1 would say nothing about X:2, although C:1 is later.
     #[test]
     fn settled_entry_is_not_covered() {
-        let (mut s, [a1, _, x2]) = two_edits();
-        let c1 = s.write(C, None, &[a1], vec![settle(x2, 2)]);
+        let (mut s, [a1, x1, x2]) = two_edits();
+        let c1 = s.write(C, None, &[a1], vec![settle(x2), settle(x1)]);
         let head = head(&s, c1);
         assert_eq!(times(&state_of(&s))[&head], 4);
         assert_eq!(covered(&s.build(), head.hash), hashes(&s, &[a1, c1]));
@@ -749,13 +755,13 @@ mod corners_without_a_scenario {
             let y1 = if in_deps {
                 s.write(Y, None, &[missing], vec![])
             } else {
-                s.write(Y, None, &[], vec![settle(missing, 1)])
+                s.write(Y, None, &[], vec![settle(missing)])
             };
             let c1 = s.write(C, None, &[y1], vec![]);
             let b1 = s.write(B, None, &[c1], vec![]);
             let x1 = s.write(X, None, &[y1, b1], vec![]);
             let x2 = s.write(X, Some(x1), &[], vec![]);
-            let b2 = s.write(B, Some(b1), &[], vec![settle(x2, 1)]);
+            let b2 = s.write(B, Some(b1), &[], vec![settle(x2)]);
             s.lose(x2);
             s.cut_log(B, None);
             let expected = [(y1, 1), (c1, 2), (x1, 4), (b2, 5)];
@@ -772,7 +778,7 @@ mod corners_without_a_scenario {
         let x1a = s.write(X, None, &[], vec![]);
         let x2a = s.unreadable(X, Some(x1a), Content::Damaged);
         let x3a = s.write(X, Some(x2a), &[], vec![rename(F, ROOT, "x")]);
-        let b1 = s.write(B, None, &[], vec![settle(x3a, 1)]);
+        let b1 = s.write(B, None, &[], vec![settle(x3a)]);
         let x1b = s.write(X, None, &[b1], vec![]);
         let x2b = s.write(X, Some(x1b), &[], vec![]);
         let expected = [(x1a, 1), (b1, 2), (x2b, 4)].map(|(step, time)| (head(&s, step), time));
@@ -783,7 +789,7 @@ mod corners_without_a_scenario {
         let x1a = s.write(X, None, &[], vec![]);
         let x2a = s.unreadable(X, Some(x1a), Content::Damaged);
         let x3a = s.write(X, Some(x2a), &[], vec![rename(F, ROOT, "x")]);
-        let x1b = s.write(X, None, &[], vec![settle(x3a, 1)]);
+        let x1b = s.write(X, None, &[], vec![settle(x3a)]);
         let expected = [(x1a, 1), (x1b, 2)].map(|(step, time)| (head(&s, step), time));
         assert_eq!(times(&state_of(&s)), BTreeMap::from(expected));
     }
@@ -801,7 +807,7 @@ mod corners_without_a_scenario {
         assert_eq!(stops(&state), stop);
         assert_eq!(recoverable(&state), heads(&s, &[x4]));
 
-        s.write(B, None, &[], vec![settle(x4, 2)]);
+        s.write(B, None, &[], vec![settle(x4), settle(x3)]);
         let state = state_of(&s);
         assert_eq!(stops(&state), stop);
         assert_eq!(state.notices, BTreeSet::new());
@@ -824,8 +830,11 @@ mod corners_without_a_scenario {
             let x1 = s.write(X, None, &[a1], ops);
             let x2 = s.write(X, Some(x1), &[], vec![put(F, &[version(a1, 1)], 2)]);
             s.write(C, None, &[x1], vec![]);
-            let answer = settles.then(|| settle(x2, 2));
-            let b1 = s.write(B, None, &[a1], answer.into_iter().collect());
+            let ops = match settles {
+                true => vec![settle(x2), settle(x1)],
+                false => vec![],
+            };
+            let b1 = s.write(B, None, &[a1], ops);
             let removal = s.cut_device(X.0, &[]);
             let mut state = state_of(&s);
             state.logs.remove(&B);
@@ -899,13 +908,13 @@ mod corners_without_a_scenario {
             let (mut s, a1) = pinned_file_and_folder();
             let x1 = s.write(X, None, &[a1], vec![change(a1)]);
             s.cut_device(X.0, &[]);
-            let b1 = s.write(B, None, &[a1], vec![settle(x1, 1)]);
+            let b1 = s.write(B, None, &[a1], vec![settle(x1)]);
             assert_eq!(state_of(&s).notices, BTreeSet::new());
 
             s.write(C, None, &[a1, x1], vec![]);
             let question = BTreeSet::from([notice(id(&s, x1, 0))]);
             assert_eq!(state_of(&s).notices, question);
-            s.write(B, Some(b1), &[x1], vec![settle(x1, 1)]);
+            s.write(B, Some(b1), &[x1], vec![settle(x1)]);
             let state = state_of(&s);
             assert_eq!(state.notices, question);
             let kept = [1, 3, 2].map(|op| vec![id(&s, a1, op)]);
@@ -1003,12 +1012,12 @@ mod corners_without_a_scenario {
             Op::Ack {
                 group: Hash32([2; 32]),
             },
-            settle(x[0], 1),
+            settle(x[0]),
         ];
         let x2 = s.write(X, Some(x[0]), &[], others);
         s.write(X, Some(x2), &[], vec![]);
         assert_eq!(recoverable(&state_of(&s)), heads(&s, &[x[0]]));
-        s.write(B, None, &[], vec![settle(x[0], 1)]);
+        s.write(B, None, &[], vec![settle(x[0])]);
         assert_eq!(state_of(&s).notices, BTreeSet::new());
     }
 

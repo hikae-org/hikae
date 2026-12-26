@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::input::{Content, Cut, End, Entry, Input, LogId};
+use model::input::{Content, Cut, End, Entry, Input, LastEntries, LogId};
 use model::snapshot::{Notice, OpId, Snapshot};
 use wire::{DeviceId, EntryRef, Hash32, LogHead, NodeId, NodeKind, Op, VersionId};
 
@@ -90,7 +90,11 @@ pub(crate) fn is_change(op: &Op) -> bool {
         | Op::Delete { .. }
         | Op::Pin { .. }
         | Op::Unpin { .. } => true,
-        Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => false,
+        Op::PackAdded { .. }
+        | Op::PackRetired { .. }
+        | Op::Ack { .. }
+        | Op::Settle { .. }
+        | Op::Restate { .. } => false,
     }
 }
 
@@ -113,14 +117,15 @@ pub(crate) struct Known<'a> {
     accepted: BTreeSet<Hash32>,
     /// In a wrong place. For the rules, these do not exist.
     refused: BTreeSet<Hash32>,
-    removals: Vec<(DeviceId, &'a BTreeMap<u64, BTreeSet<End>>)>,
+    /// Each with where it says that the logs of the device end.
+    removals: Vec<(DeviceId, LastEntries)>,
     closings: Vec<(LogId, Option<End>)>,
 }
 
 impl<'a> Known<'a> {
     pub(crate) fn new(inputs: &'a [Input]) -> Self {
         let removals = inputs.iter().filter_map(|input| match input {
-            Input::Cut(Cut::Device { device, logs }) => Some((*device, logs)),
+            Input::Cut(cut @ Cut::Device { device, .. }) => Some((*device, cut.ends())),
             _ => None,
         });
         let closings = inputs.iter().filter_map(|input| match input {
@@ -150,10 +155,6 @@ impl<'a> Known<'a> {
                 return known;
             }
         }
-    }
-
-    pub(crate) fn is_refused(&self, hash: Hash32) -> bool {
-        self.refused.contains(&hash)
     }
 
     /// `None` as long as the entry before it is not accepted.
@@ -214,7 +215,7 @@ impl<'a> Known<'a> {
         let removals = self.removals.iter();
         let of_author = removals.filter(|(device, _)| *device == at.device);
         of_author.map(|(_, logs)| {
-            let ends = logs.get(&at.incarnation).into_iter().flatten();
+            let ends = logs.get(&at.log()).into_iter().flatten();
             ends.map(|end| {
                 let entry = EntryRef {
                     seq: end.seq,
@@ -266,8 +267,7 @@ impl<'a> Known<'a> {
         closed
     }
 
-    /// What the acting entries of devices settle that are still members. The entries that a
-    /// `Settle` names are counted back from the last one, whether they can be read or not.
+    /// What the acting entries of devices settle that are still members.
     pub(crate) fn settled(&self, acting: &BTreeSet<Hash32>) -> BTreeSet<Hash32> {
         let mut settled = BTreeSet::new();
         for entry in acting.iter().filter_map(|hash| self.entries.get(hash)) {
@@ -275,15 +275,14 @@ impl<'a> Known<'a> {
                 continue;
             }
             for (_, op) in ops(entry) {
-                let Op::Settle { last, count } = op else {
+                let Op::Settle { entry: name } = op else {
                     continue;
                 };
                 // It does not have to be accepted: an entry before it may be missing.
-                let is_real = self.entries.get(&last.hash).map(|entry| entry.head()) == Some(*last)
-                    && !self.refused.contains(&last.hash);
+                let is_real = self.entries.get(&name.hash).map(|entry| entry.head()) == Some(*name)
+                    && !self.refused.contains(&name.hash);
                 if is_real {
-                    let named = self.branch(last.hash).take(*count as usize);
-                    settled.extend(named.map(|entry| entry.hash));
+                    settled.insert(name.hash);
                 }
             }
         }
@@ -346,10 +345,8 @@ impl<'a> Known<'a> {
             },
             hash: end.hash,
         };
-        for (device, logs) in &self.removals {
-            for (incarnation, ends) in *logs {
-                wanted.extend(ends.iter().map(|end| name((*device, *incarnation), end)));
-            }
+        for (log, ends) in self.removals.iter().flat_map(|(_, logs)| logs) {
+            wanted.extend(ends.iter().map(|end| name(*log, end)));
         }
         for (log, end) in &self.closings {
             wanted.extend(end.iter().map(|end| name(*log, end)));
@@ -456,26 +453,25 @@ impl<'a> Known<'a> {
         let chains: Vec<Vec<&Entry>> = chains.collect();
         let mut own = Vec::new();
         for (_, op) in ops(new) {
-            let Op::Settle { last, count } = op else {
+            let Op::Settle { entry: name } = op else {
                 continue;
             };
-            let named: Vec<&Entry> = self.branch(last.hash).take(*count as usize).collect();
-            let is_dead = |entry: &&Entry| is_read(entry) && !acting.contains(&entry.hash);
-            if named.len() != *count as usize || !named.iter().all(is_dead) {
+            let Some(named) = self.entries.get(&name.hash).copied() else {
+                return false;
+            };
+            if !is_read(named) || acting.contains(&named.hash) {
                 return false;
             }
-            let changed = named.iter().copied();
-            let changed = changed.filter(|entry| ops(entry).any(|(_, op)| is_change(op)));
-            let changed: Vec<&Entry> = changed.collect();
-            let mut chains = chains.iter();
-            if chains.any(|chain| changed.iter().all(|entry| chain.contains(entry))) {
+            let is_changing = ops(named).any(|(_, op)| is_change(op));
+            if !is_changing || chains.iter().any(|chain| chain.contains(&named)) {
                 continue;
             }
-            let is_own = |e: &&Entry| wrote.contains(&e.hash) && self.is_broken_before(e.hash);
-            if !changed.iter().all(is_own) {
+            if !wrote.contains(&named.hash) || !self.is_broken_before(named.hash) {
                 return false;
             }
-            own.extend(changed.into_iter().filter(|e| !settled.contains(&e.hash)));
+            if !settled.contains(&named.hash) {
+                own.push(named);
+            }
         }
         self.is_written_again(new, &own, acting)
     }
@@ -882,11 +878,12 @@ mod tests {
             assert_eq!(missing(&story, &[x3], &[x3]), [x3], "{end:?}");
             assert_eq!(missing(&story, &[x3], &[x2]), [x2], "{end:?}");
         }
-        for count in 0..3 {
+        for settled in [vec![], vec![x3], vec![x3, x2]] {
             let mut story = story.clone();
-            story.write(A, None, &[], vec![settle(x3, count)]);
-            assert_eq!(missing(&story, &[x3], &[x3]), [x3], "{count}");
-            assert_eq!(missing(&story, &[x3], &[x2]), [x2], "{count}");
+            let ops = settled.iter().copied().map(settle).collect();
+            story.write(A, None, &[], ops);
+            assert_eq!(missing(&story, &[x3], &[x3]), [x3], "{settled:?}");
+            assert_eq!(missing(&story, &[x3], &[x2]), [x2], "{settled:?}");
         }
     }
 
@@ -901,15 +898,15 @@ mod tests {
         let with = |is_settled: bool, ops: Vec<Op>| {
             let mut story = story.clone();
             if is_settled {
-                story.write(B, None, &[], vec![settle(x2, 1)]);
+                story.write(B, None, &[], vec![settle(x2)]);
             }
             story.write(A, None, &[], ops);
             may_settle(&story, &[x3], &[])
         };
-        assert!(with(false, vec![settle(x3, 3)]));
-        assert!(!with(true, vec![settle(x3, 3)]));
-        assert!(with(true, vec![settle(x3, 1), settle(x1, 1)]));
-        assert!(!with(false, vec![settle(x3, 4)]));
+        let all = vec![settle(x3), settle(x2), settle(x1)];
+        assert!(with(false, all.clone()));
+        assert!(!with(true, all));
+        assert!(with(true, vec![settle(x3), settle(x1)]));
     }
 
     /// An own entry that only waits can still act.
@@ -922,7 +919,7 @@ mod tests {
                 Some(content) => story.unreadable(X, None, content),
             };
             let x2 = story.write(X, Some(x1), &[], vec![rename("b")]);
-            let ops = vec![rename("b"), settle(x2, 1)];
+            let ops = vec![rename("b"), settle(x2)];
             story.write((X.0, 2), None, &[], ops);
             let wrote = [x2];
             may_settle(&story, &[], if remembers { &wrote } else { &[] })
@@ -943,13 +940,13 @@ mod tests {
             let x1 = story.unreadable(X, None, Content::Damaged);
             let x2 = story.write(X, Some(x1), &[], vec![lost]);
             assert_eq!([a1, x2], [A1, X2]);
-            let ops = [new.clone(), vec![settle(x2, 1)]].concat();
+            let ops = [new.clone(), vec![settle(x2)]].concat();
             let mut together = story.clone();
             together.write((X.0, 2), None, &[], ops);
             let is_right = may_settle(&together, &[], &[x2]);
             // The `Settle` can also come later on the same branch.
             let first = story.write((X.0, 2), None, &[], new);
-            story.write((X.0, 2), Some(first), &[], vec![settle(x2, 1)]);
+            story.write((X.0, 2), Some(first), &[], vec![settle(x2)]);
             assert_eq!(may_settle(&story, &[], &[x2]), is_right);
             is_right
         };

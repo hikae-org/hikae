@@ -3,7 +3,7 @@
 pub fn history() -> hikae_sim::generate::Run {
     use hikae_sim::generate::Event::{Damaged, Got, Locked, Lost, NewerFormat, Restored};
     use hikae_sim::generate::Run;
-    use hikae_sim::story::{Story, node_id, settle, version};
+    use hikae_sim::story::{Story, node_id, restate, restate_against, settle, version};
     use model::input::Content;
     use std::collections::{BTreeMap, BTreeSet};
     use wire::{
@@ -113,8 +113,22 @@ pub fn history() -> hikae_sim::generate::Run {
                     0, 0, 0, 0, 0, 0,
                 ]),
             },
-            settle(s0, 23),
+            settle(s0),
             Op::Settle {
+                entry: LogHead {
+                    entry: EntryRef {
+                        device: DeviceId([2; 32]),
+                        incarnation: 24,
+                        seq: 25,
+                    },
+                    hash: Hash32([
+                        26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0,
+                    ]),
+                },
+            },
+            restate(s0, 23),
+            Op::Restate {
                 last: LogHead {
                     entry: EntryRef {
                         device: DeviceId([2; 32]),
@@ -127,6 +141,17 @@ pub fn history() -> hikae_sim::generate::Run {
                     ]),
                 },
                 count: 27,
+                against: vec![LogHead {
+                    entry: EntryRef {
+                        device: DeviceId([2; 32]),
+                        incarnation: 24,
+                        seq: 25,
+                    },
+                    hash: Hash32([
+                        26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0,
+                    ]),
+                }],
             },
         ],
     );
@@ -149,8 +174,18 @@ pub fn history() -> hikae_sim::generate::Run {
     story.cut_log((DeviceId([1; 32]), 2), None);
     let s6 = story.cut_device(DeviceId([2; 32]), &[s2, s3]);
     story.misnumber(s6, s2, 22);
-    let s7 = story.write((DeviceId([1; 32]), 3), None, &[], vec![settle(s2, 29)]);
+    let s7 = story.write((DeviceId([1; 32]), 3), None, &[], vec![settle(s2)]);
     story.misnumber(s7, s2, 28);
+    let s8 = story.write(
+        (DeviceId([1; 32]), 4),
+        None,
+        &[],
+        vec![restate_against(s0, 29, &[s2, s7])],
+    );
+    story.misnumber(s8, s0, 30);
+    story.misnumber(s8, s7, 31);
+    let s9 = story.cut_device_with_list(DeviceId([1; 32]), &[s0, s2]);
+    story.misnumber(s9, s2, 32);
     Run {
         story,
         events: vec![

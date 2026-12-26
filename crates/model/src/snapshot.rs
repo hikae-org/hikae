@@ -11,13 +11,11 @@
 //!   before it acts. Only then do its operations change the folder.
 //! - A log *has gone past its cuts* if it has an acting entry that none of them covers.
 //! - An entry is *settled* if a [`Settle`](wire::Op::Settle) names it, and this `Settle` is in an
-//!   acting entry of a device that was not removed. It names its `last` entry and those before it on
-//!   the branch, `count` in total. The count goes through entries that cannot be read, and ends
-//!   early at the first entry of the log or before a missing one. With a count of 0, nothing is
-//!   settled. If the log, the number and the hash of `last` do not belong together, or the entry is
-//!   missing, nothing is settled yet, and nothing waits for it. This only ends
-//!   [`Notice::Recoverable`] for the settled entries. They act, or do not act, as before. The
-//!   `Settle` also counts for [`Order::time`], even if nothing is settled.
+//!   acting entry of a device that was not removed. If the log, the number and the hash do not
+//!   belong together, or the entry is missing, nothing is settled yet, and nothing waits for it.
+//!   This only ends [`Notice::Recoverable`] for the settled entry. It acts, or does not act, as
+//!   before. The `Settle` also counts for [`Order::time`], even if nothing is settled.
+//!   A [`Restate`](wire::Op::Restate) does nothing yet.
 //! - A readable entry is *lost* if it does not act and will not act by itself any more. See
 //!   [`Notice::Recoverable`].
 //!
@@ -53,8 +51,8 @@ impl From<OpId> for VersionId {
 pub struct Order {
     /// The logical time of the entry: one more than the largest time among the entries it
     /// follows, and 1 if there are none. It follows the entry before it, those in its `deps`, and
-    /// the `last` entry of each [`Settle`](wire::Op::Settle) in it, whether its device was removed
-    /// or not. If a named entry does not act or is not here, the acting entries of its log with
+    /// the entry of each [`Settle`](wire::Op::Settle) in it, whether its device was removed or not.
+    /// If a named entry does not act or is not here, the acting entries of its log with
     /// smaller numbers stand in, except this entry itself and those that follow it by real names.
     /// It makes no difference which entries that do not act are here.
     ///
@@ -90,6 +88,21 @@ pub struct Snapshot {
     /// The pins in force, each with the version it keeps. Nodes without pins are left out.
     pub pins: BTreeMap<NodeId, BTreeSet<(OpId, OpId)>>,
     pub notices: BTreeSet<Notice>,
+    /// Questions that nobody can ask yet. Each is about a `Delete` or an `Unpin` of a removed device
+    /// and one version that it would close, or one pin that it would cancel. The value has the
+    /// entries that it waits for: named by the list of a removal of this device, and missing here or
+    /// unreadable. Until they are here, the files stay as they are, and there is no
+    /// [`Notice::UnconfirmedDelete`] or [`Notice::UnconfirmedUnpin`] because of this version or pin.
+    ///
+    /// Always empty so far.
+    pub postponed: BTreeMap<(OpId, OpId), BTreeSet<LogHead>>,
+    /// The entries whose operations do not run because of an answer, a
+    /// [`Settle`](wire::Op::Settle). These are the names of all answers that are in force and that
+    /// no [`Restate`](wire::Op::Restate) has lifted, exactly as they are written, whether such an
+    /// entry is here or not.
+    ///
+    /// Always empty so far.
+    pub declined: BTreeSet<LogHead>,
 }
 
 /// A log with all of its branches. Entries that do not count are not shown here, except with
@@ -121,10 +134,10 @@ pub enum LogEnd {
 }
 
 /// If there are several reasons, the first one that fits is given: `Previous`, then an
-/// unreadable content, then `Dependencies`.
+/// unreadable content, then `Dependencies`, then `Restated`.
 ///
-/// A closed log does not show `Previous` and `Damaged`: [`Notice::Recoverable`] tells what is lost
-/// after them. But a log that has gone past its cuts shows them again. The others are shown in a
+/// A closed log does not show `Previous`, `Damaged` and `Restated`: [`Notice::Recoverable`] tells
+/// what is lost after them. But a log that has gone past its cuts shows them again. The others are shown in a
 /// closed log too, because such an entry waits and can still act. But the entry has to count, and
 /// the entry before it has to act, unless it is the first entry of its log. They say nothing about
 /// the entries after it: some of these can be lost at the same time.
@@ -141,10 +154,29 @@ pub enum Stop {
     /// entries do not act, whether they have arrived or not, and no cut of their logs is here.
     /// What they wait for themselves is not listed.
     Dependencies(BTreeSet<LogHead>),
+    /// The entries that a [`Restate`](wire::Op::Restate) of this entry names and that are missing or
+    /// cannot be read, each with the reason. No cut ends the waiting for them, except one of the log
+    /// of this entry.
+    ///
+    /// Of each `Restate`, an entry that is missing is the last one here: nobody knows the name of
+    /// the one before it.
+    ///
+    /// Not used so far.
+    Restated(BTreeMap<LogHead, Unusable>),
     Locked,
     Damaged,
     /// Only an update of the program ends this, not the end of the log.
     NewerFormat,
+}
+
+/// Why nobody can use an entry that somebody has named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unusable {
+    /// It is not here, or the log, the number and the hash do not belong together.
+    Missing,
+    Locked,
+    NewerFormat,
+    Damaged,
 }
 
 /// Why an entry will never be accepted. For all other rules it does not exist, so an entry

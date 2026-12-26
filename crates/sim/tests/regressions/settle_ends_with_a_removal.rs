@@ -26,7 +26,7 @@ pub fn history() -> hikae_sim::generate::Run {
     let s2 = story.cut_log((DeviceId([4; 32]), 1), None);
     let s3 = story.write((DeviceId([3; 32]), 1), None, &[], vec![]);
     let s4 = story.write((DeviceId([2; 32]), 1), None, &[s3], vec![]);
-    let s5 = story.write((DeviceId([1; 32]), 1), None, &[s4], vec![settle(s1, 1)]);
+    let s5 = story.write((DeviceId([1; 32]), 1), None, &[s4], vec![settle(s1)]);
     // The ends that these two name never come, so everything still waits for the logs.
     let s6 = story.write((DeviceId([2; 32]), 1), Some(s4), &[], vec![]);
     story.lose(s6);

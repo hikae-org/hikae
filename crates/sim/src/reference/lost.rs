@@ -9,10 +9,9 @@ use wire::{Hash32, LogHead, Op};
 use super::entries::{is_readable, ops};
 use super::logs::Logs;
 
-/// The entries that a `Settle` names: its `last` entry and those before it, `count` in total. Only
-/// a `Settle` in an acting entry of a device that was not removed counts. Here it only ends the
-/// message about the loss of these entries. That its own entry is later than they are is a matter of
-/// the logical time.
+/// The entries that a `Settle` names. Only a `Settle` in an acting entry of a device that was not
+/// removed counts. Here it only ends the message about the loss of the entry. That its own entry is
+/// later than that one is a matter of the logical time.
 fn settled(logs: &Logs) -> BTreeSet<Hash32> {
     let mut settled = BTreeSet::new();
     for hash in &logs.acting {
@@ -22,18 +21,12 @@ fn settled(logs: &Logs) -> BTreeSet<Hash32> {
             continue;
         }
         for op in ops(entry) {
-            let Op::Settle { last, count } = op else {
+            let Op::Settle { entry: name } = op else {
                 continue;
             };
             // Without such an entry, the `Settle` means nothing yet. The entry does not have to be
             // accepted, because what comes after a missing one has to be settled too.
-            let Some(last) = logs.entries.named(last) else {
-                continue;
-            };
-            // Entries that cannot be read are counted like all others. If the branch is shorter
-            // than the count, or if an entry is missing, everything up to there is settled.
-            let branch = logs.entries.branch(last.hash).into_iter();
-            settled.extend(branch.take(*count as usize).map(|entry| entry.hash));
+            settled.extend(logs.entries.named(name).map(|entry| entry.hash));
         }
     }
     settled
@@ -87,6 +80,10 @@ fn changes_files(op: &Op) -> bool {
         | Op::Delete { .. }
         | Op::Pin { .. }
         | Op::Unpin { .. } => true,
-        Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => false,
+        Op::PackAdded { .. }
+        | Op::PackRetired { .. }
+        | Op::Ack { .. }
+        | Op::Settle { .. }
+        | Op::Restate { .. } => false,
     }
 }

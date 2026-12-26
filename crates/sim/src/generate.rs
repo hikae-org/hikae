@@ -335,8 +335,9 @@ impl<'a> World<'a> {
     fn removals(&self, device: usize) -> impl Iterator<Item = (DeviceId, Vec<StepNo>)> {
         let steps = self.devices[device].now().steps().into_iter();
         steps.filter_map(|step| match &self.story.step(step).action {
-            Action::CutDevice { device, at } => {
-                Some((*device, at.iter().map(|(at, _)| *at).collect()))
+            Action::CutDevice { device, at, .. } => {
+                let ends = self.story.own_ends(*device, at).into_iter();
+                Some((*device, ends.map(|(at, _)| at).collect()))
             }
             _ => None,
         })
@@ -1596,10 +1597,12 @@ impl<'a> World<'a> {
             false => self.random.below(8),
         };
         let ops = match choice {
-            // Any entry and any number. This hides what is lost until the thief is removed.
+            // Any entry, perhaps with some before it. This hides what is lost until the thief is
+            // removed.
             3 if named.is_some() => {
-                let count = self.random.pick(&[1, 2, 3, 50, u32::MAX]);
-                let settles = named.zip(count).map(|(last, count)| settle(last, count));
+                let count = self.random.pick(&[1, 2, 3, 50]).unwrap_or(1);
+                let row = named.map(|last| self.branch(last).take(count));
+                let settles: Vec<Op> = row.into_iter().flatten().map(settle).collect();
                 let mut ops = match self.random.once_in(2) {
                     true => self.change(&view),
                     false => vec![],
@@ -1608,7 +1611,7 @@ impl<'a> World<'a> {
                 // Another log can reach further than the first one.
                 let other = self.random.pick(&others);
                 if let Some(other) = other.filter(|step| Some(*step) != named) {
-                    ops.push(settle(other, 1));
+                    ops.push(settle(other));
                 }
                 ops
             }
@@ -1711,8 +1714,9 @@ impl<'a> World<'a> {
             // The removal that does not cover it.
             let mut cuts = self.story.numbers().into_iter();
             let cut = cuts.find(|cut| match &self.story.step(*cut).action {
-                Action::CutDevice { device, at } if *device == author => {
-                    let ends: Vec<StepNo> = at.iter().map(|(end, _)| *end).collect();
+                Action::CutDevice { device, at, .. } if *device == author => {
+                    let ends = self.story.own_ends(author, at).into_iter();
+                    let ends: Vec<StepNo> = ends.map(|(end, _)| end).collect();
                     !self.with_earlier(&ends).contains(&step)
                 }
                 _ => false,
@@ -2026,7 +2030,11 @@ impl View {
                 let pins = pins.iter().filter_map(find);
                 self.unpinned.extend(pins.map(|pin| (*node, pin)));
             }
-            Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => {}
+            Op::PackAdded { .. }
+            | Op::PackRetired { .. }
+            | Op::Ack { .. }
+            | Op::Settle { .. }
+            | Op::Restate { .. } => {}
         }
     }
 

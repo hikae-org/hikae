@@ -65,15 +65,22 @@ pub struct End {
     pub hash: Hash32,
 }
 
+/// Entries in the logs of all devices, one for each branch of a log. A log without any is the same as
+/// one that is not here.
+pub type LastEntries = BTreeMap<LogId, BTreeSet<End>>;
+
 /// A record that says where logs end. Several of them can be about one log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cut {
     /// The device was removed from the group. This is about all of its logs.
     Device {
         device: DeviceId,
-        /// By incarnation, one end for each branch of the log. A log that is not here, or that
-        /// has no ends, ends before its first entry.
-        logs: BTreeMap<u64, BTreeSet<End>>,
+        /// What the administrator had: the last entries that acted by themselves there, for the logs
+        /// of all devices in this folder. Those of `device` itself are the ends of its logs, and any
+        /// other log of it ends before its first entry.
+        ///
+        /// Two removals with different lists are two records, even if the ends are the same.
+        list: LastEntries,
     },
     /// One log was closed. The device stays in the group, and its other logs go on.
     Log {
@@ -81,6 +88,20 @@ pub enum Cut {
         /// `None` if the log ends before its first entry.
         end: Option<End>,
     },
+}
+
+impl Cut {
+    /// Where this record says that logs end. For a removal, that is the part of its list about the
+    /// removed device.
+    pub fn ends(&self) -> LastEntries {
+        match self {
+            Self::Device { device, list } => {
+                let own = list.iter().filter(|((of, _), _)| of == device);
+                own.map(|(log, ends)| (*log, ends.clone())).collect()
+            }
+            Self::Log { log, end } => LastEntries::from([(*log, end.iter().copied().collect())]),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

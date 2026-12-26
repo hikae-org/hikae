@@ -564,11 +564,7 @@ impl Step<'_> {
     fn logs(&self) -> BTreeSet<LogId> {
         let logs = self.received.iter().flat_map(|input| match input {
             Input::Entry(entry) => vec![entry.at.log()],
-            Input::Cut(Cut::Log { log, .. }) => vec![*log],
-            Input::Cut(Cut::Device { device, logs }) => logs
-                .keys()
-                .map(|incarnation| (*device, *incarnation))
-                .collect(),
+            Input::Cut(cut) => cut.ends().into_keys().collect(),
         });
         logs.collect()
     }
@@ -763,8 +759,10 @@ fn honest_cuts_close(run: &Run, device: DeviceId, end: &Snapshot) -> Option<Fail
             continue;
         }
         let (author, only, ends) = match &run.story.step(step).action {
-            Action::CutLog { log, at } => (log.0, Some(*log), at.as_slice()),
-            Action::CutDevice { device, at } => (*device, None, &at[..]),
+            Action::CutLog { log, at } => (log.0, Some(*log), at.iter().copied().collect()),
+            Action::CutDevice { device, at, .. } => {
+                (*device, None, run.story.own_ends(*device, at))
+            }
             Action::Write(_) => continue,
         };
         if !ends

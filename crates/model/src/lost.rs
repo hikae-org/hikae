@@ -3,7 +3,7 @@
 //! The words *lost* and *settled* are explained in [`snapshot`](crate::snapshot), and what a chain is
 //! in [`Notice::Recoverable`](crate::snapshot::Notice::Recoverable).
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use wire::{LogHead, Op};
 
@@ -26,15 +26,6 @@ impl Inactive<'_> {
     pub(crate) fn is_reported(&self) -> bool {
         self.is_lost && !self.is_settled && has_changes(self.entry)
     }
-
-    fn is_readable(&self) -> bool {
-        matches!(self.entry.content, Content::Opened(_))
-    }
-
-    /// Whether the entry can be read, does nothing with files, and nobody has settled it.
-    pub(crate) fn is_without_changes(&self) -> bool {
-        self.is_readable() && !self.is_settled && !has_changes(self.entry)
-    }
 }
 
 /// Whether the entry can be read and does anything with files. What these operations are is the same
@@ -50,40 +41,41 @@ fn has_changes(entry: &Entry) -> bool {
         | Op::Delete { .. }
         | Op::Pin { .. }
         | Op::Unpin { .. } => true,
-        Op::PackAdded { .. } | Op::PackRetired { .. } | Op::Ack { .. } | Op::Settle { .. } => false,
+        Op::PackAdded { .. }
+        | Op::PackRetired { .. }
+        | Op::Ack { .. }
+        | Op::Settle { .. }
+        | Op::Restate { .. } => false,
     })
 }
 
-/// The entries that a `Settle` in this entry names, each with the count.
-pub(crate) fn settled_by(entry: &Entry) -> impl Iterator<Item = (&LogHead, u32)> {
+/// The entries that a `Settle` in this entry names.
+pub(crate) fn settled_by(entry: &Entry) -> impl Iterator<Item = &LogHead> {
     let ops: &[Op] = match &entry.content {
         Content::Opened(body) => &body.ops,
         Content::Locked | Content::Damaged | Content::NewerFormat => &[],
     };
     ops.iter().filter_map(|op| match op {
-        Op::Settle { last, count } => Some((last, *count)),
+        Op::Settle { entry } => Some(entry),
         _ => None,
     })
 }
 
-/// The largest count of every name that settles something now.
+/// Every name that settles something now.
 #[derive(Debug, Default)]
-pub(crate) struct Settled(BTreeMap<LogHead, u32>);
+pub(crate) struct Settled(BTreeSet<LogHead>);
 
 impl Settled {
     /// This goes through all acting entries.
     pub(crate) fn new(logs: &Logs) -> Self {
-        let mut counts: BTreeMap<LogHead, u32> = BTreeMap::new();
+        let mut names = BTreeSet::new();
         for no in logs.acting_entries() {
             let entry = logs.entry(no);
             if !logs.is_removed(entry.at.device) {
-                for (last, count) in settled_by(entry) {
-                    let largest = counts.entry(*last).or_default();
-                    *largest = count.max(*largest);
-                }
+                names.extend(settled_by(entry));
             }
         }
-        Self(counts)
+        Self(names)
     }
 }
 
@@ -109,7 +101,7 @@ pub(crate) fn inactive<'a>(logs: &'a Logs, log: LogId, settled: &Settled) -> Vec
             entry,
             before,
             is_lost: is_readable && (!counts || is_closed && is_cut_off),
-            is_settled: false,
+            is_settled: settled.0.contains(&entry.head()),
         });
         let is_cut_off = is_cut_off || matches!(entry.content, Content::Damaged);
         let mut add = |held| queue.push((held, Some(place), is_cut_off));
@@ -121,17 +113,6 @@ pub(crate) fn inactive<'a>(logs: &'a Logs, log: LogId, settled: &Settled) -> Vec
                 .map(Held::Accepted)
                 .for_each(&mut add),
             Held::Early(entry) => logs.next_early(entry).map(Held::Early).for_each(&mut add),
-        }
-    }
-    // How many entries are settled: this one and those before it.
-    let mut left = vec![0; found.len()];
-    for place in (0..found.len()).rev() {
-        let entry = &mut found[place];
-        let named = settled.0.get(&entry.entry.head()).copied();
-        let count = named.unwrap_or(0).max(left[place]);
-        entry.is_settled = count > 0;
-        if let Some(before) = entry.before {
-            left[before] = count.saturating_sub(1).max(left[before]);
         }
     }
     found

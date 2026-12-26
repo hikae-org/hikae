@@ -70,11 +70,11 @@ pub(crate) fn times(logs: &Logs) -> BTreeMap<Hash32, u64> {
     times
 }
 
-/// The `last` of each `Settle` in this entry. For the time, such a name is the same as one in `deps`.
+/// The entry of each `Settle` in this one. For the time, such a name is the same as one in `deps`.
 /// It does not matter whether there is such an entry, nor whether the device of this one was removed.
 fn settled(entry: &Entry) -> impl Iterator<Item = &LogHead> {
     ops(entry).iter().filter_map(|op| match op {
-        Op::Settle { last, .. } => Some(last),
+        Op::Settle { entry } => Some(entry),
         _ => None,
     })
 }

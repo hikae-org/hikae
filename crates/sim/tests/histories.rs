@@ -11,7 +11,7 @@ use hikae_sim::compare::{
 };
 use hikae_sim::generate::{Knobs, Run, generate};
 use hikae_sim::shrink::as_code;
-use model::input::{Content, Cut, End as LastEntry, Entry, Input, LogId};
+use model::input::{Content, Cut, End as LastEntry, Entry, Input, LastEntries, LogId};
 use model::snapshot::{LogEnd, Misplaced, Notice, OpId, Snapshot, Stop};
 use model::{Changed, FolderState};
 use wire::{DeviceId, Hash32, LogHead, NodeId, Op, VersionId};
@@ -334,11 +334,11 @@ fn close_everything(inputs: &mut [Input]) {
     }
 }
 
-type Removal<'a> = (DeviceId, &'a mut BTreeMap<u64, BTreeSet<LastEntry>>);
+type Removal<'a> = (DeviceId, &'a mut LastEntries);
 
 fn removals(inputs: &mut [Input]) -> impl Iterator<Item = Removal<'_>> {
     inputs.iter_mut().filter_map(|input| match input {
-        Input::Cut(Cut::Device { device, logs }) => Some((*device, logs)),
+        Input::Cut(Cut::Device { device, list }) => Some((*device, list)),
         _ => None,
     })
 }
@@ -355,14 +355,12 @@ fn let_removed_vouch(inputs: &mut [Input]) {
         _ => &[],
     });
     let named: Vec<&LogHead> = named.filter(|name| heads.contains(name)).collect();
-    for (device, logs) in removals(inputs) {
+    for (device, list) in removals(inputs) {
         for name in named.iter().filter(|name| name.entry.device == device) {
-            logs.entry(name.entry.incarnation)
-                .or_default()
-                .insert(LastEntry {
-                    seq: name.entry.seq,
-                    hash: name.hash,
-                });
+            list.entry(name.entry.log()).or_default().insert(LastEntry {
+                seq: name.entry.seq,
+                hash: name.hash,
+            });
         }
     }
 }
@@ -372,26 +370,26 @@ fn keep_smallest_removal(inputs: &mut [Input]) {
         let ends = ends.into_iter().flatten();
         ends.map(|end| end.seq).max().unwrap_or(0)
     };
-    let mut smallest: BTreeMap<DeviceId, BTreeMap<u64, BTreeSet<LastEntry>>> = BTreeMap::new();
-    for (device, logs) in removals(inputs) {
-        let kept = smallest.entry(device).or_insert_with(|| logs.clone());
+    let mut smallest: BTreeMap<DeviceId, LastEntries> = BTreeMap::new();
+    for (device, list) in removals(inputs) {
+        let kept = smallest.entry(device).or_insert_with(|| list.clone());
         kept.retain(|log, ends| {
-            if number(logs.get(log)) < number(Some(ends)) {
-                *ends = logs.get(log).cloned().unwrap_or_default();
+            if number(list.get(log)) < number(Some(ends)) {
+                *ends = list.get(log).cloned().unwrap_or_default();
             }
             !ends.is_empty()
         });
     }
-    for (device, logs) in removals(inputs) {
-        logs.clone_from(&smallest[&device]);
+    for (device, list) in removals(inputs) {
+        list.clone_from(&smallest[&device]);
     }
 }
 
 fn take_ends_by_number(inputs: &mut [Input]) {
     let entries: Vec<Entry> = inputs.iter().filter_map(entry_of).cloned().collect();
-    for (device, logs) in removals(inputs) {
-        for (incarnation, ends) in logs {
-            let of_log = |entry: &&Entry| entry.at.log() == (device, *incarnation);
+    for (device, list) in removals(inputs) {
+        for (log, ends) in list.iter_mut().filter(|(log, _)| log.0 == device) {
+            let of_log = |entry: &&Entry| entry.at.log() == *log;
             for end in ends.clone() {
                 if entries.iter().any(|entry| entry.hash == end.hash) {
                     continue;
@@ -442,7 +440,7 @@ impl Rules for Taught {
         let cut = match (self.mistake, cut) {
             (Mistake::ClosingDropsEntries, Cut::Log { log, .. }) => Cut::Device {
                 device: log.0,
-                logs: BTreeMap::new(),
+                list: LastEntries::new(),
             },
             (_, cut) => cut,
         };

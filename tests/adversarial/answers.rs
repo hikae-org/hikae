@@ -56,7 +56,7 @@ fn put(id: u8) -> Op {
 fn removal() -> Cut {
     Cut::Device {
         device: X.0,
-        logs: [].into(),
+        list: [].into(),
     }
 }
 
@@ -69,10 +69,10 @@ fn lost(state: &FolderState) -> BTreeSet<LogHead> {
     ends.collect()
 }
 
-/// X:4 changes nothing. It is counted once, and not once more for every entry before it. Otherwise the
-/// answer would also settle X:1, which nobody can read here yet and the user was not asked about.
+/// X:4 changes nothing, so nobody has to settle it. The answer must not settle X:1 either, which
+/// nobody can read here yet and the user was not asked about.
 #[test]
-fn an_entry_without_changes_is_counted_once() {
+fn an_answer_names_only_what_was_reported() {
     let x1 = Entry {
         content: Content::Locked,
         ..entry(X, None, 11, vec![], vec![put(1)])
@@ -82,10 +82,13 @@ fn an_entry_without_changes_is_counted_once() {
     let x4 = entry(X, Some(&x3), 14, vec![], vec![]);
     let x5 = entry(X, Some(&x4), 15, vec![], vec![put(5)]);
     let last = x5.head();
+    let expected = [&x5, &x3, &x2].map(|entry| Op::Settle {
+        entry: entry.head(),
+    });
     let mut state = FolderState::new(C.0, BTreeSet::new(), [removal()]);
     state.insert([x1, x2, x3, x4, x5]);
     assert_eq!(lost(&state), [last].into());
-    assert_eq!(state.dismiss(last), [Op::Settle { last, count: 4 }]);
+    assert_eq!(state.dismiss(last), expected);
 }
 
 /// The log of X has a fork after X:1. The user gives up on one of the branches, together with X:1. Then
@@ -109,8 +112,7 @@ fn the_other_branch_does_not_bring_a_settled_entry_back() {
             state.insert([entry(C, None, 31, vec![], ops)]);
             assert_eq!(lost(&state), [other.head()].into());
             let expected = Op::Settle {
-                last: other.head(),
-                count: 1,
+                entry: other.head(),
             };
             assert_eq!(state.dismiss(other.head()), [expected]);
         }

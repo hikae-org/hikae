@@ -15,7 +15,7 @@ pub fn history() -> hikae_sim::generate::Run {
         (DeviceId([5; 32]), 4),
         None,
         &[],
-        vec![settle(s0, 1), settle(s1, 1)],
+        vec![settle(s0), settle(s1)],
     );
     story.lose(s2);
     Run {

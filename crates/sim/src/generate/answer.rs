@@ -51,10 +51,6 @@ pub(super) struct Lost {
     offers: Vec<Vec<Offer>>,
     /// Those that the device has written itself and remembers. It does not have to ask.
     own: BTreeSet<StepNo>,
-    /// What somebody has settled.
-    settled: BTreeSet<StepNo>,
-    /// Entries in a wrong place. For the rules, these do not exist, and no branch goes on there.
-    refused: BTreeSet<StepNo>,
 }
 
 impl World<'_> {
@@ -83,8 +79,6 @@ impl World<'_> {
         };
         let settled = steps(known.settled(&acting));
         own.retain(|step| known.is_broken_before(self.hash(*step)) && !settled.contains(step));
-        let mut refused = state.now().steps();
-        refused.retain(|step| self.is_entry(*step) && known.is_refused(self.hash(*step)));
         let offers = messages.iter().map(|last| {
             let chain = known.chain(self.hash(*last), &acting);
             let offers = chain.into_iter().map(|entry| {
@@ -107,8 +101,6 @@ impl World<'_> {
                 .filter(|chain: &Vec<Offer>| !chain.is_empty())
                 .collect(),
             own,
-            settled,
-            refused: refused.into_iter().collect(),
         }
     }
 
@@ -282,12 +274,7 @@ impl World<'_> {
     /// An author writes everything again that is lost on one branch. It does not wait until the
     /// log is closed.
     fn write_again(&mut self, device: usize, sight: &Sight) -> Answer {
-        let Lost {
-            own,
-            settled,
-            refused,
-            ..
-        } = &sight.lost;
+        let own = &sight.lost.own;
         let steps: Vec<StepNo> = own.iter().copied().collect();
         let any = self.random.pick(&steps).expect("something is lost");
         let last = match self.random.once_in(4) {
@@ -297,17 +284,13 @@ impl World<'_> {
         let branch = self.branch(last);
         let lost: BTreeSet<StepNo> = branch.filter(|step| own.contains(step)).collect();
         let ops = self.written_again(device, sight, &lost);
-        let wrote = &self.devices[device].now().wrote;
-        let settles = self.settles(&lost, |step| {
-            let is_done = settled.contains(&step) || !self.has_change(step);
-            wrote.contains(&step) && self.is_readable(step) && is_done && !refused.contains(&step)
-        });
+        let settles = self.settles(&lost);
         self.together(ops, settles)
     }
 
     /// The entry and those before it. An entry in a wrong place can name one of another log, but that
     /// is not its branch.
-    fn branch(&self, last: StepNo) -> impl Iterator<Item = StepNo> {
+    pub(super) fn branch(&self, last: StepNo) -> impl Iterator<Item = StepNo> {
         let log = self.story.entry(last).log;
         std::iter::successors(Some(last), |step| self.story.entry(*step).prev)
             .take_while(move |step| self.story.entry(*step).log == log)
@@ -344,10 +327,7 @@ impl World<'_> {
             }
             Before::Broken => (self.written_again(device, sight, &wanted), wanted),
         };
-        let settles = self.settles(&answered, |step| {
-            let is_known = self.devices[device].has(step) && self.is_readable(step);
-            is_known && !self.has_change(step)
-        });
+        let settles = self.settles(&answered);
         self.together(ops, settles)
     }
 
@@ -367,32 +347,14 @@ impl World<'_> {
         }
     }
 
-    /// Names all these entries of one branch and only them. Between them, there may be some that
-    /// nobody has to decide about.
-    fn settles(&self, entries: &BTreeSet<StepNo>, is_nothing: impl Fn(StepNo) -> bool) -> Vec<Op> {
-        let mut ops = Vec::new();
-        // The last entry, the number of entries up to the first one so far, and the number of those
-        // before it that only count if there is another one.
-        let mut row: Option<(StepNo, u32, u32)> = None;
+    /// One `Settle` for each of these entries of one branch, the last one first.
+    fn settles(&self, entries: &BTreeSet<StepNo>) -> Vec<Op> {
         let branch = entries.last().map(|last| self.branch(*last));
-        for step in branch.into_iter().flatten() {
-            if Some(&step) < entries.first() {
-                break;
-            }
-            row = match row {
-                Some((last, count, more)) if entries.contains(&step) => {
-                    Some((last, count + more + 1, 0))
-                }
-                Some((last, count, more)) if is_nothing(step) => Some((last, count, more + 1)),
-                Some((last, count, _)) => {
-                    ops.push(settle(last, count));
-                    None
-                }
-                None => entries.contains(&step).then_some((step, 1, 0)),
-            };
-        }
-        ops.extend(row.map(|(last, count, _)| settle(last, count)));
-        ops
+        let named = branch.into_iter().flatten();
+        named
+            .filter(|step| entries.contains(step))
+            .map(settle)
+            .collect()
     }
 
     /// All changes of lost entries of one branch, except contents, folders and pins that this branch
@@ -670,7 +632,7 @@ mod tests {
         let x2 = story.write(X, Some(x1), &[], vec![put(2, &[])]);
         let x3 = story.write(X, Some(x2), &[], vec![rename("b")]);
         story.cut_device(X.0, &[]);
-        let b1 = story.write(B, None, &[], vec![settle(x2, 1)]);
+        let b1 = story.write(B, None, &[], vec![settle(x2)]);
         let inputs = story.numbered();
         let head = |step: StepNo| -> LogHead {
             match &inputs[&step] {
@@ -694,7 +656,7 @@ mod tests {
             let answer = world.answer_message(0, &sight, chain);
             // Otherwise A vouches for it.
             if answer.wanted.is_none() {
-                assert_eq!(settles(&answer), [settle(x3, 1), settle(x1, 1)]);
+                assert_eq!(settles(&answer), [settle(x3), settle(x1)]);
                 assert!(!answer.ops.iter().any(is_change));
                 count += 1;
             }
@@ -741,13 +703,13 @@ mod tests {
             let changes: Vec<Op> = changes.cloned().collect();
             if changes.is_empty() {
                 // The user needs nothing of it.
-                assert_eq!(settles(&answer), [settle(x4, 3)]);
+                assert_eq!(settles(&answer), chain.map(settle));
                 continue;
             }
             let chosen = again.iter().position(|again| *again == changes);
             let chosen = chosen.expect("a part of the chain up to one of its entries");
-            let count = (chain.len() - chosen) as u32;
-            assert_eq!(settles(&answer), [settle(chain[chosen], count)]);
+            let wanted = chain[chosen..].iter().copied().map(settle);
+            assert_eq!(settles(&answer), wanted.collect::<Vec<Op>>());
             world.write_answer(0, &sight, answer);
             let rest: Vec<&[StepNo]> = match chosen {
                 0 => vec![],
@@ -771,21 +733,19 @@ mod tests {
         assert_eq!(settled_by_author(&story), [vec![a2], vec![last]]);
     }
 
-    /// An entry in a wrong place is as good as missing, so nothing goes through it.
+    /// A:3 changes nothing, so nobody has to settle it. An entry in a wrong place is as good as
+    /// missing, but what comes after it is lost as well.
     #[test]
-    fn settle_does_not_go_through_a_refused_entry() {
+    fn author_settles_each_lost_change() {
         let mut story = Story::default();
         let a1 = story.unreadable(A, None, Content::Damaged);
         let a2 = story.write(A, Some(a1), &[], vec![put(1, &[])]);
         let a3 = story.write(A, Some(a2), &[], vec![]);
         let a4 = story.write(A, Some(a3), &[], vec![put(2, &[])]);
-        assert_eq!(
-            all_settles(&story),
-            [vec![settle(a2, 1)], vec![settle(a4, 3)]]
-        );
+        let both = vec![settle(a4), settle(a2)];
+        assert_eq!(all_settles(&story), [vec![settle(a2)], both.clone()]);
         story.set_number(a3, 9);
-        let both = vec![settle(a4, 1), settle(a2, 1)];
-        assert_eq!(all_settles(&story), [vec![settle(a2, 1)], both]);
+        assert_eq!(all_settles(&story), [vec![settle(a2)], both]);
     }
 
     /// The different ways in which A, the author, settles what is lost.
@@ -801,7 +761,7 @@ mod tests {
         }
         found.sort_by_key(Vec::len);
         found.sort_by_key(|settles| match settles[0] {
-            Op::Settle { last, .. } => crate::story::step_of(last.hash),
+            Op::Settle { entry } => crate::story::step_of(entry.hash),
             _ => None,
         });
         found
@@ -811,7 +771,7 @@ mod tests {
         let all = all_settles(story).into_iter();
         let steps = |settles: Vec<Op>| {
             let steps = settles.into_iter().map(|op| match op {
-                Op::Settle { last, count: 1 } => crate::story::step_of(last.hash).expect("a step"),
+                Op::Settle { entry: last } => crate::story::step_of(last.hash).expect("a step"),
                 op => panic!("{op:?}"),
             });
             steps.collect()

@@ -85,11 +85,17 @@ impl FolderState {
 
     /// The user does not want the changes in a
     /// [`Recoverable`](crate::snapshot::Notice::Recoverable). `end` is the end of the chain, or an
-    /// earlier entry that the user has chosen. Then there is still a message about the rest.
+    /// earlier entry that the user has chosen. Then there is still a message about the rest. There is
+    /// one `Settle` for each entry that has changes.
     ///
     /// If the operations do not fit into one entry, they can be written into several.
     pub fn dismiss(&self, end: LogHead) -> Vec<Op> {
-        settles(&self.lost_branch(end))
+        let branch = self.lost_branch(end).into_iter().rev();
+        let reported = branch.filter(Inactive::is_reported);
+        let settles = reported.map(|entry| Op::Settle {
+            entry: entry.entry.head(),
+        });
+        settles.collect()
     }
 
     /// The node of this deletion, and the versions about which the user has to decide.
@@ -174,28 +180,4 @@ impl FolderState {
         let versions: BTreeSet<OpId> = versions.collect();
         versions.into_iter().map(VersionId::from).collect()
     }
-}
-
-/// One `Settle` for each row of entries about which the user is asked. Entries that change nothing
-/// can lie between them.
-fn settles(branch: &[Inactive]) -> Vec<Op> {
-    let mut found: Vec<(LogHead, u32)> = Vec::new();
-    // How many entries without changes come before the first one of the row. `None` if it is over.
-    let mut between: Option<u32> = None;
-    for entry in branch.iter().rev() {
-        if entry.is_reported() {
-            match (found.last_mut(), between) {
-                (Some((_, count)), Some(between)) => *count += between + 1,
-                _ => found.push((entry.entry.head(), 1)),
-            }
-            between = Some(0);
-        } else if entry.is_without_changes() {
-            between = between.map(|between| between + 1);
-        } else {
-            between = None;
-        }
-    }
-    let settles = found.into_iter();
-    let settles = settles.map(|(last, count)| Op::Settle { last, count });
-    settles.collect()
 }

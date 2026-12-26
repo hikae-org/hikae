@@ -599,7 +599,8 @@ fn names(op: &Op) -> &[VersionId] {
         | Op::PackAdded { .. }
         | Op::PackRetired { .. }
         | Op::Ack { .. }
-        | Op::Settle { .. } => &[],
+        | Op::Settle { .. }
+        | Op::Restate { .. } => &[],
     }
 }
 
@@ -961,8 +962,7 @@ mod tests {
             |seqs: std::ops::RangeInclusive<u64>| seqs.map(|seq| write(OWN, seq, vec![], vec![]));
         assert_eq!(recounts(own(1..=5).collect()), 0);
         let made_up = (1000..1100).map(|seq| Op::Settle {
-            last: name(OWN, seq),
-            count: 1,
+            entry: name(OWN, seq),
         });
         // The entry with the names is the last one, so nothing depends on it yet.
         assert_eq!(
@@ -1009,7 +1009,7 @@ mod tests {
         state.insert((1..=LEN).map(own));
         for (log, seq) in (2..).zip([1, 2, 3, 500, 1000, LEN - 1, LEN, LEN + 1]) {
             // Nobody has another entry with this number.
-            let last = LogHead {
+            let name = LogHead {
                 entry: EntryRef {
                     seq: seq.into(),
                     ..own(1).at
@@ -1017,7 +1017,7 @@ mod tests {
                 hash: Hash32([0xee; 32]),
             };
             state.logs.steps.set(0);
-            state.insert([entry(log, vec![Op::Settle { last, count: 1 }])]);
+            state.insert([entry(log, vec![Op::Settle { entry: name }])]);
             let tips = state.log((DeviceId([log; 32]), 1)).unwrap().tips;
             assert_eq!(tips.into_values().collect::<Vec<_>>(), [u64::from(seq)]);
             // The length of the branch has 11 bits.
@@ -1052,9 +1052,10 @@ mod tests {
                 hash: history.0[*no].hash,
             });
             let ends = ends.filter(|_| !is_vouched).collect();
+            let log = history.0[first].at.log();
             let removal = Cut::Device {
-                device: history.0[first].at.device,
-                logs: [(1, ends)].into(),
+                device: log.0,
+                list: [(log, ends)].into(),
             };
             if is_vouched {
                 let mut last = None;
@@ -1085,7 +1086,7 @@ mod tests {
     fn entries_that_name_each_other() {
         let chain = |log: u8, other: u8| {
             (1..=3).map(move |seq| {
-                let last = LogHead {
+                let name = LogHead {
                     entry: EntryRef {
                         device: DeviceId([other; 32]),
                         incarnation: 1,
@@ -1093,7 +1094,7 @@ mod tests {
                     },
                     hash: Hash32([other + 1; 32]),
                 };
-                let mut entry = entry(log, vec![put(seq.into()), Op::Settle { last, count: 1 }]);
+                let mut entry = entry(log, vec![put(seq.into()), Op::Settle { entry: name }]);
                 entry.at.seq = seq.into();
                 entry.hash = Hash32([log + seq - 1; 32]);
                 let before = if seq == 1 { 0 } else { log + seq - 2 };

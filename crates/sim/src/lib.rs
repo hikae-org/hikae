@@ -19,3 +19,4 @@ pub mod reference;
 pub mod scenarios;
 pub mod shrink;
 pub mod story;
+pub mod switched_off;

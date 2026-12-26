@@ -28,6 +28,7 @@ pub(crate) fn snapshot(logs: &Logs) -> Snapshot {
         nodes,
         pins,
         notices,
+        ..Snapshot::default()
     }
 }
 
