@@ -9,6 +9,11 @@ pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 /// body still fits once it is sealed.
 pub const MAX_BODY_BYTES: usize = 252 * 1024;
 pub const MAX_OPS_PER_ENTRY: usize = 1000;
+/// The sum of `count` in all [`Restate`](crate::Op::Restate) operations of an entry. Without it,
+/// one entry could make every device walk through whole logs.
+pub const MAX_RESTATED_PER_ENTRY: usize = 10_000;
+/// The rows of `against` in all [`Restate`](crate::Op::Restate) operations of an entry.
+pub const MAX_AGAINST_PER_ENTRY: usize = 1000;
 /// A control message of the network protocol.
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 /// The name of one file or folder, not a whole path.

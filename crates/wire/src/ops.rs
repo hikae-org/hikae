@@ -2,8 +2,8 @@
 
 use crate::ids::{DeviceId, Hash32, LogHead, NodeId, VersionId};
 use crate::limits::{
-    MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_LINK_TARGET_BYTES, MAX_NAME_BYTES,
-    MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES,
+    MAX_AGAINST_PER_ENTRY, MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS, MAX_LINK_TARGET_BYTES,
+    MAX_NAME_BYTES, MAX_SEGMENT_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES,
 };
 use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
 use crate::{WireError, proto};
@@ -43,9 +43,9 @@ pub enum Op {
         storage_node: DeviceId,
         pack_id: Hash32,
     },
-    /// The author has applied its own branch of the log up to this entry, every entry that
-    /// this branch names in `deps`, and all entries before those. This says nothing about
-    /// other branches.
+    /// The author has these entries, and they have acted there: its own branch of the log up to
+    /// this entry, every entry that this branch names in `deps`, all entries before those, and what
+    /// the [`Restate`](Op::Restate) operations in them name. This says nothing about other branches.
     Ack {
         /// Hash of the state of the group that the author knows. How it is computed is
         /// not defined yet.
@@ -59,26 +59,30 @@ pub enum Op {
         /// The [`Pin`](Op::Pin) operations, not the versions they keep.
         pins: Vec<VersionId>,
     },
-    /// The author or the user has decided about these entries. So there is no message about their
-    /// loss. The entry with this operation also comes later in the order of operations, as if its
-    /// `deps` named `last`. So if the entries are applied after all, their names and places do not
-    /// win.
+    /// The answer that an entry is not needed. The other operations of that entry do not run, and
+    /// there is no message about it. In all other ways it is like an entry without operations.
     ///
-    /// This does nothing else: it does not wait for the entries or vouch for them, replaces no
-    /// versions, does not end the stop of a log and does not keep the entries from being applied.
-    /// If they are, the user is still asked about a [`Delete`](Op::Delete) or an
-    /// [`Unpin`](Op::Unpin) of a removed device in them.
-    ///
-    /// With a count above 0, this comes after all changes that were written again, in the same
-    /// entry or in a later one of the same branch. With 0, no entry is settled, and only the order
-    /// changes.
+    /// The entry with the answer does not wait for `entry` and does not come after it. The answer
+    /// has no effect once its author is removed, or if a [`Restate`](Op::Restate) lifts it.
     Settle {
-        /// The last of the entries, in any log. As long as it is missing, nothing is settled, but
-        /// the order is the same as with a missing entry in `deps`.
+        /// In any log.
+        entry: LogHead,
+    },
+    /// These entries run under their own names, also if they do not count or an entry before them is
+    /// missing. This is how a device brings back a change that it had applied.
+    ///
+    /// The entry with this operation waits until all of them are here and can be read. Of their
+    /// operations, [`Ack`](Op::Ack) and `Restate` do not run.
+    Restate {
+        /// The last of the entries, in any log.
         last: LogHead,
-        /// How many entries: `last` and those before it on its branch, or none. The device that
-        /// wrote this has read all of them, but a reader also counts those that it cannot read.
+        /// How many entries: `last` and those before it on its branch. At least 1. It can be more
+        /// than there are.
         count: u32,
+        /// Entries with answers ([`Settle`](Op::Settle)) that this lifts, as far as they are about
+        /// the entries named here. Nothing waits for a row, and one that does not fit is not an
+        /// error.
+        against: Vec<LogHead>,
     },
 }
 
@@ -134,6 +138,7 @@ impl Op {
                 8 => decode_pin,
                 9 => decode_unpin,
                 10 => decode_settle,
+                11 => decode_restate,
                 _ => return Err(WireError::UnknownOp),
             };
             op.message(field, decode)?;
@@ -219,9 +224,17 @@ impl Op {
                 node: node.0.to_vec(),
                 pins: versions_to_proto(pins),
             }),
-            Self::Settle { last, count } => Kind::Settle(proto::Settle {
+            Self::Settle { entry } => Kind::Settle(proto::Settle {
+                entry: Some(entry.to_proto()),
+            }),
+            Self::Restate {
+                last,
+                count,
+                against,
+            } => Kind::Restate(proto::Restate {
                 last: Some(last.to_proto()),
                 count: *count,
+                against: against.iter().map(|head| head.to_proto()).collect(),
             }),
         };
         proto::Op { kind: Some(kind) }
@@ -440,19 +453,37 @@ fn decode_unpin(bytes: &[u8]) -> Result<Op, WireError> {
 }
 
 fn decode_settle(bytes: &[u8]) -> Result<Op, WireError> {
+    let mut entry = Slot::new("entry");
+    for field in Fields::new(bytes) {
+        let field = field?;
+        match field.number {
+            1 => entry.message(field, LogHead::decode)?,
+            _ => return Err(field.unknown()),
+        }
+    }
+    Ok(Op::Settle {
+        entry: entry.required()?,
+    })
+}
+
+fn decode_restate(bytes: &[u8]) -> Result<Op, WireError> {
+    check_count(bytes, 3, "against", MAX_AGAINST_PER_ENTRY)?;
     let mut last = Slot::new("last");
     let mut count = Slot::new("count");
+    let mut against = Vec::new();
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
             1 => last.message(field, LogHead::decode)?,
             2 => count.scalar(field, Field::u32)?,
+            3 => against.push(LogHead::decode(field.element("against")?)?),
             _ => return Err(field.unknown()),
         }
     }
-    Ok(Op::Settle {
+    Ok(Op::Restate {
         last: last.required()?,
-        count: count.or_zero(),
+        count: count.required_nonzero()?,
+        against,
     })
 }
 

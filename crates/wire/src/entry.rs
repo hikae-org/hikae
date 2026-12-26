@@ -3,7 +3,9 @@
 use prost::Message;
 
 use crate::ids::{EntryRef, EpochId, FolderId, Hash32, LogHead};
-use crate::limits::{ENTRY_SIZES, MAX_BODY_BYTES, MAX_OPS_PER_ENTRY};
+use crate::limits::{
+    ENTRY_SIZES, MAX_AGAINST_PER_ENTRY, MAX_BODY_BYTES, MAX_OPS_PER_ENTRY, MAX_RESTATED_PER_ENTRY,
+};
 use crate::ops::Op;
 use crate::reader::{Field, Fields, Slot, check_count, check_distinct};
 use crate::{WireError, proto};
@@ -156,6 +158,8 @@ pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
     let mut deps = Vec::new();
     let mut wall_time_ms = Slot::new("wall_time_ms");
     let mut ops = Vec::new();
+    let mut restated = 0;
+    let mut rows = 0;
     for field in Fields::new(bytes) {
         let field = field?;
         match field.number {
@@ -164,6 +168,15 @@ pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
             4 => {
                 let op = Op::decode(field.element("ops")?)?;
                 op.check_versions(ops.len())?;
+                if let Op::Restate { count, against, .. } = &op {
+                    add(
+                        &mut restated,
+                        *count as usize,
+                        "restated entries",
+                        MAX_RESTATED_PER_ENTRY,
+                    )?;
+                    add(&mut rows, against.len(), "against", MAX_AGAINST_PER_ENTRY)?;
+                }
                 ops.push(op);
             }
             _ => return Err(field.unknown()),
@@ -176,6 +189,15 @@ pub fn decode_body(bytes: &[u8]) -> Result<EntryBody, WireError> {
         wall_time_ms: wall_time_ms.or_zero(),
         ops,
     })
+}
+
+/// Adds to a sum over all operations of an entry. The sum so far is within the limit.
+fn add(sum: &mut usize, more: usize, what: &'static str, max: usize) -> Result<(), WireError> {
+    if more > max - *sum {
+        return Err(WireError::OverLimit { what, max });
+    }
+    *sum += more;
+    Ok(())
 }
 
 /// Does not check the limits. [`decode_body`] rejects a body that breaks them.

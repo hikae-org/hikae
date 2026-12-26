@@ -135,7 +135,15 @@ fn op_parts() -> Vec<(u64, Parts)> {
         (7, vec![(1, len(1, &[[0x6a; 32]]))]),
         (8, vec![(1, node()), (2, version(2, 1))]),
         (9, vec![(1, node()), (2, version(2, 3))]),
-        (10, vec![(1, log_head(1, 0x5e, 2, 7, 0x5f)), (2, num(2, 3))]),
+        (10, vec![(1, log_head(1, 0x5e, 2, 7, 0x5f))]),
+        (
+            11,
+            vec![
+                (1, log_head(1, 0x5e, 2, 7, 0x5f)),
+                (2, num(2, 3)),
+                (3, log_head(3, 0x6e, 3, 8, 0x6f)),
+            ],
+        ),
     ]
 }
 
@@ -145,6 +153,14 @@ fn ops() -> Vec<Op> {
     let version = |op| VersionId::OtherEntry {
         hash: Hash32([0xb0; 32]),
         op,
+    };
+    let head = |device, incarnation, seq, hash| LogHead {
+        entry: EntryRef {
+            device: DeviceId([device; 32]),
+            incarnation,
+            seq,
+        },
+        hash: Hash32([hash; 32]),
     };
     let chunk = |id, len| ChunkRef {
         id: Hash32([id; 32]),
@@ -198,15 +214,12 @@ fn ops() -> Vec<Op> {
             pins: vec![version(3)],
         },
         Op::Settle {
-            last: LogHead {
-                entry: EntryRef {
-                    device: DeviceId([0x5e; 32]),
-                    incarnation: 2,
-                    seq: 7,
-                },
-                hash: Hash32([0x5f; 32]),
-            },
+            entry: head(0x5e, 2, 7, 0x5f),
+        },
+        Op::Restate {
+            last: head(0x5e, 2, 7, 0x5f),
             count: 3,
+            against: vec![head(0x6e, 3, 8, 0x6f)],
         },
     ]
 }
@@ -285,9 +298,19 @@ fn messages() -> Vec<Message> {
         }
     };
     let in_settle = |bytes: &[u8]| {
-        let last = len(1, &[bytes]);
-        decode_body(&body_with(&[len(10, &[last, num(2, 3)])])).map(drop)
+        let entry = len(1, &[bytes]);
+        decode_body(&body_with(&[len(10, &[entry])])).map(drop)
     };
+    let in_restate = |field: u64| {
+        move |bytes: &[u8]| {
+            let mut parts = op_parts()[10].1.clone();
+            parts[field as usize - 1].1 = len(field, &[bytes]);
+            decode_body(&body_with(&[len(11, &[join(&parts)])])).map(drop)
+        }
+    };
+    let head_parts = || vec![(1, entry_ref(1, 1, 1, 1)), (2, len(2, &[[1u8; 32]]))];
+    let entry_parts = || vec![(1, len(1, &[[1u8; 32]])), (2, fixed(2, 1)), (3, num(3, 1))];
+    let head_of = |bytes: &[u8]| [len(1, &[bytes]), len(2, &[[1u8; 32]])].concat();
     let mut all: Vec<Message> = vec![
         (
             "header".into(),
@@ -348,15 +371,27 @@ fn messages() -> Vec<Message> {
             segmented_parts(&[1024 * 36, 1024 * 36], 1 << 33),
             Box::new(|bytes| decode_body(&segmented_put(bytes)).map(drop)),
         ),
+        ("settle.entry".into(), head_parts(), Box::new(in_settle)),
         (
-            "settle.last".into(),
-            vec![(1, entry_ref(1, 1, 1, 1)), (2, len(2, &[[1u8; 32]]))],
-            Box::new(in_settle),
+            "settle.entry.entry".into(),
+            entry_parts(),
+            Box::new(move |bytes| in_settle(&head_of(bytes))),
+        ),
+        ("restate.last".into(), head_parts(), Box::new(in_restate(1))),
+        (
+            "restate.last.entry".into(),
+            entry_parts(),
+            Box::new(move |bytes| in_restate(1)(&head_of(bytes))),
         ),
         (
-            "settle.last.entry".into(),
-            vec![(1, len(1, &[[1u8; 32]])), (2, fixed(2, 1)), (3, num(3, 1))],
-            Box::new(move |bytes| in_settle(&[len(1, &[bytes]), len(2, &[[1u8; 32]])].concat())),
+            "restate.against".into(),
+            head_parts(),
+            Box::new(in_restate(3)),
+        ),
+        (
+            "restate.against.entry".into(),
+            entry_parts(),
+            Box::new(move |bytes| in_restate(3)(&head_of(bytes))),
         ),
     ];
     for (kind, parts) in op_parts() {
@@ -381,7 +416,7 @@ fn segmented_put(manifest: &[u8]) -> Vec<u8> {
 }
 
 /// Repeated fields as (message, field number).
-const REPEATED: [(&str, u64); 8] = [
+const REPEATED: [(&str, u64); 9] = [
     ("body", 2),
     ("body", 4),
     ("put.inline", 1),
@@ -390,6 +425,7 @@ const REPEATED: [(&str, u64); 8] = [
     ("operation 4", 2),
     ("operation 5", 3),
     ("operation 9", 2),
+    ("operation 11", 3),
 ];
 
 /// Repeated fields that need at least one item.
@@ -405,13 +441,12 @@ const DISTINCT: [(&str, u64, &str); 5] = [
 ];
 
 /// Fields that may be absent although they are not repeated.
-const OPTIONAL: [(&str, u64); 6] = [
+const OPTIONAL: [(&str, u64); 5] = [
     ("body", 3),
     ("put.base", 2),
     ("operation 2", 6),
     ("operation 2", 7),
     ("operation 2", 8),
-    ("operation 10", 2),
 ];
 
 #[test]
@@ -462,7 +497,8 @@ fn unknown_op_is_error() {
     let known = len(1, &[join(&op_parts()[0].1)]);
     for unknown in [
         len(999, &[b""]),
-        len(11, &[b"abc"]),
+        len(12, &[b""]),
+        len(12, &[b"abc"]),
         num(999, 1),
         [known.clone(), len(999, &[b""])].concat(),
         [len(999, &[b""]), known.clone()].concat(),
@@ -887,54 +923,109 @@ fn removed_fields_are_unknown() {
     }
 }
 
-/// Unlike `deps`, a `Settle` can name an entry of its own log, or one that `deps` name too. A
-/// count that is larger than the number of the entry is not an error either, and neither is 0.
+fn head(seq: u64) -> LogHead {
+    LogHead {
+        entry: EntryRef {
+            device: DeviceId([0xd2; 32]),
+            incarnation: 1,
+            seq,
+        },
+        hash: Hash32([0xd3; 32]),
+    }
+}
+
+/// Unlike `deps`, `Settle` and `Restate` can name an entry of their own log, or one that `deps`
+/// name too. Naming an entry once more is not an error, and neither is a count that is larger
+/// than the number of the last entry.
 #[test]
-fn settle_names_any_entry() {
-    for (seq, count) in [(1, 0), (1, 1), (7, 7), (7, 8), (1, u32::MAX)] {
-        let last = LogHead {
-            entry: EntryRef {
-                device: DeviceId([0xd2; 32]),
-                incarnation: 1,
-                seq,
-            },
-            hash: Hash32([0xd3; 32]),
-        };
-        let settle = Op::Settle { last, count };
+fn settle_and_restate_name_any_entry() {
+    let restate = |seq, count, against| Op::Restate {
+        last: head(seq),
+        count,
+        against,
+    };
+    for ops in [
+        vec![Op::Settle { entry: head(1) }; 2],
+        vec![Op::Settle { entry: head(7) }, restate(7, 1, vec![])],
+        vec![restate(1, 1, vec![]), restate(1, 1, vec![])],
+        vec![restate(7, 8, vec![head(7)])],
+        vec![restate(1, 10_000, vec![head(1), head(1)])],
+        vec![restate(u64::MAX, 1, vec![head(u64::MAX)])],
+    ] {
         let body = EntryBody {
-            deps: vec![last],
+            deps: vec![head(7)],
             wall_time_ms: 0,
-            // Naming the entries once more changes nothing.
-            ops: vec![settle.clone(), settle],
+            ops,
         };
         assert_eq!(decode_body(&encode_body(&body)), Ok(body));
     }
 }
 
-/// As for every number that is not required, a written 0 means the same as no field. The encoder
-/// leaves it out.
+/// A `Settle` names one entry. An earlier draft had a count after it.
 #[test]
-fn count_of_zero_is_left_out() {
-    let last = LogHead {
-        entry: EntryRef {
-            device: DeviceId([0xd2; 32]),
-            incarnation: 1,
-            seq: 7,
-        },
-        hash: Hash32([0xd3; 32]),
+fn settle_has_no_count() {
+    let entry = log_head(1, 0xd2, 1, 7, 0xd3);
+    assert_eq!(
+        op_error(10, &[entry, num(2, 1)].concat()),
+        WireError::UnknownField(2)
+    );
+}
+
+/// The limits are for all operations of an entry together, because each name makes others look for
+/// an entry.
+#[test]
+fn restated_entries_are_limited_together() {
+    let restate = |count: u64| len(11, &[log_head(1, 0xd2, 1, 7, 0xd3), num(2, count)]);
+    let settle = || len(10, &[log_head(1, 0xd2, 1, 7, 0xd3)]);
+    for counts in [
+        vec![10_000],
+        vec![9_999, 1],
+        vec![5_000, 5_000],
+        vec![10; 1000],
+    ] {
+        let ops: Vec<_> = counts.iter().map(|count| restate(*count)).collect();
+        assert!(decode_body(&body_with(&ops)).is_ok(), "{counts:?}");
+    }
+    let error = WireError::OverLimit {
+        what: "restated entries",
+        max: 10_000,
     };
-    let body = EntryBody {
-        deps: vec![],
-        wall_time_ms: 0,
-        ops: vec![Op::Settle { last, count: 0 }],
+    let most = u32::MAX.into();
+    for counts in [
+        vec![10_001],
+        vec![10_000, 1],
+        vec![1, 10_000],
+        vec![5_000, 5_000, 1],
+        vec![most],
+        vec![most, most],
+        vec![1, most],
+    ] {
+        let mut ops: Vec<_> = counts.iter().map(|count| restate(*count)).collect();
+        // Other operations between them change nothing.
+        ops.insert(1, settle());
+        assert_eq!(decode_body(&body_with(&ops)), Err(error), "{counts:?}");
+    }
+}
+
+#[test]
+fn rows_of_against_are_limited_together() {
+    let restate = |rows: usize| {
+        let row = log_head(3, 0xd2, 1, 8, 0xd4);
+        let last = log_head(1, 0xd2, 1, 7, 0xd3);
+        len(11, &[last, num(2, 1), row.repeat(rows)])
     };
-    let with = |count: &[u8]| {
-        let last = len(1, &[entry_ref(1, 0xd2, 1, 7), len(2, &[[0xd3; 32]])]);
-        body_with(&[len(10, &[last.as_slice(), count])])
+    for rows in [vec![1000], vec![999, 1], vec![500, 0, 500]] {
+        let ops: Vec<_> = rows.iter().map(|rows| restate(*rows)).collect();
+        assert!(decode_body(&body_with(&ops)).is_ok(), "{rows:?}");
+    }
+    let error = WireError::OverLimit {
+        what: "against",
+        max: 1000,
     };
-    assert_eq!(encode_body(&body), with(&[]));
-    assert_eq!(decode_body(&with(&[])), Ok(body.clone()));
-    assert_eq!(decode_body(&with(&num(2, 0))), Ok(body));
+    for rows in [vec![1001], vec![1000, 1], vec![1, 1000], vec![500, 0, 501]] {
+        let ops: Vec<_> = rows.iter().map(|rows| restate(*rows)).collect();
+        assert_eq!(decode_body(&body_with(&ops)), Err(error), "{rows:?}");
+    }
 }
 
 #[test]
@@ -943,6 +1034,8 @@ fn limits_are_pinned() {
     assert_eq!(limits::MAX_ENTRY_BYTES, 262_144);
     assert_eq!(limits::MAX_BODY_BYTES, 258_048);
     assert_eq!(limits::MAX_OPS_PER_ENTRY, 1000);
+    assert_eq!(limits::MAX_RESTATED_PER_ENTRY, 10_000);
+    assert_eq!(limits::MAX_AGAINST_PER_ENTRY, 1000);
     assert_eq!(limits::MAX_CONTROL_BYTES, 1_048_576);
     assert_eq!(limits::MAX_NAME_BYTES, 1024);
     assert_eq!(limits::MAX_INLINE_MANIFEST_ROWS, 1024);
@@ -1205,8 +1298,12 @@ fn wrong_lengths_and_types_rejected() {
         ("operation 7", 1, 32),
         ("operation 8", 1, 16),
         ("operation 9", 1, 16),
-        ("settle.last", 2, 32),
-        ("settle.last.entry", 1, 32),
+        ("settle.entry", 2, 32),
+        ("settle.entry.entry", 1, 32),
+        ("restate.last", 2, 32),
+        ("restate.last.entry", 1, 32),
+        ("restate.against", 2, 32),
+        ("restate.against.entry", 1, 32),
     ];
     for (name, parts, decode) in messages() {
         let replaced = |field: u64, bytes: Vec<u8>| {
@@ -1250,7 +1347,7 @@ fn wrong_lengths_and_types_rejected() {
 
 #[test]
 fn numbers_out_of_range_rejected() {
-    let allowed: [(&str, u64, &[u64], &[u64]); 11] = [
+    let allowed: [(&str, u64, &[u64], &[u64]); 13] = [
         ("header", 1, &[1, 65535], &[65536, 1 << 32 | 1, u64::MAX]),
         ("header.entry", 3, &[1, u64::MAX], &[]),
         ("header.epoch", 1, &[1, u32::MAX as u64], &[1 << 32]),
@@ -1271,12 +1368,14 @@ fn numbers_out_of_range_rejected() {
         ),
         ("operation 2", 8, &[0, 1], &[2]),
         (
-            "operation 10",
+            "operation 11",
             2,
-            &[0, 1, u32::MAX as u64],
-            &[1 << 32, 1 << 32 | 1],
+            &[1, 10_000],
+            &[1 << 32, 1 << 32 | 1, u64::MAX],
         ),
-        ("settle.last.entry", 3, &[1, u64::MAX], &[]),
+        ("settle.entry.entry", 3, &[1, u64::MAX], &[]),
+        ("restate.last.entry", 3, &[1, u64::MAX], &[]),
+        ("restate.against.entry", 3, &[1, u64::MAX], &[]),
     ];
     // Zero means the same as an absent field.
     let required = [
@@ -1286,7 +1385,10 @@ fn numbers_out_of_range_rejected() {
         ("body.deps.entry", 3),
         ("put.inline.chunk", 2),
         ("put.segmented", 2),
-        ("settle.last.entry", 3),
+        ("settle.entry.entry", 3),
+        ("operation 11", 2),
+        ("restate.last.entry", 3),
+        ("restate.against.entry", 3),
     ];
     let mut checked = 0;
     for (name, parts, decode) in messages() {
@@ -1630,7 +1732,14 @@ fn any_op() -> impl Strategy<Value = Op> {
         hash().prop_map(|group| Op::Ack { group }),
         (node(), any_version()).prop_map(|(node, version)| Op::Pin { node, version }),
         (node(), any_versions(1)).prop_map(|(node, pins)| Op::Unpin { node, pins }),
-        (any_head(), any::<u32>()).prop_map(|(last, count)| Op::Settle { last, count }),
+        any_head().prop_map(|entry| Op::Settle { entry }),
+        (any_head(), 1..=600u32, vec(any_head(), 0..4)).prop_map(|(last, count, against)| {
+            Op::Restate {
+                last,
+                count,
+                against,
+            }
+        }),
     ]
 }
 

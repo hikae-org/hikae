@@ -23,7 +23,7 @@ use crypto::{ChainError, ChainVerifier, CryptoError, SUITE_V1, entry_hash};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use wire::limits::{MAX_CHUNK_BYTES, MAX_INLINE_MANIFEST_ROWS};
 use wire::{
-    ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, MAX_BODY_BYTES,
+    ChunkRef, DeviceId, EntryHeader, EntryRef, EpochId, FolderId, Hash32, LogHead, MAX_BODY_BYTES,
     MAX_NAME_BYTES, MAX_OPS_PER_ENTRY, Manifest, NodeId, Op, RawEntry, VersionId, WireError,
     decode_body, decode_header, decode_raw, encode_body, encode_header, encode_raw,
     encode_unsigned,
@@ -212,8 +212,9 @@ fn check_numbers(mut bytes: &[u8], path: &mut Vec<u128>) {
             [2] | [2, 1] => true,
             // Operations, and the versions that they name.
             [4] | [4, _] | [4, 2 | 4 | 8 | 9, 2] => true,
-            // The last entry that a Settle names.
+            // The entries that a Settle and a Restate name.
             [4, 10, 1] | [4, 10, 1, 1] => true,
+            [4, 11, 1 | 3] | [4, 11, 1 | 3, 1] => true,
             // Chunks of a pack and of a file.
             [4, 5, 3] | [4, 2, 4 | 5] | [4, 2, 4 | 5, 1] => true,
             _ => false,
@@ -241,6 +242,13 @@ pub fn check_decode_body(data: &[u8]) -> bool {
     for (place, op) in body.ops.iter().enumerate() {
         check_limits(place, op);
     }
+    let restates = body.ops.iter().filter_map(|op| match op {
+        Op::Restate { count, against, .. } => Some((u64::from(*count), against.len())),
+        _ => None,
+    });
+    let (counts, rows): (Vec<_>, Vec<_>) = restates.unzip();
+    assert!(counts.iter().sum::<u64>() <= 10_000, "too many entries");
+    assert!(rows.iter().sum::<usize>() <= 1000, "too many rows");
 
     check_numbers(data, &mut vec![]);
 
@@ -286,6 +294,10 @@ fn check_limits(place: usize, op: &Op) {
             assert!(usize::from(*op) < MAX_OPS_PER_ENTRY, "no such operation");
             assert!(seen.insert((entry, op)), "a version is named twice");
         }
+    };
+    let named = |head: &LogHead| {
+        assert_ne!(head.entry.seq, 0, "an entry without a number");
+        assert_ne!(head.entry.incarnation, 0, "an entry without a log");
     };
     match op {
         Op::Create {
@@ -346,9 +358,15 @@ fn check_limits(place: usize, op: &Op) {
             versions(pins);
             assert!(!pins.is_empty(), "no pin is named");
         }
-        Op::Settle { last, .. } => {
-            assert_ne!(last.entry.seq, 0, "an entry without a number");
-            assert_ne!(last.entry.incarnation, 0, "an entry without a log");
+        Op::Settle { entry } => named(entry),
+        Op::Restate {
+            last,
+            count,
+            against,
+        } => {
+            assert_ne!(*count, 0, "no entry is named");
+            named(last);
+            against.iter().for_each(named);
         }
         Op::PackRetired { .. } | Op::Ack { .. } => {}
     }

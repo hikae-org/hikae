@@ -349,8 +349,12 @@ fn every_operation() -> EntryBody {
                 false,
             ),
             Op::Settle {
-                last: head(1, 3, 0xe3),
+                entry: head(1, 3, 0xe3),
+            },
+            Op::Restate {
+                last: head(1, 4, 0xe1),
                 count: 2,
+                against: vec![head(1, 2, 0xe4), head(u64::MAX, u64::MAX, 0xe5)],
             },
         ],
     }

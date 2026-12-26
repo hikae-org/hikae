@@ -98,11 +98,15 @@ fn longest_lists_stay_within_the_limit() {
         ],
     );
 
-    let settle = Op::Settle {
-        last: head(1),
-        count: 1,
-    };
+    let settle = Op::Settle { entry: head(1) };
     let settled = body(vec![], vec![settle; MAX_OPS_PER_ENTRY]);
+    let restate = |count, rows| Op::Restate {
+        last: head(1),
+        count,
+        against: (0..rows).map(head).collect(),
+    };
+    let restated = body(vec![], vec![restate(10, 1); MAX_OPS_PER_ENTRY]);
+    let against = body(vec![], vec![restate(10_000, 1000)]);
 
     for (name, bytes) in [
         ("deps", longest(deps)),
@@ -111,6 +115,8 @@ fn longest_lists_stay_within_the_limit() {
         ("pins", longest(unpinned)),
         ("operations", encode_body(&retired)),
         ("settled", encode_body(&settled)),
+        ("restated", encode_body(&restated)),
+        ("against", encode_body(&against)),
     ] {
         eprintln!("{name}: {} bytes", bytes.len());
         assert!(check_decode_body(&bytes), "{name}");

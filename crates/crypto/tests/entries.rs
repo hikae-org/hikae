@@ -552,7 +552,7 @@ fn signature_is_not_part_of_the_hash() {
 fn author_is_checked_before_the_contents() {
     let mut other = header(2, NO_HASH);
     other.suite = 2;
-    let unknown_op = [4 << 3 | 2, 2, 11 << 3 | 2, 0, 0x80];
+    let unknown_op = [4 << 3 | 2, 2, 12 << 3 | 2, 0, 0x80];
     let mut bad = seal_filled(&other, &unknown_op, 4 * KIB);
     bad.ciphertext[0] ^= 1;
     bad = signed_by(&LAPTOP, &bad);
@@ -805,7 +805,7 @@ fn only_standard_sizes_are_verified() {
 #[test]
 fn bad_body_of_a_genuine_entry_fails() {
     let header = header(1, NO_HASH);
-    let unknown_op = [4 << 3 | 2, 3, 11 << 3 | 2, 1, 0];
+    let unknown_op = [4 << 3 | 2, 3, 12 << 3 | 2, 1, 0];
     let unknown_field = [5 << 3, 1];
     let too_long = encode_body(&body_of(MAX_BODY_BYTES + 1));
     let over_limit = WireError::OverLimit {

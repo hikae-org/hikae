@@ -3,7 +3,9 @@
 
 use std::alloc::System;
 
-use hikae_wire::limits::{MAX_INLINE_MANIFEST_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES};
+use hikae_wire::limits::{
+    MAX_AGAINST_PER_ENTRY, MAX_INLINE_MANIFEST_ROWS, MIN_SEGMENT_ROWS, SEGMENT_ROW_BYTES,
+};
 use hikae_wire::*;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -209,6 +211,18 @@ fn limits_checked_before_allocation() {
             hash: Hash32(hash),
         }
     };
+    let restate = |rows| Op::Restate {
+        last: dep(1),
+        count: 1,
+        against: vec![dep(2); rows],
+    };
+    assert!(decode_body(&body(vec![restate(MAX_AGAINST_PER_ENTRY)])).is_ok());
+    let too_many_rows = over("against", MAX_AGAINST_PER_ENTRY);
+    assert_rejected_for_free(
+        &body(vec![restate(MAX_AGAINST_PER_ENTRY + 1)]),
+        too_many_rows,
+    );
+
     let mut full = EntryBody {
         deps: vec![dep(0)],
         wall_time_ms: 0,

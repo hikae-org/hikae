@@ -139,6 +139,7 @@
 //       "Ends of logs" below. Keep an entry that does not count, but do not apply it: this
 //       can change when more entries arrive.
 //     A blind node does not know the ends of logs. It keeps all entries of removed devices.
+//     It has no keys, so it stops here.
 //  5. Check the place of the entry in its log. It comes after the entry whose hash is its
 //     prev_hash, and only that one matters here:
 //     - The first entry of a log has the number 1 and 32 zero bytes as its prev_hash. An
@@ -154,31 +155,26 @@
 //     An entry that passes is accepted. It stays in the log, whatever the next steps say.
 //     An entry in a wrong place is not accepted: for all other rules it does not exist. It
 //     stops nothing and does not hold back cleaning up. There is no need to keep it or to
-//     ask for it again. The user is told. A blind node does the same check, so it has the
-//     same entries.
+//     ask for it again. The user is told. The only exception is an entry that is named in a
+//     Restate of an entry that counts. It is not accepted either, but keep it, ask for it if
+//     it is missing, and go on with the next steps: it can still act by name, see "Which
+//     entries act" below. The device with the Restate may not have the entry before it, so it
+//     could not see that the place is wrong. A blind node cannot read a Restate, so it does
+//     not check the place and keeps all such entries.
 //  6. Find the epoch secret whose number and epoch hash are the ones in the header. If
 //     it is not known yet, keep the entry and wait.
 //  7. Decrypt, remove the padding, read EntryBody, and check that `deps` does not name
 //     the log of the entry itself.
 //
-// Then the entry is applied, once the entry before it and all entries in its `deps` are
-// applied. An entry that waits for them or for an epoch secret waits without a time
-// limit, and other logs go on. If a log has an end, others may not have to wait for its
-// entries, see "Ends of logs" below. While an entry that counts waits for an epoch secret,
-// no checkpoint is made and nothing is cleaned up, even if its log is closed: it is not
-// known which chunks the entry needs. The same is true if the entry does not count yet
-// because it also waits for the entry before it. If its author has been removed, there may be
-// a time limit for this, see "Ends of logs" below.
-//
-// If the entry before some entry is missing, no checkpoint is made and nothing is cleaned up
-// until it arrives or the log is closed. If the entry after it cannot be read yet, closing the
-// log is not enough, as above.
+// Then the operations of the entry run, once the entry before it, all entries in its `deps` and
+// all entries that its Restate operations name allow it, see "Which entries act" below. An entry
+// that waits for them or for an epoch secret waits without a time limit, and other logs go on.
+// If a log has an end, others may not have to wait for its entries, see "Ends of logs" below.
+// That part also says when an entry holds back checkpoints and cleaning up.
 //
 // An item of `deps` names an entry only if the log, the number and the hash all fit. If
 // one of them does not, there is no such entry, and the item is treated like a missing
 // entry.
-//
-// A blind node stores entries without keys, so it stops after step 5.
 //
 // The order matters. An error in steps 1 to 3 says nothing about the device in the
 // header, because anyone can write any bytes. Such an entry is dropped. An error in step
@@ -187,14 +183,10 @@
 // cannot notice the error. Such an entry is not skipped, because that would make devices
 // disagree. Its branch of the log stops, but the folder does not:
 //
-// - The entry, the later ones in its branch and all entries that depend on them are not
-//   applied.
-// - Entries of other branches and other logs are applied, and the device publishes its
-//   own changes. If the log is its own, it goes on in a new incarnation.
-// - No checkpoint is made and nothing is cleaned up until the log is closed. If the entry
-//   counts and has an unknown field or operation, closing the log is not enough: this lasts
-//   until the program is updated and can read the entry, because it is not known which
-//   chunks the entry needs. All this time the user is told which entry holds this back.
+// - The entry, the later ones in its branch and all entries that depend on them do not act by
+//   themselves. The later ones can still act by name.
+// - Entries of other branches and other logs go on, and the device publishes its own changes.
+//   If the log is its own, it goes on in a new incarnation.
 //
 //
 // FORKS
@@ -214,255 +206,183 @@
 //
 // ENDS OF LOGS
 //
-// The records that close a log are only a draft. So far, only the reference model applies them.
+// This part and the next three are a draft. So far, no program follows all of it.
 //
-// CloseLog closes one log and names one entry of it. RemoveMember closes all logs of a
-// device and names the last applied entry of every branch, so a log can be there several
-// times. A log that it does not name ends before its first entry. Entries are named by
-// their number and hash.
+// A CloseLog record closes one log and names one entry of it. A RemoveMember record removes a
+// device and closes all its logs. It has a list of entries of all devices, see membership.proto.
+// For the logs of the removed device, the list says where they end. A log can be there several
+// times, once for each branch. A log of this device that is not there ends before its first
+// entry. Entries are named by their number and hash.
 //
-// A record is here if all entries that it names in this log are accepted here, readable or
-// not. A record that ends the log before its first entry is always here.
+// An end is here if all entries that the record names in this log are accepted here, together
+// with those before them, readable or not. An end before the first entry is always here. A log is
+// closed once one of its ends is here, whichever record it comes from.
 //
 // Which entries count:
 //
-// - In a log of a device that is not removed, all accepted entries. CloseLog does not
-//   change this. It only ends the waiting for this log and allows cleaning up. But cleaning
-//   up still has to wait for some entries that cannot be read yet, see below.
-// - In a log of a removed device, an entry that every RemoveMember record of this device
-//   covers. A record covers the entries that it names and those before them, found
-//   through prev_hash. A named entry that is missing covers nothing yet.
-// - Any other entry of a removed device, only if another entry vouches for it. An
-//   accepted entry of a device that is not removed vouches for the entries in its `deps`
-//   and for those before them, if it and all entries before it are readable. It does so
-//   even while it waits. Entries of a removed device never vouch, not even those that
-//   count. So one pass over the entries of devices that are not removed finds everything
-//   that is vouched for.
+// - Of a device that is not removed, all accepted entries. CloseLog does not change this. It only
+//   ends the waiting for this log and allows cleaning up.
+// - Of a removed device, the entries that every RemoveMember record about this device covers. A
+//   record covers the entries that it names and those before them, found through prev_hash. A
+//   named entry that is missing covers nothing yet.
 //
-// Keep the entries of a removed device that do not count and send them to others, because
-// an entry that vouches for them can still arrive. A device may limit the space for them.
-// Then it asks for them again when an entry names them.
+// Neither `deps` nor a Restate changes which entries count. Keep the entries of a removed device
+// that do not count and send them to others, because a Restate can name them. A device may limit
+// the space for them. Then it asks for them again when they are named. The limit is not for an
+// entry that is named in a Restate of an entry that counts, and not for what the list of a
+// RemoveMember record covers.
 //
-// If a record about a log is here, an entry in `deps` from this log never makes another
-// entry wait, whether it is missing, waiting, unreadable or does not count. If there are
-// records but none of them is here, wait as usual, also for an entry that does not count.
-//
-// After a removal, some entries that a device has applied may not count any more. The
-// device then writes an entry, possibly without operations, and names the last of them on
-// each branch in `deps`. If they do not fit, it writes several such entries. If its own
-// log has stopped or is closed, it writes them in a new incarnation. If there is no epoch
-// that it can write in, it waits for one. After the last of these entries it computes the
-// folder again, and only then it changes files. So the applied changes stay in force on
-// all devices. This is the same for a device that only sends or only receives changes in
-// this folder: an entry is applied once it is part of the state that the device keeps, even
-// if no file changes.
-//
-// The device may first wait for the entries that the record names, but until then it
-// changes no files. It looks for such entries again after every removal, when entries
-// arrive, when the program starts and after it is restored from a backup, because its own
-// entry may be missing. A removed device does none of this.
-//
-// Vouching does not help a damaged or missing entry, or those after it, because they cannot
-// be applied. See "Lost entries" below.
+// If an end of a log is here, an item of `deps` in this log never makes another entry wait,
+// whether the named entry is missing, waiting, unreadable or does not count. If there are ends
+// but none of them is here, wait as usual. For the entries that a Restate names, always wait.
 //
 // How to close a log:
 //
-// - If a branch has stopped, at the entry before the bad one.
-// - If an entry is missing for good, at the last entry before it. This is about the log that
-//   the missing entry belongs to, not the log that waits for it.
+// - If a branch has stopped at a bad entry, at the entry before it.
+// - If an entry is missing for good, at the last entry before it. This is about the log that the
+//   missing entry belongs to, not the log that waits for it. But if a Restate names the missing
+//   entry, close the log with the Restate, at the entry before it.
 // - After a fork, at an entry of any branch.
 //
-// A log is closed once one record about it is here, whether CloseLog or RemoveMember. From
-// then on, its forks and its damaged and missing entries do not hold back checkpoints and
-// cleaning up. The user does not see these entries as errors any more, but can restore the
-// changes that come after them. This is so while every applied entry of the log is covered by at
-// least one record about it. If the log has gone on after that, these errors are shown again. To
-// end this, close the log again at the last applied entry of every branch.
+// In a closed log, the user does not see damaged and missing entries as errors any more, and also
+// not a Restate that waits for one. The user can restore the changes that come after them. This
+// is so while every entry of the log that acts by itself is covered by at least one end. If the
+// log has gone on after that, the errors are shown again. To end this, close the log once more at
+// the last entry of every branch that acts by itself.
 //
-// Closing a log does not hide an entry that counts and waits: for its `deps`, for an epoch
-// secret, or for an update of the program because it has an unknown field or operation. The user
-// sees this if the entry before it is applied or if it is the first entry of its log.
+// Closing a log does not hide an entry that counts and waits for its `deps`, for an epoch secret
+// or for an update of the program.
 //
-// Closing a log also does not allow cleaning up while an entry there waits for an epoch secret or
-// for an update, if it counts or also waits for the entry before it. No checkpoint is made and
-// nothing is cleaned up until the entry is read, because it is not known which chunks it needs.
-// The user is told which entry it is, even if its log does not show it as a stop.
+// What holds back checkpoints and cleaning up:
 //
-// If nobody can read the entry, remove the device. The RemoveMember record names only applied
-// entries, so the entry does not count any more, unless another entry vouches for it. If one
-// does, there is no time limit: cleaning up has to wait until the entry is read or the device
-// that vouches for it is removed too.
+// - A damaged entry, a missing entry and a fork, until the log is closed. Also an entry that is
+//   not here and is named in a Restate of an entry that counts, until the log with the Restate is
+//   closed.
+// - An entry that waits for an epoch secret or for an update, until it is read, also in a closed
+//   log. This is so if the entry counts, if a Restate of an entry that counts names it, or if it
+//   waits for the entry before it. Nobody knows which chunks it needs.
+// - Such an entry of a removed device that does not count, for 30 days only. They begin on the
+//   day when this device learns of the first removal of the author, whenever the entry arrives.
+//   If the entry held back cleaning up without a time limit after that, they begin on the day
+//   when this ended. New removals do not make the time longer. The limit is also for an entry
+//   that waits for the entry before it, because a thief could have made up a name for that one.
+//   But there is none if all RemoveMember records about the device cover the entry, or if a
+//   Restate of an entry that counts names it. Then the entry itself does not have to be accepted.
 //
-// An entry of a removed device that does not count and waits for an epoch secret or for an
-// update holds back cleaning up for 30 days only. They begin on the day when this device learns
-// of the first removal of the author. If the entry held back cleaning up without a time limit
-// even after that, they begin on the day when this ended: because the author was removed again, or
-// because the device that vouched for the entry was removed. Other than that, new removals do not
-// make the time longer. It does not matter when the entry arrives, because otherwise a thief could
-// hold back cleaning up forever. A damaged entry does not do this at all, because nobody will ever
-// read it.
+// All this time the user is told which entry it is. If nobody can read an entry, remove its
+// author: the record names only entries that act.
 //
-// This time limit also applies if such an entry waits for the entry before it, because a thief
-// could have made up a name for that one. There is no limit if all RemoveMember records about the
-// device cover the entry, or if another entry vouches for it. For this, the entry itself does not
-// have to be accepted yet.
 //
-// What else is different after a removal:
+// WHICH ENTRIES ACT
 //
-// - An entry that does not count and that this device has not applied stays without effect.
-//   It is lost, see below.
-// - A Delete of the removed device has an effect only if at least one RemoveMember record
-//   covers its entry. While no RemoveMember record is here for this log, it is enough that
-//   the number of the entry is lower than the number of an entry of this log that such a
-//   record names and that is not accepted here. CloseLog does not matter for any of this.
-//   Otherwise the Delete has no effect, even if another entry vouches for its entry. The user
-//   is asked what to do with each file or directory, and a device writes the answer. It can do
-//   so even if it only sends or only receives changes in this folder. The answer consists of
-//   usual operations, so a later RemoveMember record about the removed device does not undo it.
-//   - To delete, the device writes its own Delete. It names only the versions that the first one
-//     would have deleted.
-//   - To keep a file, it writes these versions again: one Put for each different content, with
-//     the versions that have this content in `base`. If the file is changed at the same time
-//     where the answer is not known yet, there is a conflict.
-//   - To keep a directory, it writes a Create with the same node, parent and name, and after it
-//     a Delete that names the earlier versions.
-//   If a RemoveMember record that covers the entry arrives before the answer, the Delete has an
-//   effect and the user is not asked any more.
-// - The same holds for an Unpin of the removed device. The version stays pinned until a device
-//   writes its own Unpin. To keep it pinned, a device writes a new Pin of the same version, and
-//   after it an Unpin of the earlier ones.
+// A Restate names entries of one branch: `last` and those before it, `count` in all. The next one
+// has always the same log, a number that is one less, and the hash in prev_hash. The count ends
+// early at an entry with the number 1 or with a prev_hash of zeros. An entry that is not here is
+// missing, and the count stops there. The rows of `against` are not named in this sense.
 //
-// Once a RemoveMember record is here, nothing in the log of the removed device can make
-// other logs wait, not even an unknown operation.
+// An entry acts by itself if it counts and is read, and if all of this is true:
+//
+// - It is the first of its log, or the entry before it acts by itself.
+// - Each entry in its `deps` acts, by itself or by name, or an end of the log of that entry is
+//   here.
+// - All entries that its Restate operations name are here and can be read.
+//
+// An entry acts by name if a Restate names it and the entry with the Restate acts by itself. Then
+// its Create, Put, Move, Delete, Pin and Unpin operations run: with its author, under its own
+// hash and at its own place in the order. So a VersionId that names them stays right. Its Settle
+// operations count too, but its Ack and Restate operations do not run. If the entry also acts by
+// itself, the name changes nothing. What a name means for PackAdded and PackRetired is not
+// defined yet.
+//
+// An entry in a wrong place can act by name too, see step 5 above. A name does not make an entry
+// count, does not bring the end of a log here, and does not end the stop of a branch.
+//
+// For the order of operations, an entry comes after the entry before it, after its `deps` and
+// after the `last` of all its Restate operations, also if they do not run. Settle and `against`
+// do not change the order.
+//
+// An entry is declined while an answer about it is in force. An answer is a Settle, and it is in
+// force if both of this is true:
+//
+// - Its author is not removed.
+// - The entry with the Settle acts by name, or it is accepted and can be read together with all
+//   entries before it on its branch. It may still wait.
+//
+// The six operations above do not run in a declined entry, whether it acts by itself or by name.
+// In all other ways it is like an entry without them: its Ack, Settle and Restate operations stay
+// as they are, and so do the order and the entries after it.
+//
+// A Restate lifts an answer if the entry with the Restate acts by itself, the Restate names the
+// declined entry, and its `against` has the entry with the answer. If that entry has several
+// answers, only those about entries that this Restate names are lifted. Without a row in
+// `against`, a declined entry stays declined.
+//
+// A Delete of a removed device replaces a version, and an Unpin cancels a Pin, only if the list
+// of at least one RemoveMember record about the device confirms it. This is checked for each
+// version and each Pin. The list has the entries that the record names, those before them, and
+// all that their Restate operations name. It confirms the operation if all of this is true:
+//
+// - It has both the entry with the operation and the entry of the version or the Pin.
+// - It has no answer about either of them, unless a Restate of an entry in the list that the
+//   record names, or of one before it, lifts the answer.
+// - It has no other entry that has replaced the version or the Pin.
+// - All its entries are here and can be read.
+//
+// The lists of two records are not put together. If no list confirms the operation, the version
+// or the Pin stays. If an entry of a list is not here or cannot be read, and it is still awaited,
+// the user sees which one, and the files stay as they are. Otherwise the user is asked. The
+// answer is written with usual operations, so a later removal does not undo it.
 //
 //
 // LOST ENTRIES
 //
-// This part is a draft too. So far, only the reference model applies it, and only test code writes
-// changes again.
+// An entry is lost if it is read but does not act, neither by itself nor by name, and one of
+// these is true:
 //
-// An entry is lost if it can be read, but is not applied and will not be applied by itself any
-// more:
+// - Its author is removed, and the entry does not count.
+// - Its log is closed, and a damaged or missing entry comes before it on its branch.
+// - Its log is closed, and a Restate in it, or in an entry before it on its branch, names a
+//   damaged or missing entry.
 //
-// - in a log of a removed device, if it does not count;
-// - in a closed log of any device, if a damaged or a missing entry comes before it on its
-//   branch. Until the log is closed, the user sees that the log has stopped.
+// Until the log is closed, the user sees that the branch has stopped, and which entry it needs.
+// Only that entry or closing the log ends this message.
 //
-// It does not matter whether an entry before it waits for its `deps`, for an epoch secret or for
-// an update. Such an entry neither makes others lost nor hides that they are. When the user sees
-// that it waits is described in "Ends of logs".
-//
-// An entry is settled if a Settle with a `count` above 0 names it. Only a Settle in an applied
-// entry of a device that is not removed counts, so not one in an entry that waits. If the device
-// that wrote it is removed later, the entry is not settled any more.
-//
-// This ends only the message that the entry is lost. If the entry is applied after all, the user
-// is asked about its Delete and Unpin operations as usual, see "Ends of logs". But its names and
-// places do not win over newer ones: the entry with the Settle comes later in the order, see
-// the message Settle below.
-//
-// To find what to tell the user, first leave out the settled entries, and those without a
+// To find what to tell the user, first leave out the declined entries, and those without a
 // Create, Put, Move, Delete, Pin or Unpin. The other lost entries of one branch that have no
-// missing entry between them are a chain. An unreadable entry does not split a chain. There is
-// one message for a chain, with its last entry. If all of a chain is in another one, as after a
-// fork, it has no message of its own.
+// missing entry between them are a chain. There is one message for a chain, with its last entry.
+// If all of a chain is in another one, as after a fork, it has no message of its own. Equal
+// contents somewhere else and a name in `base` do not end the message: the end of the chain can
+// come from a thief.
 //
-// Nothing else ends the message: no later version or deletion in the same chain, no equal
-// contents somewhere else, and no name in `base`. The end of the chain can come from a thief
-// who has the keys of the device.
+// The user answers in one of two ways:
 //
-// The message ends on all devices in one of these ways:
+// - Restore the changes, all of them or those up to an entry. A device names the entries in a
+//   Restate, without those that cannot be read, and writes into `against` the entries with the
+//   answers about them that it knows, except those of removed devices.
+// - The changes are not needed. A device writes a Settle for each entry of the chain that there
+//   is a message about.
 //
-// - The author of the lost entries first asks the devices that it can reach for the bad entry.
-//   If none of them has it, the author writes all changes again from its disk, and a Settle after
-//   them. This comes first in a new incarnation, before any other change. The author does not
-//   wait until the log is closed, so there may never be a message. But a Settle does not end the
-//   stop of the log: the user sees the error until the log is closed. The author settles only
-//   entries that it wrote itself and still knows. If it was restored from an old backup, it
-//   leaves the others to the user.
-// - The user restores the changes of a chain, all of them or those up to an entry. If nothing
-//   before that entry on its branch is damaged or missing, a device vouches for it. Otherwise
-//   it writes the changes again, and a Settle after them. There is still a message about the
-//   rest of the chain. The user cannot do this while an entry before the chosen one waits for an
-//   update or for an epoch secret.
-// - The user does not need the changes. Then a device writes only a Settle. It can do so even if
-//   it only sends or only receives changes in this folder.
 //
-// Whoever writes changes again writes all of them: contents, names, directories, deletions,
-// pins, unpins and Settle operations. The IDs of the nodes stay the same. `base` names the
-// versions that the lost entries had replaced and that are still there. The changes are written so
-// that the lost ones do not come back if the entries are applied after all:
+// WHAT DEVICES WRITE BY THEMSELVES
 //
-// - The `base` of a Put names the lost versions too.
-// - If the author had several versions of a file at the same time, none of which had replaced
-//   another, for example from two branches, there is a Put for each of them, from the oldest to the
-//   newest. None of these Puts has another of them in its `base`. A pinned version that was already
-//   replaced is not one of them, see below.
-// - For a node that the lost entries create, there is a Create and a Move with the parent and
-//   name that it has now. For a directory, there is also a Delete of the lost Create operations.
-//   If the lost entries do not create the node, there is no Create.
-// - For a directory that the lost entries create and delete, there is also a Create with a Move.
-//   After the Create, there is a Delete of the new and of the lost Create operations. The Move has
-//   the last parent and name of the directory.
-// - For a node that the lost entries move, there is a Move, even if its place stays the same.
-// - If a node has no place because of a circle, the root counts as the parent that it has now.
-// - If a Pin keeps a version of the lost entries, there is a new Pin of the new version, and after
-//   it an Unpin of the earlier ones. This is so for the Pin operations of all devices, see below.
-// - A lost Settle is written again with the same `last` and `count` if the author of the lost
-//   entries settles the entry that it is in, even if there is nothing else in it. In all other
-//   cases, it gets a `count` of 0, and is left out if its `last` entry is not here. Then the
-//   order stays, and the user decides about those entries separately. The order does not stay for
-//   a Settle that is left out.
-// - The author may not know what was in a damaged or missing entry. It also writes a Pin again
-//   that it remembers and that is not there any more. A Pin that it does not remember is lost.
+// If an entry has acted on a device without being declined, the device has applied it. It
+// remembers this and the operations of the entry. After a removal, after closing a log, and when
+// entries are missing, it writes the following before it changes any files. A removed device
+// writes none of this.
 //
-// The first of the new entries already comes later in the order than everything that is written
-// again. For each entry that a later Settle of them names, it has a Settle with the same `last` and
-// a `count` of 0, unless it has another one with this `last`. The author of the lost entries also
-// adds one for the last entry of each of its earlier branches, if that entry is not applied,
-// whatever the reason: it or an entry before it is damaged or missing, or it waits. Only its number
-// and hash are needed. An entry with a wrong number does not continue a branch, so the entry before
-// it is the last one of a branch too. If they do not fit, entries with nothing but these come
-// first. The order passes on only through the entry with the Settle: while it is missing and its
-// log is closed, entries that name it can come before the settled ones. If the author learns of
-// such a branch only after it has written the first of the new entries, it names it in the next
-// one. Then the order holds only from there: an old name can win, but the contents of both branches
-// stay.
+// - Applied entries that are here and can be read, but do not act any more and are not declined,
+//   are named in Restate operations, whoever wrote them. Here `against` is empty. But a device
+//   writes a Restate of its own with rows in `against` once more if the first one is lost.
+// - If applied entries of the device itself are missing and nobody has them, it writes what they
+//   have done once more, in a new incarnation. Each repeated version has the missing one in its
+//   `base`.
+// - If applied entries of another device are missing, their versions that are on this disk stay
+//   there, and the user is asked.
+// - Before a removal, the administrator writes a Settle of its own for each entry that is
+//   declined only by answers of the device to be removed, or by answers that will not be in the
+//   list.
 //
-// The Move operations follow the tree that the author has now from the top down: first a directory,
-// then what is in it. Otherwise a Move could be skipped because of a place that a later one
-// changes. If they do not fit, they go on in the next entries of the same branch. There is also a
-// Move for each node that is in another place than the entries say that the author has already
-// applied to its disk, because the missing entry may have moved it. Differences that the device
-// knows about do not count: changes of others that it has not applied yet, a folder that only
-// sends or receives, a move that the system has refused, or a suffix. Otherwise a name that
-// somebody else has just given would be lost.
-//
-// The writing device moves every Pin of a lost version that it knows and that nobody has cancelled,
-// whichever device wrote it. The entry with the Pin can be applied, or wait, or be one that is
-// written again.
-//
-// A Pin can keep a version that the lost entries have replaced themselves. Then a Put with its
-// contents comes first, and the new Pin names this Put. If there are several such versions, there
-// is one such Put for each, from the oldest to the newest. Each Put for a present version, or the
-// Delete, comes after all of them and has all of them in its `base`. If the contents are gone, the
-// author does not settle this entry and leaves it to the user.
-//
-// A Pin can also arrive after the changes were written again. Then nothing more is written: once
-// its entry is applied, the lost version has to be kept, see the message Pin. If somebody who has
-// not seen the new Pin cancels the earlier one at the same time, the new one stays until it is
-// cancelled too.
-//
-// A name or place that is written again counts as concurrent with what others have done without
-// knowing of it. So an old name can win over a newer one, even if the author of the newer one had
-// seen the lost entry. Only another Move changes this. In the same way, if there is a conflict,
-// another version than before can get the name of the file. No contents are lost.
-//
-// If the user does not need the changes, nothing is written again. So an old name or place can come
-// back if the entry is applied after all. A later Move that would close a circle with it is then
-// skipped.
-//
-// A new entry on the same branch is not settled, so there is a new message.
+// In `deps`, a device names only last entries of branches that act by themselves.
 syntax = "proto3";
 
 package hikae.entry.v1;
@@ -512,8 +432,8 @@ message EntryBody {
   // moved on since the previous entry of the author. So after a fork, one log can be here
   // several times, once for each branch. An entry together with an earlier one of its branch
   // is not an error. Each hash at most once, whatever the log and the number. The log of this
-  // entry is not allowed. For what it means to name an entry of a removed device, see "Ends
-  // of logs" above.
+  // entry is not allowed. They only say what comes before this entry. To bring back an entry of
+  // a removed device, a Restate has to name it.
   repeated LogHead deps = 2;
   int64 wall_time_ms = 3; // milliseconds since the Unix epoch, for display only
   repeated Op ops = 4; // at most 1000, applied in this order
@@ -546,6 +466,7 @@ message Op {
     Pin pin = 8;
     Unpin unpin = 9;
     Settle settle = 10;
+    Restate restate = 11;
   }
 }
 
@@ -618,9 +539,10 @@ message PackRetired {
   bytes pack_id = 2; // 32 bytes, required
 }
 
-// The author has applied its own branch of the log up to this entry, every entry that this
-// branch names in `deps`, and all entries before those, found through prev_hash. This says
-// nothing about other branches.
+// These entries are at the device of the author and have acted there: its own branch of the log up
+// to this entry, every entry that this branch names in `deps`, all entries before those, found
+// through prev_hash, and what the Restate operations of all these entries name, as far as an entry
+// with a Restate acts by itself. This says nothing about other branches.
 message Ack {
   // Hash of the state of the group that the author knows, 32 bytes, required. How it is
   // computed is not defined yet. Readers check only the length.
@@ -629,13 +551,14 @@ message Ack {
 
 // Keeps a version in the history.
 //
-// For this, it is enough that the entry with the Pin is applied and that no Unpin has cancelled
-// it. The entry of the version can be lost or settled, and the Pin can arrive later than that.
+// For this, it is enough that the entry with the Pin acts and is not declined, and that no Unpin
+// has cancelled the Pin. The entry of the version can be lost or declined, and the Pin can arrive
+// later than that.
 // Still, cleaning up must not remove the entry of the version or its chunks. The usual time for
 // which versions are kept begins with the Unpin. Only the limit of space for entries of a removed
 // device still applies, see "Ends of logs" above.
 //
-// Until the entry of the version is applied, such a Pin is not in force in the state of the folder.
+// Until the entry of the version acts, such a Pin is not in force in the state of the folder.
 // But it already holds back cleaning up, and the history has to show the version, marked as lost.
 // This is a draft too: there is no history and no cleaning up yet.
 message Pin {
@@ -649,47 +572,44 @@ message Unpin {
   repeated VersionId pins = 2; // the Pin operations, not versions; at least one, each at most once
 }
 
-// The author or the user has decided about these entries. So there is no message about their loss,
-// see "Lost entries" above. With a `count` of 0, nobody has decided anything and all messages stay.
-// Then the Settle is only about the order.
+// The answer that an entry is not needed. While the answer is in force, the Create, Put, Move,
+// Delete, Pin and Unpin operations of that entry do not run, and there is no message about its
+// loss. See "Which entries act" above.
 //
-// The entry with the Settle and those after it on its branch also come later in the order of
-// operations than the named entries. For this, `last` is like an item of `deps`, even if it is not
-// applied or not here. So if the named entries are applied after all, their names and places do not
-// win. Unlike for the message, this is so even if the device that wrote the Settle has been
-// removed, as long as its entry is applied.
+// An answer is about one entry. For a chain, there is one Settle for each entry.
 //
-// A Settle does nothing else: it does not wait for the entries or vouch for them, an Ack does not
-// include them, it does not take back what others vouch for, it replaces no versions, cancels no
-// pins, does not end the stop of a log, and does not keep the entries from being applied. It also
-// is no answer to the question about a Delete or an Unpin of a removed device, see "Ends of logs".
-//
-// With a `count` above 0, this comes after all changes that were written again: later in the same
-// entry, or in a later entry of the same branch. Otherwise it could be applied without them. With a
-// `count` of 0, it can be anywhere, and `last` can be any entry, also a damaged or missing one.
-//
-// Only entries that the writing device has read are settled. The author of the entries settles
-// those that come after a damaged or missing one, even if the log is not closed yet. A device that
-// answers for the user settles only what the user is asked about now: entries of a chain that there
-// is a message about.
-//
-// One Settle can name several of them in a row. Between them there can only be entries that this
-// device has read and that have no Create, Put, Move, Delete, Pin or Unpin. Any other entry
-// divides them: one that is missing, cannot be read, is applied or is settled already. Then each
-// side needs a Settle of its own. Otherwise the answer would hide something that the user has not
-// seen. Only the author of the entries may include settled ones.
-//
-// A reader does not check any of this. It counts back through prev_hash, also through entries that
-// it cannot read: the device that wrote the Settle may know an epoch secret that is missing here.
+// The entry with the Settle does not wait for the named entry and does not come after it in the
+// order. The answer is in force while the entry with it still waits, but not after its author has
+// been removed. It does not end the stop of a log.
 message Settle {
-  // The last of the entries, in any log, also in the one of this entry. Required. If the log,
-  // the number and the hash do not belong together, or the entry has not arrived, nothing is
-  // settled yet. Only the order is as described above. This is not an error, and nothing waits
-  // for the entry.
+  // An earlier draft had a number of entries here.
+  reserved 2;
+  // In any log, also in the one of this entry. Required. If there is no entry with this log,
+  // number and hash, the answer is about nothing yet. This is not an error, and nobody waits for
+  // the entry. It does not matter whether the entry is in the right place of its log.
+  LogHead entry = 1;
+}
+
+// Entries of one branch that act under their own names, also if they do not count, an entry
+// before them is damaged or missing, or they are in a wrong place. A device writes this for
+// changes that it has applied and that would not act any more, and when the user restores
+// changes. See "Which entries act" above.
+//
+// The entry with the Restate waits until all named entries are here and can be read. The end of
+// their log does not change this. Ask for the ones that are missing.
+message Restate {
+  // The last of the entries, in any log, also in the one of this entry. Required.
   LogHead last = 1;
-  // How many entries are settled: `last` and those before it on its branch. The count ends early
-  // at the first entry of the log or before a missing one. With 0, no entry is settled.
+  // How many entries are named: `last` and those before it. At least 1, so it is required. It is
+  // not an error if there are fewer. In one EntryBody, the sum of all counts is at most 10000.
   uint32 count = 2;
+  // Entries with answers that this lifts, as far as they are about the entries named here.
+  // Usually empty. All lists of one EntryBody together have at most 1000 rows.
+  //
+  // Nobody waits for these entries or asks for them. A row that names no entry, or an entry
+  // without such an answer, has no effect. This is not an error, and neither is a row that is
+  // there twice.
+  repeated LogHead against = 3;
 }
 
 // An operation, named by its entry and its place there.
@@ -698,10 +618,10 @@ message Settle {
 // Create of a directory. Every Create of a directory is a version of it.
 //
 // A VersionId has an effect if it names an operation of the right kind, on the same node and
-// in an entry that is applied. That entry does not have to be in `deps` or before one that
-// is: whoever knows its hash has seen it. Any other VersionId has no effect. This is not an
-// error, even if both operations are in the same entry. But a Pin can also keep a version of an
-// entry that is not applied, see the message Pin.
+// in an entry that acts and is not declined. That entry does not have to be in `deps` or before
+// one that is: whoever knows its hash has seen it. Any other VersionId has no effect. This is not
+// an error, even if both operations are in the same entry. But a Pin can also keep a version of an
+// entry that does not act, see the message Pin.
 message VersionId {
   // Hash of the entry, exactly 32 bytes. Absent if the operation is in the same entry as
   // this VersionId, because an entry cannot contain its own hash. Present but empty is
