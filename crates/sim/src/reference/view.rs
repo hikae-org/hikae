@@ -28,7 +28,9 @@ pub(crate) fn snapshot(logs: &Logs) -> Snapshot {
         nodes,
         pins,
         notices,
-        ..Snapshot::default()
+        // Nothing here follows `Restate` or declines an entry yet.
+        postponed: BTreeMap::new(),
+        declined: BTreeSet::new(),
     }
 }
 

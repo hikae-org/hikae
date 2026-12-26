@@ -638,7 +638,7 @@ fn first_entry((device, incarnation): LogId, deps: Vec<LogHead>) -> Entry {
     }
 }
 
-/// The nodes and logs that look different or have other messages.
+/// The nodes and logs that look different, or have other messages, questions or declined entries.
 fn differences(old: &Snapshot, new: &Snapshot, run: &Run) -> (BTreeSet<NodeId>, BTreeSet<LogId>) {
     let logs = old.logs.keys().chain(new.logs.keys());
     let logs = logs.filter(|id| old.logs.get(id) != new.logs.get(id));
@@ -668,6 +668,13 @@ fn differences(old: &Snapshot, new: &Snapshot, run: &Run) -> (BTreeSet<NodeId>, 
             }
         }
     }
+    let questions = old.postponed.keys().chain(new.postponed.keys());
+    let questions = questions.filter(|id| old.postponed.get(id) != new.postponed.get(id));
+    // Both operations are about the same node.
+    let ids = questions.flat_map(|(one, other)| [*one, *other]);
+    nodes.extend(ids.filter_map(|id| node_of(run, id)));
+    let declined = old.declined.symmetric_difference(&new.declined);
+    logs.extend(declined.map(|name| name.entry.log()));
     (nodes, logs)
 }
 
@@ -875,20 +882,35 @@ fn catch_panic<T>(work: impl FnOnce() -> T) -> Result<T, (String, String)> {
     })
 }
 
-/// One line for each log, node, group of pins and message.
+/// One line for each log, node, group of pins, message, question and declined entry.
 fn print(snapshot: &Snapshot) -> String {
+    // Names every field, so that none can be forgotten here.
+    let Snapshot {
+        logs,
+        nodes,
+        pins,
+        notices,
+        postponed,
+        declined,
+    } = snapshot;
     let mut text = String::new();
-    for (id, log) in &snapshot.logs {
+    for (id, log) in logs {
         let _ = writeln!(text, "log {id:?}: {log:?}");
     }
-    for node in snapshot.nodes.values() {
+    for node in nodes.values() {
         let _ = writeln!(text, "{node:?}");
     }
-    for (node, pins) in &snapshot.pins {
+    for (node, pins) in pins {
         let _ = writeln!(text, "pins of {node:?}: {pins:?}");
     }
-    for notice in &snapshot.notices {
+    for notice in notices {
         let _ = writeln!(text, "{notice:?}");
+    }
+    for (ids, waits_for) in postponed {
+        let _ = writeln!(text, "postponed {ids:?}: {waits_for:?}");
+    }
+    for name in declined {
+        let _ = writeln!(text, "declined {name:?}");
     }
     text
 }
@@ -981,4 +1003,92 @@ fn with_names(run: &Run, mut text: String) -> String {
         text = text.replace(&format!("{device:?}"), &short);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use model::input::{Input, LogId};
+    use model::snapshot::{OpId, Snapshot};
+    use wire::{DeviceId, LogHead, NodeId, NodeKind, Op, VersionId};
+
+    use super::{differences, print};
+    use crate::generate::Run;
+    use crate::story::{StepNo, Story, node_id, version};
+
+    const A: LogId = (DeviceId([1; 32]), 1);
+    const X: LogId = (DeviceId([2; 32]), 1);
+    const FILE: NodeId = node_id(1, NodeKind::File);
+    const FOLDER: NodeId = node_id(2, NodeKind::Dir);
+
+    /// No implementation fills these two yet, so no history can show that they are looked at.
+    #[test]
+    fn questions_and_declined_entries_make_a_difference() {
+        let mut story = Story::default();
+        let create = Op::Create {
+            node: FOLDER,
+            parent: NodeId::ROOT,
+            name: "a".to_owned(),
+        };
+        let pin = Op::Pin {
+            node: FILE,
+            version: VersionId::SameEntry { op: 0 },
+        };
+        let a1 = story.write(A, None, &[], vec![create, pin]);
+        let delete = Op::Delete {
+            node: FOLDER,
+            base: vec![version(a1, 0)],
+        };
+        let unpin = Op::Unpin {
+            node: FILE,
+            pins: vec![version(a1, 1)],
+        };
+        let x1 = story.write(X, None, &[a1], vec![delete, unpin]);
+        let inputs = story.numbered();
+        let head = |step: StepNo| match &inputs[&step] {
+            Input::Entry(entry) => entry.head(),
+            Input::Cut(_) => unreachable!(),
+        };
+        let id = |step: StepNo, op: u16| OpId {
+            entry: head(step).hash,
+            op,
+        };
+        let run = Run {
+            story: story.clone(),
+            events: vec![],
+            stolen: BTreeSet::new(),
+            wanted: BTreeMap::new(),
+        };
+        let check = |old: &Snapshot, new: &Snapshot, nodes: &[NodeId], logs: &[LogId]| {
+            let expected = (
+                nodes.iter().copied().collect(),
+                logs.iter().copied().collect(),
+            );
+            assert_eq!(differences(old, new, &run), expected);
+            assert_eq!(differences(new, old, &run), expected);
+            assert_ne!(print(old), print(new));
+        };
+        let nothing = Snapshot::default();
+        let waits = |key: (OpId, OpId), names: &[LogHead]| Snapshot {
+            postponed: BTreeMap::from([(key, names.iter().copied().collect())]),
+            ..Snapshot::default()
+        };
+        for (op, node) in [(0, FOLDER), (1, FILE)] {
+            let key = (id(x1, op), id(a1, op));
+            let first = waits(key, &[head(a1)]);
+            check(&nothing, &first, &[node], &[]);
+            // It waits for something else now.
+            check(&first, &waits(key, &[head(x1)]), &[node], &[]);
+        }
+        let declines = |name: LogHead| Snapshot {
+            declined: BTreeSet::from([name]),
+            ..Snapshot::default()
+        };
+        check(&nothing, &declines(head(x1)), &[], &[X]);
+        // Nobody has this entry.
+        let mut unknown = head(x1);
+        unknown.entry.incarnation = 7;
+        check(&declines(head(x1)), &declines(unknown), &[], &[X, (X.0, 7)]);
+    }
 }
