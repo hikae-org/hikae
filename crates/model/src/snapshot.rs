@@ -144,8 +144,8 @@ pub enum LogEnd {
 ///
 /// A closed log does not show `Previous`, `Damaged` and `Restated`: [`Notice::Recoverable`] tells
 /// what is lost after them. But a log that has gone past its cuts shows them again. The others are
-/// shown in a closed log too, because such an entry waits and can still act. But the entry has to count, and
-/// the entry before it has to act, unless it is the first entry of its log. They say nothing about
+/// shown in a closed log too, because such an entry waits and can still act. But the entry has to
+/// count, and the entry before it has to act, unless it is the first entry of its log. They say nothing about
 /// the entries after it: some of these can be lost at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
@@ -276,8 +276,8 @@ pub enum Notice {
     /// of the same node from acting entries.
     ///
     /// There is at least one. A version that the `Delete` names and that is not here is closed, does
-    /// not act, or needs no decision. So the `Delete` can have an effect on some versions and
-    /// wait for the user because of others.
+    /// not act, or needs no decision. The type allows that the `Delete` closes some versions and
+    /// waits for the user because of others. So far, it closes all of them or none.
     ///
     /// To delete, a device writes its own `Delete` of these versions. To keep them, it writes them
     /// again: a `Put` for each different content of a file, or a `Create` of the same folder and
