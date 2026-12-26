@@ -56,13 +56,22 @@ message SetRole {
 
 message RemoveMember {
   bytes device = 1; // 32 bytes
-  // The last entries of its logs that the administrator has applied. After a fork, a log is
-  // here several times, once for each branch. A log that is not named ends before its first
-  // entry. The named entries and those before them, found through prev_hash, count if all
-  // other RemoveMember records of this device cover them too. All other entries, after the
-  // named ones or on other branches, are kept, but they count only if an entry of a device
-  // that is not removed vouches for them. Even then, their Delete and Unpin operations may
-  // have no effect. See "Ends of logs" in entry.proto.
+  // What the administrator has: for each log of every device in every folder, the last entry
+  // that acts by itself there. Devices that were removed earlier are here too. After a fork, a
+  // log is here several times, once for each branch.
+  //
+  // The entries of the removed device `device` say where its logs end. A log of it that is not
+  // named ends before its first entry. The named entries and those before them, found through
+  // prev_hash, count if all other RemoveMember records of this device cover them too. All other
+  // entries of the device are kept, but they act only if a Restate names them.
+  //
+  // The entries of all devices together show what the administrator has seen. The Delete and Unpin
+  // operations of the removed device have an effect only if this list confirms them. See "Ends of
+  // logs" and "Which entries act" in entry.proto.
+  //
+  // The record has to fit in a control message of 1 MiB. If it does not, logs are left out one
+  // at a time: always the shortest log of the device that has the most logs in the list. The
+  // logs of the administrator itself are never left out.
   repeated LastEntry last_entries = 2;
 }
 
@@ -70,8 +79,9 @@ message RemoveMember {
 // those after the named one. It only means that other logs do not wait for entries of this
 // log any more, and that its forks and its damaged and missing entries do not hold back
 // cleaning up. An entry that waits for an epoch secret or for an update of the program still
-// does until it is read, if it counts or also waits for the entry before it. After a fork, the
-// named entry can be on any branch.
+// does until it is read, if it counts or also waits for the entry before it. A Restate in another
+// log still waits for the entries of this log that it names. After a fork, the named entry can be
+// on any branch.
 // Unlike RemoveMember, this does not touch the other logs of the device. See "Ends of logs" in
 // entry.proto.
 message CloseLog {
@@ -82,13 +92,14 @@ message CloseLog {
   bytes hash = 5; // hash of the entry with this number, 32 bytes, all zero if seq is 0
 }
 
-// The end of one branch of a log. Every folder has its own log for each device and
+// The last entry of one branch of a log. Every folder has its own log for each device and
 // incarnation.
 message LastEntry {
   bytes folder = 1; // 16 bytes
   fixed64 incarnation = 2;
   uint64 seq = 3; // 0 if the log ends before its first entry
   bytes hash = 4; // hash of the entry with this number, 32 bytes, all zero if seq is 0
+  bytes device = 5; // whose log it is, 32 bytes
 }
 
 // A device that does not know the suite or the format level asks the user for an update.
