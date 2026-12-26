@@ -645,8 +645,11 @@ fn differences(old: &Snapshot, new: &Snapshot, run: &Run) -> (BTreeSet<NodeId>, 
     let mut logs: BTreeSet<LogId> = logs.copied().collect();
     let nodes = old.nodes.keys().chain(new.nodes.keys());
     let nodes = nodes.chain(old.pins.keys()).chain(new.pins.keys());
+    let nodes = nodes.chain(old.idle_pins.keys().chain(new.idle_pins.keys()));
     let nodes = nodes.filter(|id| {
-        old.nodes.get(id) != new.nodes.get(id) || old.pins.get(id) != new.pins.get(id)
+        old.nodes.get(id) != new.nodes.get(id)
+            || old.pins.get(id) != new.pins.get(id)
+            || old.idle_pins.get(id) != new.idle_pins.get(id)
     });
     let mut nodes: BTreeSet<NodeId> = nodes.copied().collect();
     for notice in old.notices.symmetric_difference(&new.notices) {
@@ -882,7 +885,7 @@ fn catch_panic<T>(work: impl FnOnce() -> T) -> Result<T, (String, String)> {
     })
 }
 
-/// One line for each log, node, group of pins, message, question and declined entry.
+/// One line for each log, node, group of pins, idle or not, message, question and declined entry.
 fn print(snapshot: &Snapshot) -> String {
     // Names every field, so that none can be forgotten here.
     let Snapshot {
@@ -890,6 +893,7 @@ fn print(snapshot: &Snapshot) -> String {
         nodes,
         pins,
         notices,
+        idle_pins,
         postponed,
         declined,
     } = snapshot;
@@ -902,6 +906,9 @@ fn print(snapshot: &Snapshot) -> String {
     }
     for (node, pins) in pins {
         let _ = writeln!(text, "pins of {node:?}: {pins:?}");
+    }
+    for (node, pins) in idle_pins {
+        let _ = writeln!(text, "idle pins of {node:?}: {pins:?}");
     }
     for notice in notices {
         let _ = writeln!(text, "{notice:?}");
@@ -1022,9 +1029,9 @@ mod tests {
     const FILE: NodeId = node_id(1, NodeKind::File);
     const FOLDER: NodeId = node_id(2, NodeKind::Dir);
 
-    /// No implementation fills these two yet, so no history can show that they are looked at.
+    /// No implementation fills these yet, so no history can show that they are looked at.
     #[test]
-    fn questions_and_declined_entries_make_a_difference() {
+    fn everything_that_is_still_empty_makes_a_difference() {
         let mut story = Story::default();
         let create = Op::Create {
             node: FOLDER,
@@ -1070,17 +1077,24 @@ mod tests {
             assert_ne!(print(old), print(new));
         };
         let nothing = Snapshot::default();
-        let waits = |key: (OpId, OpId), names: &[LogHead]| Snapshot {
+        let waits = |key: (OpId, OpId), names: &[(LogHead, LogId)]| Snapshot {
             postponed: BTreeMap::from([(key, names.iter().copied().collect())]),
             ..Snapshot::default()
         };
         for (op, node) in [(0, FOLDER), (1, FILE)] {
             let key = (id(x1, op), id(a1, op));
-            let first = waits(key, &[head(a1)]);
+            let first = waits(key, &[(head(a1), A)]);
             check(&nothing, &first, &[node], &[]);
-            // It waits for something else now.
-            check(&first, &waits(key, &[head(x1)]), &[node], &[]);
+            // It waits for something else now, or another log ends this.
+            check(&first, &waits(key, &[(head(x1), A)]), &[node], &[]);
+            check(&first, &waits(key, &[(head(a1), X)]), &[node], &[]);
         }
+        let idle = |version: OpId| Snapshot {
+            idle_pins: BTreeMap::from([(FILE, BTreeSet::from([(id(a1, 1), version)]))]),
+            ..Snapshot::default()
+        };
+        check(&nothing, &idle(id(a1, 0)), &[FILE], &[]);
+        check(&idle(id(a1, 0)), &idle(id(x1, 0)), &[FILE], &[]);
         let declines = |name: LogHead| Snapshot {
             declined: BTreeSet::from([name]),
             ..Snapshot::default()

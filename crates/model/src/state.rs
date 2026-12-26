@@ -50,9 +50,9 @@ pub struct Changed {
     pub dropped: Vec<LogHead>,
     /// Entries that turned out to be in a wrong place.
     pub rejected: Vec<LogHead>,
-    /// All nodes with another [`NodeView`], other pins, other messages, or another question in
-    /// [`Snapshot::postponed`]. A message or a question about an operation belongs to the node that the
-    /// operation names.
+    /// All nodes with another [`NodeView`], other pins, idle ones too, other messages, or another
+    /// question in [`Snapshot::postponed`]. A message or a question about an operation belongs to the
+    /// node that the operation names.
     ///
     /// If a node is here, the [names](FolderState::list) of others can change too: of those in its
     /// folder, and after a move of those in the folder where it was before. They are not here for

@@ -103,18 +103,34 @@ pub struct Snapshot {
     /// The pins in force, each with the version it keeps. Nodes without pins are left out.
     pub pins: BTreeMap<NodeId, BTreeSet<(OpId, OpId)>>,
     pub notices: BTreeSet<Notice>,
-    /// Questions that nobody can ask yet. Each is about a `Delete` or an `Unpin` of a removed device
-    /// and one version that it would close, or one pin that it would cancel. The value has the
-    /// entries that it waits for. They are in the list of a removal of this device, and missing here
-    /// or unreadable. Until they are here, the files stay as they are, and there is no
-    /// [`Notice::UnconfirmedDelete`] or [`Notice::UnconfirmedUnpin`] because of this version or pin.
+    /// The `Pin`s that are not in force only because their version is not there: its entry is missing,
+    /// cannot be read, does not act or is declined. Each is given with the name of this version. If the
+    /// version comes, the pin is in force and moves to `pins`.
     ///
-    /// Nothing waits for an entry that the list itself names, or for one before it, once its log is
-    /// closed. For an entry that only a [`Restate`](wire::Op::Restate) of these names, the log of the
-    /// entry with the `Restate` has to be closed.
+    /// The entry of the `Pin` acts and is not declined, and no `Unpin` in effect has cancelled it. A
+    /// name that can never be a version of this node is not here.
     ///
     /// Always empty so far.
-    pub postponed: BTreeMap<(OpId, OpId), BTreeSet<LogHead>>,
+    pub idle_pins: BTreeMap<NodeId, BTreeSet<(OpId, OpId)>>,
+    /// Questions that nobody can ask yet. The key is an operation of a removed device and what it is
+    /// about: a `Delete` and one version that it would close, or an `Unpin` and one `Pin` that it
+    /// would cancel. Without the waiting, each pair would be in a [`Notice::UnconfirmedDelete`] or a
+    /// [`Notice::UnconfirmedUnpin`]. As long as it is here, it is not in such a notice, and the files
+    /// stay as they are.
+    ///
+    /// The value is never empty. It has the entries that this device waits for, each with the log that
+    /// ends the waiting for it once it is closed. All lists of removals of the author are taken
+    /// together. Such an entry is missing here or cannot be read, for any reason, and it is one of these:
+    ///
+    /// - an entry that a list names, or one before it. The log is its own.
+    /// - an entry that a [`Restate`](wire::Op::Restate) in one of those names. The log is the one of the
+    ///   entry with the `Restate`. If several name it, each log is here, and all have to be closed.
+    ///
+    /// Nothing waits because of a log that is closed already, as in [`LogEnd::Closed`]. Nobody knows
+    /// what is before a missing entry, so only its own name is here.
+    ///
+    /// Always empty so far.
+    pub postponed: BTreeMap<(OpId, OpId), BTreeSet<(LogHead, LogId)>>,
     /// The entries whose `Create`, `Put`, `Move`, `Delete`, `Pin` and `Unpin` operations do not run
     /// because of an answer, a [`Settle`](wire::Op::Settle). Their other operations stay as they are.
     /// These are the names of all answers that are in force and that
@@ -164,11 +180,14 @@ pub enum LogEnd {
 ///
 /// So as long as `deps` make the entry wait, nothing is said about its `Restate`s.
 ///
-/// A closed log does not show `Previous`, `Damaged` and `Restated`: [`Notice::Recoverable`] tells
-/// what is lost after them. But a log that has gone past its cuts shows them again. The others are
-/// shown in a closed log too, because such an entry waits and can still act. But the entry has to
-/// count, and the entry before it has to act, unless it is the first entry of its log. They say nothing about
-/// the entries after it: some of these can be lost at the same time.
+/// The reason is chosen first. Then a closed log does not show `Previous`, `Damaged`, and a `Restated`
+/// that has a `Missing` or a `Damaged` entry: [`Notice::Recoverable`] tells what is lost. But a log that
+/// has gone past its cuts shows them again. The others are shown in a closed log too, because such an
+/// entry waits and can still act. But the entry has to count, and the entry before it has to act,
+/// unless it is the first entry of its log.
+///
+/// The others do not say that nothing is lost: entries after this one can be, and with `Dependencies`
+/// also this one, if a `Restate` in it names a missing or damaged entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// The entry before this one is missing or in a wrong place, or it belongs to another log and
@@ -182,12 +201,17 @@ pub enum Stop {
     /// entries do not act, whether they have arrived or not, and no cut of their logs is here.
     /// What they wait for themselves is not listed.
     Dependencies(BTreeSet<LogHead>),
-    /// The entries that a [`Restate`](wire::Op::Restate) of this entry names and that are missing or
-    /// cannot be read, each with the reason. No cut ends the waiting for them, except one of the log
-    /// of this entry.
+    /// The entries that the [`Restate`](wire::Op::Restate)s of this entry name and that are missing or
+    /// cannot be read, each with the reason. Once all of them are here and can be read, this entry acts,
+    /// also in a closed log.
+    ///
+    /// No cut ends the waiting, neither one of their logs nor one of the log of this entry. But if
+    /// the log of this entry is closed and one of them is `Missing` or `Damaged`, this entry is
+    /// lost, and [`Notice::Recoverable`] is shown instead of this. If all of them are `Locked` or
+    /// `NewerFormat`, nothing is lost, and this is shown in a closed log too.
     ///
     /// Of each `Restate`, an entry that is missing is the last one here: nobody knows the name of
-    /// the one before it.
+    /// the one before it. An entry that is here, but cannot be read, does not end the count.
     ///
     /// Not used so far.
     Restated(BTreeMap<LogHead, Unusable>),
@@ -325,7 +349,8 @@ pub enum Notice {
     /// - Its device was removed, and it does not count.
     /// - Its log is closed, and an entry before it on its branch is damaged or missing. It does not
     ///   matter whether another one before it waits. Until the log is closed, a stop is shown
-    ///   instead.
+    ///   instead. **Earlier rule**: the same will be so if a [`Restate`](wire::Op::Restate) in this
+    ///   entry, or in one before it on its branch, names a damaged or missing entry.
     ///
     /// First, settled entries are left out, and entries without a `Create`, `Put`, `Move`, `Delete`,
     /// `Pin` or `Unpin`. The other lost entries of one branch that have no missing entry between
